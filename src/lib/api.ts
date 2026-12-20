@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AppConfig, Preset, Settings } from "./types";
+import type { AppConfig, LintResult, Preset, Settings } from "./types";
 
 export function loadConfig(): Promise<AppConfig> {
   return invoke<AppConfig>("load_config");
@@ -23,4 +23,8 @@ export function savePreset(slug: string, preset: Preset): Promise<void> {
 
 export function listPresets(): Promise<string[]> {
   return invoke<string[]>("list_presets");
+}
+
+export function lint(text: string, preset: Preset, settings: Settings): Promise<LintResult> {
+  return invoke<LintResult>("lint", { text, preset, settings });
 }

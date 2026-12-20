@@ -1,0 +1,8 @@
+extends: substitution
+message: "Use the Oxford comma: '%s' instead of '%s'."
+level: suggestion
+ignorecase: true
+action:
+  name: replace
+swap:
+  '([A-Za-z][A-Za-z''’\-]*), ([A-Za-z][A-Za-z''’\-]*) and ([A-Za-z][A-Za-z''’\-]*)': '$1, $2, and $3'

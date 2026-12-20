@@ -1,4 +1,6 @@
 pub mod commands;
+pub mod lint;
+pub mod offsets;
 pub mod presets;
 pub mod settings;
 
@@ -12,6 +14,7 @@ pub fn run() {
             commands::load_preset,
             commands::save_preset,
             commands::list_presets,
+            commands::lint,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

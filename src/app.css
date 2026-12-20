@@ -11,6 +11,10 @@
   --accent: #6ea8fe;
   --selection: rgba(110, 168, 254, 0.26);
   --danger: #f08a8a;
+  --lint-spelling: #e06c75;
+  --lint-grammar: #e5a85c;
+  --lint-punctuation: #61afef;
+  --lint-style: #56b6c2;
 
   font-family:
     system-ui,
@@ -41,6 +45,10 @@
   --accent: #2563eb;
   --selection: rgba(37, 99, 235, 0.2);
   --danger: #b42318;
+  --lint-spelling: #c0392b;
+  --lint-grammar: #b26a00;
+  --lint-punctuation: #2563eb;
+  --lint-style: #0f7b7b;
 }
 
 html,

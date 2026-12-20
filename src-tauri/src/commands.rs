@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::lint::LintResult;
 use crate::presets::{self, Preset};
 use crate::settings::{self, Settings};
 
@@ -17,7 +18,25 @@ pub fn load_config() -> Result<AppConfig, String> {
     let config_dir = settings::config_dir()?;
     let settings = settings::load_settings(&config_dir)?;
     let preset = presets::load_preset(&config_dir, &settings.active_preset)?;
+    if let Err(error) = crate::lint::vale::ensure_default_files(&config_dir) {
+        eprintln!("[vale] {error}");
+    }
     Ok(AppConfig { settings, preset })
+}
+
+#[tauri::command]
+pub async fn lint(text: String, preset: Preset, settings: Settings) -> Result<LintResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let config_dir = settings::config_dir()?;
+        Ok(crate::lint::lint_text(
+            &config_dir,
+            &text,
+            &preset,
+            settings.vale_path.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|error| format!("lint task failed: {error}"))?
 }
 
 #[tauri::command]

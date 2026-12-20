@@ -6,6 +6,10 @@ export class AppStore {
   preset = $state<Preset | null>(null);
   error = $state<string | null>(null);
   ready = $state(false);
+  harperCount = $state(0);
+  valeCount = $state(0);
+  valeNotice = $state<string | null>(null);
+  private dismissedValeNotice: string | null = null;
 
   async load(): Promise<void> {
     try {
@@ -19,6 +23,27 @@ export class AppStore {
     } finally {
       this.ready = true;
     }
+  }
+
+  setLintCounts(harperCount: number, valeCount: number): void {
+    this.harperCount = harperCount;
+    this.valeCount = valeCount;
+  }
+
+  setLintResult(harperCount: number, valeCount: number, valeNotice: string | null): void {
+    this.harperCount = harperCount;
+    this.valeCount = valeCount;
+    if (valeNotice === null) {
+      this.valeNotice = null;
+      this.dismissedValeNotice = null;
+    } else if (valeNotice !== this.dismissedValeNotice) {
+      this.valeNotice = valeNotice;
+    }
+  }
+
+  dismissValeNotice(): void {
+    this.dismissedValeNotice = this.valeNotice;
+    this.valeNotice = null;
   }
 }
 

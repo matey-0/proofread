@@ -2,11 +2,21 @@
 
 export type AppConfig = { settings: Settings, preset: Preset, };
 
+export type Category = "grammar" | "spelling" | "punctuation" | "style";
+
 export type CorrectionLevel = "light" | "standard" | "comprehensive";
+
+export type Diagnostic = { source: DiagnosticSource, start: number, end: number, category: Category, message: string, suggestions: Array<DiagnosticSuggestion>, severity: Severity, rule: string | null, };
+
+export type DiagnosticSource = "harper" | "vale";
+
+export type DiagnosticSuggestion = { label: string, replacement: string, };
 
 export type Formality = "standard" | "formal" | "informal";
 
 export type Language = "en-GB" | "en-US" | "en-CA" | "en-AU";
+
+export type LintResult = { diagnostics: Array<Diagnostic>, valeNotice: string | null, };
 
 export type Mode = "basic" | "standard" | "best";
 
@@ -21,6 +31,8 @@ export type Provider = { id: string, baseUrl: string, };
 export type ReadingLevel = "std" | "a1" | "a2" | "b1" | "b2" | "c1" | "c2";
 
 export type Settings = { providers: Array<Provider>, modes: Modes, activePreset: string, activeMode: Mode, theme: Theme, valePath: string | null, requestTimeoutSec: number, };
+
+export type Severity = "suggestion" | "warning" | "error";
 
 export type Theme = "system" | "light" | "dark";
 

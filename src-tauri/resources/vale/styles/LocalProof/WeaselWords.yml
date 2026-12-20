@@ -1,0 +1,11 @@
+extends: existence
+message: "Consider removing '%s'."
+level: suggestion
+ignorecase: true
+tokens:
+  - very
+  - really
+  - basically
+  - actually
+  - quite
+  - somewhat

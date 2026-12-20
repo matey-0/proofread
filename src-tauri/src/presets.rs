@@ -7,7 +7,7 @@ use ts_rs::TS;
 pub const PRESETS_DIR: &str = "presets";
 pub const DEFAULT_PRESET_SLUG: &str = "default-uk";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS, Default)]
 #[ts(export, export_to = "types.ts")]
 pub enum Language {
     #[default]
@@ -128,9 +128,7 @@ pub fn validate_slug(slug: &str) -> Result<(), String> {
 
 fn preset_path(config_dir: &Path, slug: &str) -> Result<PathBuf, String> {
     validate_slug(slug)?;
-    Ok(config_dir
-        .join(PRESETS_DIR)
-        .join(format!("{slug}.json")))
+    Ok(config_dir.join(PRESETS_DIR).join(format!("{slug}.json")))
 }
 
 /// Load `presets/<slug>.json` from `config_dir`.
