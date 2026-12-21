@@ -138,6 +138,7 @@
 
   const updateListener = EditorView.updateListener.of((update: ViewUpdate) => {
     if (update.docChanged) {
+      app.setInputText(update.state.doc.toString());
       scheduleLint();
     }
   });
@@ -251,6 +252,17 @@
     }
   }
 
+  function runLintNow(): void {
+    if (!mounted || !view) {
+      return;
+    }
+    cancelPending();
+    const token = activeRequest;
+    void runLint(token);
+  }
+
+  let handledLintNonce = app.lintNonce;
+
   $effect(() => {
     // Re-run lint when the preset or settings change.
     void app.preset;
@@ -259,6 +271,16 @@
       return;
     }
     scheduleLint();
+  });
+
+  $effect(() => {
+    // Basic mode and the Proofread button ask for an immediate lint pass.
+    const nonce = app.lintNonce;
+    if (nonce === handledLintNonce) {
+      return;
+    }
+    handledLintNonce = nonce;
+    runLintNow();
   });
 
   onMount(() => {

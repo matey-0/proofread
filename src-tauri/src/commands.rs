@@ -1,9 +1,16 @@
+use std::sync::Mutex;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
 use ts_rs::TS;
 
 use crate::lint::LintResult;
+use crate::llm::client::{self, CancellationToken, StreamOutcome};
+use crate::llm::prompts;
+use crate::llm::stream::retry_reason;
 use crate::presets::{self, Preset};
-use crate::settings::{self, Settings};
+use crate::settings::{self, Mode, Provider, Settings};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -11,6 +18,142 @@ use crate::settings::{self, Settings};
 pub struct AppConfig {
     pub settings: Settings,
     pub preset: Preset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "types.ts", rename_all = "lowercase")]
+pub enum LlmEventKind {
+    Started,
+    Snapshot,
+    Retry,
+    Done,
+    Error,
+    Cancelled,
+}
+
+/// Event sent to the UI on the `llm:event` channel during a proofread run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct LlmEvent {
+    pub run_id: u32,
+    pub kind: LlmEventKind,
+    pub text: Option<String>,
+    pub message: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub first_token_ms: Option<u32>,
+    pub total_ms: Option<u32>,
+    pub warning: Option<String>,
+}
+
+impl LlmEvent {
+    fn new(run_id: u32, kind: LlmEventKind) -> Self {
+        Self {
+            run_id,
+            kind,
+            text: None,
+            message: None,
+            provider: None,
+            model: None,
+            first_token_ms: None,
+            total_ms: None,
+            warning: None,
+        }
+    }
+
+    fn started(run_id: u32, provider: &str, model: &str) -> Self {
+        Self {
+            provider: Some(provider.to_owned()),
+            model: Some(model.to_owned()),
+            ..Self::new(run_id, LlmEventKind::Started)
+        }
+    }
+
+    fn snapshot(run_id: u32, text: &str) -> Self {
+        Self {
+            text: Some(text.to_owned()),
+            ..Self::new(run_id, LlmEventKind::Snapshot)
+        }
+    }
+
+    fn retry(run_id: u32, reason: &str) -> Self {
+        Self {
+            message: Some(reason.to_owned()),
+            ..Self::new(run_id, LlmEventKind::Retry)
+        }
+    }
+
+    fn done(run_id: u32, outcome: &StreamOutcome, text: String, warning: Option<String>) -> Self {
+        Self {
+            text: Some(text),
+            first_token_ms: Some(outcome.first_token_ms),
+            total_ms: Some(outcome.total_ms),
+            warning,
+            ..Self::new(run_id, LlmEventKind::Done)
+        }
+    }
+
+    fn error(run_id: u32, message: String) -> Self {
+        Self {
+            message: Some(message),
+            ..Self::new(run_id, LlmEventKind::Error)
+        }
+    }
+
+    fn cancelled(run_id: u32) -> Self {
+        Self::new(run_id, LlmEventKind::Cancelled)
+    }
+}
+
+struct ActiveRun {
+    id: u32,
+    cancel: CancellationToken,
+}
+
+/// Tracks the single in-flight LLM run so a new run or the Stop button can
+/// cancel it.
+#[derive(Default)]
+pub struct LlmRuns {
+    active: Mutex<Option<ActiveRun>>,
+}
+
+impl LlmRuns {
+    fn begin(&self, id: u32, cancel: CancellationToken) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = active.take() {
+            previous.cancel.cancel();
+        }
+        *active = Some(ActiveRun { id, cancel });
+    }
+
+    fn cancel_active(&self) -> bool {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match active.take() {
+            Some(run) => {
+                run.cancel.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn clear(&self, id: u32) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active.as_ref().is_some_and(|run| run.id == id) {
+            *active = None;
+        }
+    }
 }
 
 #[tauri::command]
@@ -67,4 +210,224 @@ pub fn save_preset(slug: String, preset: Preset) -> Result<(), String> {
 pub fn list_presets() -> Result<Vec<String>, String> {
     let config_dir = settings::config_dir()?;
     presets::list_presets(&config_dir)
+}
+
+/// Query `GET {base}/v1/models` for a provider (works before settings are
+/// saved, so the picker can be filled while editing).
+#[tauri::command]
+pub async fn list_models(provider: Provider, timeout_sec: u32) -> Result<Vec<String>, String> {
+    let timeout = Duration::from_secs(u64::from(timeout_sec.max(1)));
+    client::list_models(&provider, timeout)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Cancel whichever proofread run is in flight. Returns whether there was one.
+#[tauri::command]
+pub fn stop_proofread(state: State<'_, LlmRuns>) -> bool {
+    state.cancel_active()
+}
+
+/// Start a streaming proofread run. Emits `llm:event` messages tagged with
+/// `run_id`. Starting a new run cancels the previous one.
+#[tauri::command]
+pub async fn start_proofread(
+    app: AppHandle,
+    state: State<'_, LlmRuns>,
+    run_id: u32,
+    text: String,
+    preset: Preset,
+    settings: Settings,
+    mode: Mode,
+) -> Result<(), String> {
+    if mode == Mode::Basic {
+        return Err(
+            "Basic mode only uses the linters; switch to Standard or Best for the LLM.".to_owned(),
+        );
+    }
+    if text.trim().is_empty() {
+        return Err("Add some text to proofread first.".to_owned());
+    }
+
+    // Clicking Proofread again replaces the old run even if the new request
+    // turns out to be misconfigured.
+    state.cancel_active();
+
+    let mode_config = match mode {
+        Mode::Standard => &settings.modes.standard,
+        Mode::Best => &settings.modes.best,
+        Mode::Basic => unreachable!(),
+    };
+    let provider = Provider::find(&settings.providers, &mode_config.provider)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Provider “{}” isn't configured. Open settings to add it.",
+                mode_config.provider
+            )
+        })?;
+    let model = mode_config.model.trim().to_owned();
+    if model.is_empty() {
+        return Err(
+            "No model is selected for this mode. Open settings and choose a model.".to_owned(),
+        );
+    }
+
+    let cancel = CancellationToken::new();
+    state.begin(run_id, cancel.clone());
+    let task_app = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        run_proofread(
+            task_app.clone(),
+            run_id,
+            cancel,
+            provider,
+            model,
+            preset,
+            settings,
+            text,
+        )
+        .await;
+        task_app.state::<LlmRuns>().clear(run_id);
+    });
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_proofread(
+    app: AppHandle,
+    run_id: u32,
+    cancel: CancellationToken,
+    provider: Provider,
+    model: String,
+    preset: Preset,
+    settings: Settings,
+    text: String,
+) {
+    let emit = |event: LlmEvent| {
+        let _ = app.emit("llm:event", event);
+    };
+
+    let diagnostics = if preset.ground_with_linters {
+        let ground_preset = preset.clone();
+        let ground_text = text.clone();
+        let vale_path = settings.vale_path.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let config_dir = settings::config_dir().ok()?;
+            Some(
+                crate::lint::lint_text(
+                    &config_dir,
+                    &ground_text,
+                    &ground_preset,
+                    vale_path.as_deref(),
+                )
+                .diagnostics,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if cancel.is_cancelled() {
+        emit(LlmEvent::cancelled(run_id));
+        return;
+    }
+
+    emit(LlmEvent::started(run_id, &provider.id, &model));
+
+    let user_message = prompts::build_user_message(&text);
+    let mut system_prompt = prompts::build_system_prompt(&preset, &text, &diagnostics);
+    let temperature = prompts::temperature_for(&preset);
+    let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
+    let mut attempts = 0;
+
+    loop {
+        attempts += 1;
+        let result = client::stream_chat(
+            &provider,
+            &model,
+            &system_prompt,
+            &user_message,
+            temperature,
+            timeout,
+            &cancel,
+            |snapshot| emit(LlmEvent::snapshot(run_id, snapshot)),
+        )
+        .await;
+
+        match result {
+            Err(client::LlmError::Cancelled) => {
+                emit(LlmEvent::cancelled(run_id));
+                return;
+            }
+            Err(error) => {
+                emit(LlmEvent::error(run_id, error.to_string()));
+                return;
+            }
+            Ok(outcome) => {
+                if attempts == 1 {
+                    if let Some(reason) =
+                        retry_reason(&text, &outcome.cleanup, preset.correction_level)
+                    {
+                        emit(LlmEvent::retry(run_id, &reason));
+                        system_prompt =
+                            prompts::build_retry_system_prompt(&preset, &text, &diagnostics);
+                        continue;
+                    }
+                }
+                let warning = if attempts > 1 {
+                    retry_reason(&text, &outcome.cleanup, preset.correction_level)
+                        .map(|reason| format!("The retried reply still had a problem: {reason}."))
+                } else {
+                    None
+                };
+                let corrected = outcome.cleanup.text.clone();
+                emit(LlmEvent::done(run_id, &outcome, corrected, warning));
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starting_a_new_run_cancels_the_previous_one() {
+        let runs = LlmRuns::default();
+        let first = CancellationToken::new();
+        runs.begin(1, first.clone());
+        assert!(!first.is_cancelled());
+
+        let second = CancellationToken::new();
+        runs.begin(2, second.clone());
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+
+        assert!(runs.cancel_active());
+        assert!(second.is_cancelled());
+        assert!(!runs.cancel_active());
+    }
+
+    #[test]
+    fn clearing_a_finished_run_only_drops_matching_ids() {
+        let runs = LlmRuns::default();
+        let first = CancellationToken::new();
+        runs.begin(1, first.clone());
+        let second = CancellationToken::new();
+        runs.begin(2, second.clone());
+
+        runs.clear(1);
+        assert!(!second.is_cancelled());
+        runs.clear(2);
+        assert!(!runs.cancel_active());
+        assert!(!second.is_cancelled());
+    }
 }

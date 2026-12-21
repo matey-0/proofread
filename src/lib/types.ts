@@ -18,6 +18,13 @@ export type Language = "en-GB" | "en-US" | "en-CA" | "en-AU";
 
 export type LintResult = { diagnostics: Array<Diagnostic>, valeNotice: string | null, };
 
+/**
+ * Event sent to the UI on the `llm:event` channel during a proofread run.
+ */
+export type LlmEvent = { runId: number, kind: LlmEventKind, text: string | null, message: string | null, provider: string | null, model: string | null, firstTokenMs: number | null, totalMs: number | null, warning: string | null, };
+
+export type LlmEventKind = "started" | "snapshot" | "retry" | "done" | "error" | "cancelled";
+
 export type Mode = "basic" | "standard" | "best";
 
 export type ModeConfig = { provider: string, model: string, };
@@ -26,7 +33,7 @@ export type Modes = { standard: ModeConfig, best: ModeConfig, };
 
 export type Preset = { name: string, language: Language, formality: Formality, readingLevel: ReadingLevel, writingStyle: WritingStyle, correctionLevel: CorrectionLevel, context: string, enableHarper: boolean, enableVale: boolean, valeConfig: string, groundWithLinters: boolean, temperature: number | null, };
 
-export type Provider = { id: string, baseUrl: string, };
+export type Provider = { id: string, baseUrl: string, bearerToken: string | null, };
 
 export type ReadingLevel = "std" | "a1" | "a2" | "b1" | "b2" | "c1" | "c2";
 

@@ -1,5 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AppConfig, LintResult, Preset, Settings } from "./types";
+import type {
+  AppConfig,
+  LintResult,
+  Mode,
+  Preset,
+  Provider,
+  Settings,
+} from "./types";
 
 export function loadConfig(): Promise<AppConfig> {
   return invoke<AppConfig>("load_config");
@@ -27,4 +34,22 @@ export function listPresets(): Promise<string[]> {
 
 export function lint(text: string, preset: Preset, settings: Settings): Promise<LintResult> {
   return invoke<LintResult>("lint", { text, preset, settings });
+}
+
+export function listModels(provider: Provider, timeoutSec: number): Promise<string[]> {
+  return invoke<string[]>("list_models", { provider, timeoutSec });
+}
+
+export function startProofread(
+  runId: number,
+  text: string,
+  preset: Preset,
+  settings: Settings,
+  mode: Mode,
+): Promise<void> {
+  return invoke<void>("start_proofread", { runId, text, preset, settings, mode });
+}
+
+export function stopProofread(): Promise<boolean> {
+  return invoke<boolean>("stop_proofread");
 }

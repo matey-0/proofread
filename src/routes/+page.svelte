@@ -1,13 +1,52 @@
 <script lang="ts">
+  import { onDestroy, onMount } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import InputPane from "../components/InputPane.svelte";
   import OutputPane from "../components/OutputPane.svelte";
+  import SettingsDialog from "../components/SettingsDialog.svelte";
   import StatusBar from "../components/StatusBar.svelte";
+  import TopBar from "../components/TopBar.svelte";
   import { app } from "$lib/stores/app.svelte";
+  import type { LlmEvent } from "$lib/types";
+
+  let unlisten: UnlistenFn | undefined;
+  let disposed = false;
+
+  function onKeydown(event: KeyboardEvent): void {
+    if (app.settingsOpen || event.isComposing) {
+      return;
+    }
+    if (event.ctrlKey && event.key === "Enter" && !event.repeat) {
+      event.preventDefault();
+      void app.runProofread();
+    }
+  }
+
+  onMount(() => {
+    window.addEventListener("keydown", onKeydown);
+    void listen<LlmEvent>("llm:event", (event) => {
+      app.handleLlmEvent(event.payload);
+    }).then((stop) => {
+      if (disposed) {
+        stop();
+      } else {
+        unlisten = stop;
+      }
+    });
+  });
+
+  onDestroy(() => {
+    disposed = true;
+    window.removeEventListener("keydown", onKeydown);
+    unlisten?.();
+  });
 </script>
 
 <main class="workspace">
+  <TopBar />
+
   {#if app.error}
-    <p class="error" role="alert">Couldn't load settings: {app.error}</p>
+    <p class="error" role="alert">{app.error}</p>
   {/if}
 
   {#if app.valeNotice}
@@ -32,6 +71,10 @@
   <StatusBar />
 </main>
 
+{#if app.settingsOpen}
+  <SettingsDialog />
+{/if}
+
 <style>
   .workspace {
     height: 100vh;
@@ -47,6 +90,8 @@
     color: var(--danger);
     background: var(--bg-raised);
     border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+    white-space: pre-wrap;
   }
 
   .notice {

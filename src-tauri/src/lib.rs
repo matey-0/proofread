@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod lint;
+pub mod llm;
 pub mod offsets;
 pub mod presets;
 pub mod settings;
@@ -7,6 +8,7 @@ pub mod settings;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(commands::LlmRuns::default())
         .invoke_handler(tauri::generate_handler![
             commands::load_config,
             commands::load_settings,
@@ -15,6 +17,9 @@ pub fn run() {
             commands::save_preset,
             commands::list_presets,
             commands::lint,
+            commands::list_models,
+            commands::start_proofread,
+            commands::stop_proofread,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

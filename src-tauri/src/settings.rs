@@ -39,6 +39,9 @@ pub enum Mode {
 pub struct Provider {
     pub id: String,
     pub base_url: String,
+    // Optional `Authorization: Bearer` token for endpoints that require one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearer_token: Option<String>,
 }
 
 impl Default for Provider {
@@ -46,7 +49,15 @@ impl Default for Provider {
         Self {
             id: DEFAULT_PROVIDER_ID.to_owned(),
             base_url: DEFAULT_BASE_URL.to_owned(),
+            bearer_token: None,
         }
+    }
+}
+
+impl Provider {
+    /// Look up a provider by its configured id.
+    pub fn find<'a>(providers: &'a [Provider], id: &str) -> Option<&'a Provider> {
+        providers.iter().find(|provider| provider.id == id)
     }
 }
 
@@ -212,6 +223,7 @@ mod tests {
             vec![Provider {
                 id: "local".to_owned(),
                 base_url: "http://127.0.0.1:8080".to_owned(),
+                bearer_token: None,
             }]
         );
         assert_eq!(settings.modes.standard.provider, "local");
