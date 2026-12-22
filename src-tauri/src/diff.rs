@@ -111,6 +111,64 @@ fn normalize_char(ch: char) -> char {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TypographyStyle {
+    curly_apostrophes: bool,
+    curly_double_quotes: bool,
+}
+
+fn typography_style(text: &str) -> TypographyStyle {
+    TypographyStyle {
+        curly_apostrophes: text.contains('’') || text.contains('‘'),
+        curly_double_quotes: text.contains('“') || text.contains('”'),
+    }
+}
+
+fn is_opening_quote_context(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(ch) => {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '(' | '[' | '{' | '<' | '—' | '–' | '-' | '“' | '‘' | '"' | '\''
+                )
+        }
+    }
+}
+
+/// Convert straight quotes/apostrophes in newly inserted text to curly ones
+/// when the source document already uses curly typography. Equal tokens keep
+/// their original glyphs (`changed_mask` marks which characters came from the
+/// model rather than the original).
+fn apply_curly_typography(text: &str, changed_mask: &[bool], style: TypographyStyle) -> String {
+    if !style.curly_apostrophes && !style.curly_double_quotes {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (index, ch) in chars.iter().copied().enumerate() {
+        let changed = changed_mask.get(index).copied().unwrap_or(true);
+        if changed && ch == '\'' && style.curly_apostrophes {
+            let prev = index.checked_sub(1).map(|i| chars[i]);
+            let next = chars.get(index + 1).copied();
+            let opening = is_opening_quote_context(prev)
+                && next.is_some_and(|next| is_word_char(next) || next == '"' || next == '“');
+            out.push(if opening { '‘' } else { '’' });
+        } else if changed && ch == '"' && style.curly_double_quotes {
+            let prev = index.checked_sub(1).map(|i| chars[i]);
+            out.push(if is_opening_quote_context(prev) {
+                '“'
+            } else {
+                '”'
+            });
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn normalize_whitespace_into(text: &str, out: &mut String) {
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -454,20 +512,27 @@ pub fn diff_corrections(
     let mut corrections = Vec::with_capacity(hunks.len());
     let mut added_words = 0usize;
     let mut removed_words = 0usize;
+    let style = typography_style(original);
 
     for (index, hunk) in hunks.into_iter().enumerate() {
         let (byte_start, byte_end) = old_span_bytes(&old_tokens, &hunk.old, original);
         let orig = original[byte_start..byte_end].to_owned();
 
         let mut replacement = String::new();
+        let mut replacement_changed = Vec::new();
         for new_index in hunk.new.clone() {
             let token = &new_tokens[new_index];
-            if let Some(old_index) = equal_new_to_old[new_index] {
-                replacement.push_str(old_tokens[old_index].text);
+            let (text, changed) = if let Some(old_index) = equal_new_to_old[new_index] {
+                (old_tokens[old_index].text, false)
             } else {
-                replacement.push_str(token.text);
+                (token.text, true)
+            };
+            replacement.push_str(text);
+            for _ in 0..text.chars().count() {
+                replacement_changed.push(changed);
             }
         }
+        let replacement = apply_curly_typography(&replacement, &replacement_changed, style);
 
         let orig_start = byte_to_utf16(original, byte_start);
         let orig_end = byte_to_utf16(original, byte_end);
@@ -564,6 +629,59 @@ mod tests {
         String::from_utf16(&units[start..end]).unwrap()
     }
 
+    fn normalize_typography(text: &str) -> String {
+        text.chars()
+            .map(|ch| match ch {
+                '’' | '‘' => '\'',
+                '“' | '”' => '"',
+                '–' | '—' => '-',
+                other => other,
+            })
+            .collect()
+    }
+
+    fn assert_accept_all(name: &str, original: &str, corrected: &str, corrections: &[Correction]) {
+        let accepted = resolve_output(
+            original,
+            corrections,
+            &states(corrections.len(), CorrectionState::Accepted),
+        );
+        assert_eq!(
+            normalize_typography(&accepted),
+            normalize_typography(corrected),
+            "{name}"
+        );
+
+        let original_bytes = original.as_bytes();
+        let accepted_bytes = accepted.as_bytes();
+        let mut orig_cursor = 0usize;
+        let mut out_cursor = 0usize;
+        for correction in corrections {
+            let start = utf16_to_byte(original, correction.orig_start);
+            let end = utf16_to_byte(original, correction.orig_end);
+            assert!(
+                orig_cursor <= start && start <= end,
+                "{name}: {}",
+                correction.id
+            );
+            let unchanged = &original_bytes[orig_cursor..start];
+            assert_eq!(
+                &accepted_bytes[out_cursor..out_cursor + unchanged.len()],
+                unchanged,
+                "{name}: unchanged region before {}",
+                correction.id
+            );
+            out_cursor += unchanged.len() + correction.replacement.len();
+            orig_cursor = end;
+        }
+        let remaining = &original_bytes[orig_cursor..];
+        assert_eq!(
+            &accepted_bytes[out_cursor..],
+            remaining,
+            "{name}: unchanged trailing region"
+        );
+    }
+
     fn expected_output(
         original: &str,
         corrections: &[Correction],
@@ -655,6 +773,51 @@ mod tests {
             ),
             "It’s the “best” — really"
         );
+    }
+
+    #[test]
+    fn regression_typography_flattening_preserves_original_outside_real_change() {
+        let original = "It’s “fine” — really, isn’t it? The edit’s here — done.";
+        let corrected = "It's \"fine\" - really, isn't it? The edit is here - done.";
+        let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
+        assert_eq!(result.corrections.len(), 1, "{:?}", result.corrections);
+        let correction = &result.corrections[0];
+        assert_eq!(correction.orig, "edit’s");
+        assert_eq!(correction.replacement, "edit is");
+
+        let rejected = resolve_output(
+            original,
+            &result.corrections,
+            &states(result.corrections.len(), CorrectionState::Rejected),
+        );
+        assert_eq!(rejected.as_bytes(), original.as_bytes());
+
+        let accepted = resolve_output(
+            original,
+            &result.corrections,
+            &states(result.corrections.len(), CorrectionState::Accepted),
+        );
+        assert_eq!(
+            accepted,
+            "It’s “fine” — really, isn’t it? The edit is here — done."
+        );
+    }
+
+    #[test]
+    fn inserted_straight_quotes_follow_curly_document_typography() {
+        let original = "It’s “okay”: teh.";
+        let corrected = "It's \"okay\": \"the\".";
+        let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
+        assert_eq!(result.corrections.len(), 1, "{:?}", result.corrections);
+        let correction = &result.corrections[0];
+        assert_eq!(correction.orig, "teh.");
+        assert_eq!(correction.replacement, "“the”.");
+        let accepted = resolve_output(
+            original,
+            &result.corrections,
+            &states(result.corrections.len(), CorrectionState::Accepted),
+        );
+        assert_eq!(accepted, "It’s “okay”: “the”.");
     }
 
     #[test]
@@ -843,12 +1006,7 @@ mod tests {
                     correction.id
                 );
             }
-            let accepted = resolve_output(
-                original,
-                &result.corrections,
-                &states(result.corrections.len(), CorrectionState::Accepted),
-            );
-            assert_eq!(accepted, *corrected, "{name}");
+            assert_accept_all(name, original, corrected, &result.corrections);
             let rejected = resolve_output(
                 original,
                 &result.corrections,
@@ -894,12 +1052,48 @@ mod tests {
             "{:?}",
             result.corrections
         );
-        let accepted = resolve_output(
-            original,
-            &result.corrections,
-            &states(result.corrections.len(), CorrectionState::Accepted),
+        assert_accept_all("sample3", original, corrected, &result.corrections);
+    }
+
+    const EXHAUSTIVE_HUNK_LIMIT: usize = 16;
+    const RANDOM_SAMPLE_COUNT: usize = 4096;
+    const RANDOM_SAMPLE_SEED: u64 = 0x5EED_1234_ABCD_EF01;
+
+    /// SplitMix64: a tiny deterministic PRNG for fixed-seed state sampling.
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn random_states(count: usize, rng: &mut u64) -> Vec<CorrectionState> {
+        (0..count)
+            .map(|_| match next_random(rng) % 3 {
+                0 => CorrectionState::Pending,
+                1 => CorrectionState::Accepted,
+                _ => CorrectionState::Rejected,
+            })
+            .collect()
+    }
+
+    fn assert_state_output(
+        name: &str,
+        original: &str,
+        corrections: &[Correction],
+        states_vec: &[CorrectionState],
+    ) {
+        let output = resolve_output(original, corrections, states_vec);
+        assert_eq!(
+            output,
+            expected_output(original, corrections, states_vec),
+            "{name}: states {states_vec:?}"
         );
-        assert_eq!(accepted, corrected);
+        assert!(
+            std::str::from_utf8(output.as_bytes()).is_ok(),
+            "{name}: output must be valid UTF-8"
+        );
     }
 
     #[test]
@@ -907,29 +1101,39 @@ mod tests {
         for (name, original, corrected) in FIXTURES {
             let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
             let count = result.corrections.len();
-            assert!(count <= 8, "{name} fixture has too many hunks ({count})");
-            let combinations = 3usize.pow(count as u32);
-            for mut code in 0..combinations {
-                let mut states_vec = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let state = match code % 3 {
-                        0 => CorrectionState::Pending,
-                        1 => CorrectionState::Accepted,
-                        _ => CorrectionState::Rejected,
-                    };
-                    states_vec.push(state);
-                    code /= 3;
+            if count <= EXHAUSTIVE_HUNK_LIMIT {
+                let combinations = 3usize.pow(count as u32);
+                for mut code in 0..combinations {
+                    let mut states_vec = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let state = match code % 3 {
+                            0 => CorrectionState::Pending,
+                            1 => CorrectionState::Accepted,
+                            _ => CorrectionState::Rejected,
+                        };
+                        states_vec.push(state);
+                        code /= 3;
+                    }
+                    assert_state_output(name, original, &result.corrections, &states_vec);
                 }
-                let output = resolve_output(original, &result.corrections, &states_vec);
-                assert_eq!(
-                    output,
-                    expected_output(original, &result.corrections, &states_vec),
-                    "{name}: states {states_vec:?}"
+            } else {
+                assert_state_output(
+                    name,
+                    original,
+                    &result.corrections,
+                    &states(count, CorrectionState::Accepted),
                 );
-                assert!(
-                    std::str::from_utf8(output.as_bytes()).is_ok(),
-                    "{name}: output must be valid UTF-8"
+                assert_state_output(
+                    name,
+                    original,
+                    &result.corrections,
+                    &states(count, CorrectionState::Rejected),
                 );
+                let mut rng = RANDOM_SAMPLE_SEED;
+                for _ in 0..RANDOM_SAMPLE_COUNT {
+                    let states_vec = random_states(count, &mut rng);
+                    assert_state_output(name, original, &result.corrections, &states_vec);
+                }
             }
         }
 
@@ -962,12 +1166,7 @@ mod tests {
     fn property_all_rejected_equals_original_byte_for_byte() {
         for (name, original, corrected) in FIXTURES {
             let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
-            let accepted = resolve_output(
-                original,
-                &result.corrections,
-                &states(result.corrections.len(), CorrectionState::Accepted),
-            );
-            assert_eq!(accepted, *corrected, "{name}");
+            assert_accept_all(name, original, corrected, &result.corrections);
             let rejected = resolve_output(
                 original,
                 &result.corrections,
@@ -999,5 +1198,47 @@ mod tests {
         assert_eq!(result.corrections.len(), 4, "{:?}", result.corrections);
         assert_eq!(result.added_words, 2);
         assert_eq!(result.removed_words, 2);
+    }
+
+    #[test]
+    fn correction_levels_behave_on_the_fixtures() {
+        for (name, original, corrected) in FIXTURES {
+            for level in [
+                CorrectionLevel::Light,
+                CorrectionLevel::Standard,
+                CorrectionLevel::Comprehensive,
+            ] {
+                let result = diff_corrections(original, corrected, &[], level);
+                assert_accept_all(name, original, corrected, &result.corrections);
+                let rejected = resolve_output(
+                    original,
+                    &result.corrections,
+                    &states(result.corrections.len(), CorrectionState::Rejected),
+                );
+                assert_eq!(rejected.as_bytes(), original.as_bytes(), "{name} {level:?}");
+                if level != CorrectionLevel::Comprehensive {
+                    assert!(
+                        result
+                            .corrections
+                            .iter()
+                            .all(|c| c.severity != CorrectionSeverity::High),
+                        "{name} {level:?}: {:?}",
+                        result.corrections
+                    );
+                }
+            }
+        }
+
+        let (_, original, corrected) = FIXTURES[2];
+        let comprehensive =
+            diff_corrections(original, corrected, &[], CorrectionLevel::Comprehensive);
+        assert!(
+            comprehensive
+                .corrections
+                .iter()
+                .any(|c| c.severity == CorrectionSeverity::High),
+            "{:?}",
+            comprehensive.corrections
+        );
     }
 }
