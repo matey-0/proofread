@@ -149,6 +149,47 @@ mod tests {
     }
 
     #[test]
+    fn preset_language_controls_harper_dialect() {
+        let dir = test_temp_dir("lint-dialect");
+        let text = "The colour is nice.";
+        let mut preset = Preset::default();
+        preset.enable_vale = false;
+
+        let british = lint_text(&dir, text, &preset, None);
+        assert!(
+            british.diagnostics.iter().all(|diagnostic| {
+                utf16_slice(text, diagnostic.start, diagnostic.end) != "colour"
+            })
+        );
+
+        preset.language = crate::presets::Language::EnUs;
+        let american = lint_text(&dir, text, &preset, None);
+        assert!(american.diagnostics.iter().any(|diagnostic| {
+            diagnostic.source == DiagnosticSource::Harper
+                && utf16_slice(text, diagnostic.start, diagnostic.end) == "colour"
+        }));
+
+        preset.enable_harper = false;
+        let harper_off = lint_text(&dir, text, &preset, None);
+        assert!(harper_off.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn vale_toggle_controls_vale_notice() {
+        let dir = test_temp_dir("lint-vale-toggle");
+        let mut preset = Preset::default();
+        preset.enable_vale = false;
+        let result = lint_text(
+            &dir,
+            "This is teh best.",
+            &preset,
+            Some("/definitely/not/a/real/vale-binary"),
+        );
+        assert_eq!(result.vale_notice, None);
+        assert!(!result.diagnostics.is_empty());
+    }
+
+    #[test]
     fn missing_vale_is_a_notice_not_a_failure() {
         let dir = test_temp_dir("lint-vale-missing");
         let mut preset = Preset::default();

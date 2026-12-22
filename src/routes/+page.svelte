@@ -14,7 +14,28 @@
   let disposed = false;
 
   function onKeydown(event: KeyboardEvent): void {
-    if (app.settingsOpen || event.isComposing) {
+    if (event.isComposing) {
+      return;
+    }
+    if (
+      event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.repeat &&
+      (event.key === "," || event.code === "Comma")
+    ) {
+      event.preventDefault();
+      if (!app.settingsOpen) {
+        app.openSettings();
+      }
+      return;
+    }
+    if (app.settingsOpen) {
+      return;
+    }
+    if (event.key === "Escape" && app.presetPopoverOpen) {
+      event.preventDefault();
+      app.closePresetPopover();
       return;
     }
     if (event.ctrlKey && event.key === "Enter" && !event.repeat) {

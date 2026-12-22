@@ -10,7 +10,7 @@ use crate::lint::LintResult;
 use crate::llm::client::{self, CancellationToken, StreamOutcome};
 use crate::llm::prompts;
 use crate::llm::stream::retry_reason;
-use crate::presets::{self, Preset};
+use crate::presets::{self, Preset, PresetSummary};
 use crate::settings::{self, Mode, Provider, Settings};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -217,9 +217,66 @@ pub fn save_preset(slug: String, preset: Preset) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn list_presets() -> Result<Vec<String>, String> {
+pub fn list_presets() -> Result<Vec<PresetSummary>, String> {
     let config_dir = settings::config_dir()?;
     presets::list_presets(&config_dir)
+}
+
+/// Save the current preset under a new name/slug and make it active.
+#[tauri::command]
+pub fn save_preset_as(name: String, preset: Preset) -> Result<String, String> {
+    let config_dir = settings::config_dir()?;
+    let slug = presets::create_preset(&config_dir, &name, &preset)?;
+    let mut settings = settings::load_settings(&config_dir)?;
+    settings.active_preset = slug.clone();
+    settings::save_settings(&config_dir, &settings)?;
+    Ok(slug)
+}
+
+/// Rename a preset to a new display name (and derived slug), saving `preset`
+/// under the new slug. Updates `settings.activePreset` when it was active.
+#[tauri::command]
+pub fn rename_preset(
+    old_slug: String,
+    new_name: String,
+    mut preset: Preset,
+) -> Result<String, String> {
+    let config_dir = settings::config_dir()?;
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err("Preset name cannot be empty.".to_owned());
+    }
+    let new_slug = presets::slugify(trimmed);
+    preset.name = trimmed.to_owned();
+    presets::rename_preset(&config_dir, &old_slug, &new_slug, &preset)?;
+    let mut settings = settings::load_settings(&config_dir)?;
+    if settings.active_preset == old_slug {
+        settings.active_preset = new_slug.clone();
+        settings::save_settings(&config_dir, &settings)?;
+    }
+    Ok(new_slug)
+}
+
+/// Delete a preset. When the active preset is deleted, switch to the default
+/// preset if present, otherwise the first remaining one, and return its slug.
+#[tauri::command]
+pub fn delete_preset(slug: String) -> Result<Option<String>, String> {
+    let config_dir = settings::config_dir()?;
+    let mut settings = settings::load_settings(&config_dir)?;
+    presets::delete_preset(&config_dir, &slug)?;
+    if settings.active_preset != slug {
+        return Ok(None);
+    }
+    let remaining = presets::list_presets(&config_dir)?;
+    let next = remaining
+        .iter()
+        .find(|preset| preset.slug == presets::DEFAULT_PRESET_SLUG)
+        .or_else(|| remaining.first())
+        .map(|preset| preset.slug.clone())
+        .ok_or_else(|| "Keep at least one preset.".to_owned())?;
+    settings.active_preset = next.clone();
+    settings::save_settings(&config_dir, &settings)?;
+    Ok(Some(next))
 }
 
 /// Query `GET {base}/v1/models` for a provider (works before settings are

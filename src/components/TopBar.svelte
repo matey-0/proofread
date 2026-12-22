@@ -1,30 +1,141 @@
 <script lang="ts">
   import { app } from "$lib/stores/app.svelte";
-  import type { Mode } from "$lib/types";
+  import type { Language, Mode } from "$lib/types";
+  import PresetPopover from "./PresetPopover.svelte";
 
   const modes: { value: Mode; label: string }[] = [
     { value: "basic", label: "Basic" },
     { value: "standard", label: "Standard" },
     { value: "best", label: "Best" },
   ];
+
+  const languages: { value: Language; label: string }[] = [
+    { value: "en-GB", label: "English (UK)" },
+    { value: "en-US", label: "English (US)" },
+    { value: "en-CA", label: "English (Canada)" },
+    { value: "en-AU", label: "English (Australia)" },
+  ];
+
+  let presetAnchor = $state<HTMLDivElement | undefined>();
+
+  function chooseLanguage(event: Event): void {
+    const language = (event.currentTarget as HTMLSelectElement).value as Language;
+    app.updatePreset({ language });
+  }
+
+  function onWindowPointerDown(event: PointerEvent): void {
+    if (!app.presetPopoverOpen || !presetAnchor) {
+      return;
+    }
+    const target = event.target as Node | null;
+    if (target && !presetAnchor.contains(target)) {
+      app.closePresetPopover();
+    }
+  }
 </script>
 
+<svelte:window onpointerdown={onWindowPointerDown} />
+
 <header class="top-bar">
-  <div class="actions">
-    <button
-      type="button"
-      class="primary"
-      onclick={() => app.runProofread()}
-      disabled={app.inputText.trim().length === 0 || !app.settings || !app.preset}
-      title="Proofread (Ctrl+Enter)"
-    >
-      Proofread
-    </button>
-    {#if app.isStreaming}
-      <button type="button" class="stop" onclick={() => app.stop()}>
-        Stop
+  <div class="left">
+    <div class="actions">
+      <button
+        type="button"
+        class="primary"
+        onclick={() => app.runProofread()}
+        disabled={app.inputText.trim().length === 0 || !app.settings || !app.preset}
+        title="Proofread (Ctrl+Enter)"
+      >
+        Proofread
       </button>
-    {/if}
+      {#if app.isStreaming}
+        <button type="button" class="stop" onclick={() => app.stop()}>
+          Stop
+        </button>
+      {/if}
+    </div>
+
+    <div class="language-select">
+      <select
+        aria-label="Language"
+        value={app.preset?.language ?? "en-GB"}
+        onchange={chooseLanguage}
+        disabled={!app.preset}
+      >
+        {#each languages as option (option.value)}
+          <option value={option.value}>{option.label}</option>
+        {/each}
+      </select>
+      <svg
+        class="language-chevron"
+        viewBox="0 0 24 24"
+        width="14"
+        height="14"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.8"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="m7 15 5 5 5-5" />
+        <path d="m7 9 5-5 5 5" />
+      </svg>
+    </div>
+
+    <div class="divider" aria-hidden="true"></div>
+
+    <div class="preset-anchor" bind:this={presetAnchor}>
+      <button
+        type="button"
+        class={app.presetPopoverOpen
+          ? "icon-button preset-button active"
+          : "icon-button preset-button"}
+        aria-haspopup="dialog"
+        aria-expanded={app.presetPopoverOpen}
+        aria-label="Presets"
+        title={
+          app.preset
+            ? `Presets – ${app.preset.name}${app.presetDirty ? " (unsaved changes)" : ""}`
+            : "Presets"
+        }
+        onclick={() => app.togglePresetPopover()}
+        disabled={!app.preset}
+      >
+        <svg
+          viewBox="0 0 24 24"
+          width="18"
+          height="18"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.7"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M3 8h7" />
+          <path d="M14 8h3" />
+          <circle cx="12" cy="8" r="2" />
+          <path d="M3 14h10" />
+          <path d="M17 14h4" />
+          <circle cx="14" cy="14" r="2" />
+          <path d="M3 20h5" />
+          <path d="M12 20h9" />
+          <circle cx="10" cy="20" r="2" />
+          <path
+            d="M20 2.5l.6 1.2 1.3.2-.95.9.23 1.3-1.18-.6-1.18.6.23-1.3-.95-.9 1.3-.2z"
+            fill="currentColor"
+            stroke="none"
+          />
+        </svg>
+        {#if !app.isDefaultPreset || app.presetDirty}
+          <span class="preset-badge" aria-hidden="true"></span>
+        {/if}
+      </button>
+      {#if app.presetPopoverOpen}
+        <PresetPopover />
+      {/if}
+    </div>
   </div>
 
   <div class="controls">
@@ -80,11 +191,91 @@
     flex-shrink: 0;
   }
 
+  .left,
   .actions,
   .controls {
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+
+  .left {
+    min-width: 0;
+  }
+
+  .divider {
+    width: 1px;
+    height: 20px;
+    background: var(--border);
+    flex-shrink: 0;
+  }
+
+  .language-select {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .language-select select {
+    height: 30px;
+    padding: 0 24px 0 8px;
+    appearance: none;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  .language-select select:hover:not(:disabled) {
+    background: var(--bg-raised);
+    border-color: var(--border);
+  }
+
+  .language-select select:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .language-select select:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .language-chevron {
+    position: absolute;
+    right: 7px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--text-muted);
+    pointer-events: none;
+  }
+
+  .preset-anchor {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .preset-button {
+    position: relative;
+  }
+
+  .preset-button.active {
+    color: var(--text);
+    background: var(--bg-raised);
+    border-color: var(--border);
+  }
+
+  .preset-badge {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
   }
 
   .primary {

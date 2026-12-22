@@ -1,4 +1,15 @@
-import { loadConfig, saveSettings, startProofread, stopProofread } from "../api";
+import {
+  deletePreset as deletePresetRequest,
+  listPresets,
+  loadConfig,
+  loadPreset as loadPresetRequest,
+  renamePreset as renamePresetRequest,
+  savePreset as savePresetRequest,
+  savePresetAs as savePresetAsRequest,
+  saveSettings,
+  startProofread,
+  stopProofread,
+} from "../api";
 import { resolveOutput } from "../corrections";
 import {
   type Correction,
@@ -7,9 +18,12 @@ import {
   type Mode,
   type ModeConfig,
   type Preset,
+  type PresetSummary,
   type Settings,
   type Theme,
 } from "../types";
+
+const AUTO_PROOFREAD_DEBOUNCE_MS = 800;
 
 export type OutputStatus = "idle" | "streaming" | "done" | "error" | "cancelled";
 
@@ -75,17 +89,29 @@ export class AppStore {
   output = $state<OutputState>(emptyOutput());
   outputView = $state<"diff" | "clean">("diff");
   settingsOpen = $state(false);
+  presetPopoverOpen = $state(false);
+  presets = $state<PresetSummary[]>([]);
+  presetDirty = $state(false);
+  presetError = $state<string | null>(null);
   lintNonce = $state(0);
   private dismissedValeNotice: string | null = null;
   private nextRunId = 1;
+  private autoProofreadTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastProofreadText: string | null = null;
 
   async load(): Promise<void> {
     try {
       const config = await loadConfig();
       this.settings = config.settings;
       this.preset = config.preset;
+      this.presetDirty = false;
       this.error = null;
       applyTheme(config.settings.theme);
+      try {
+        this.presets = await listPresets();
+      } catch (listError) {
+        this.presetError = `Couldn't list presets: ${errorMessage(listError)}`;
+      }
     } catch (error) {
       this.error = `Couldn't load settings: ${errorMessage(error)}`;
     } finally {
@@ -95,6 +121,14 @@ export class AppStore {
 
   get isStreaming(): boolean {
     return this.output.status === "streaming";
+  }
+
+  get activePresetSlug(): string {
+    return this.settings?.activePreset ?? "default-uk";
+  }
+
+  get isDefaultPreset(): boolean {
+    return this.activePresetSlug === "default-uk";
   }
 
   /** True when the input has changed since the run that produced the corrections. */
@@ -204,6 +238,7 @@ export class AppStore {
     if (!settings || settings.activeMode === mode) {
       return;
     }
+    this.cancelAutoProofread();
     const previous = settings.activeMode;
     const runIdAtStart = this.output.runId;
     settings.activeMode = mode;
@@ -240,7 +275,32 @@ export class AppStore {
   }
 
   setInputText(text: string): void {
+    if (text === this.inputText) {
+      return;
+    }
     this.inputText = text;
+    this.cancelAutoProofread();
+  }
+
+  updatePreset(patch: Partial<Preset>): void {
+    const current = this.preset;
+    if (!current) {
+      return;
+    }
+    const next: Preset = { ...current, ...patch };
+    if (patch.context !== undefined) {
+      next.context = patch.context.slice(0, 500);
+    }
+    const changed = (Object.keys(patch) as (keyof Preset)[]).some(
+      (key) => next[key] !== current[key],
+    );
+    if (!changed) {
+      return;
+    }
+    this.preset = next;
+    this.presetDirty = true;
+    this.presetError = null;
+    this.scheduleAutoProofread();
   }
 
   requestLint(): void {
@@ -257,6 +317,8 @@ export class AppStore {
     if (text.trim().length === 0) {
       return;
     }
+    this.cancelAutoProofread();
+    this.lastProofreadText = text;
     this.requestLint();
     if (settings.activeMode === "basic") {
       return;
@@ -390,11 +452,195 @@ export class AppStore {
   }
 
   openSettings(): void {
+    this.presetPopoverOpen = false;
     this.settingsOpen = true;
   }
 
   closeSettings(): void {
     this.settingsOpen = false;
+  }
+
+  togglePresetPopover(): void {
+    if (this.presetPopoverOpen) {
+      this.closePresetPopover();
+    } else {
+      this.openPresetPopover();
+    }
+  }
+
+  openPresetPopover(): void {
+    if (!this.preset) {
+      return;
+    }
+    this.presetPopoverOpen = true;
+    this.presetError = null;
+    void this.refreshPresets();
+  }
+
+  closePresetPopover(): void {
+    this.presetPopoverOpen = false;
+  }
+
+  async refreshPresets(): Promise<void> {
+    try {
+      this.presets = await listPresets();
+    } catch (error) {
+      this.presetError = `Couldn't list presets: ${errorMessage(error)}`;
+    }
+  }
+
+  async selectPreset(slug: string): Promise<boolean> {
+    const settings = this.settings;
+    if (!settings) {
+      return false;
+    }
+    if (settings.activePreset === slug) {
+      return true;
+    }
+    this.presetError = null;
+    try {
+      const preset = await loadPresetRequest(slug);
+      const nextSettings = { ...settings, activePreset: slug };
+      await saveSettings(nextSettings);
+      this.settings = nextSettings;
+      this.preset = preset;
+      this.presetDirty = false;
+      this.scheduleAutoProofread();
+      return true;
+    } catch (error) {
+      this.presetError = `Couldn't switch preset: ${errorMessage(error)}`;
+      return false;
+    }
+  }
+
+  async savePreset(): Promise<boolean> {
+    const settings = this.settings;
+    const preset = this.preset;
+    if (!settings || !preset) {
+      return false;
+    }
+    this.presetError = null;
+    try {
+      await savePresetRequest(settings.activePreset, preset);
+      this.presetDirty = false;
+      await this.refreshPresets();
+      return true;
+    } catch (error) {
+      this.presetError = `Couldn't save preset: ${errorMessage(error)}`;
+      return false;
+    }
+  }
+
+  async savePresetAs(name: string): Promise<boolean> {
+    const settings = this.settings;
+    const preset = this.preset;
+    if (!settings || !preset) {
+      return false;
+    }
+    const trimmed = name.trim();
+    if (!trimmed) {
+      this.presetError = "Preset name cannot be empty.";
+      return false;
+    }
+    this.presetError = null;
+    const updated = { ...preset, name: trimmed };
+    try {
+      const slug = await savePresetAsRequest(trimmed, updated);
+      this.settings = { ...settings, activePreset: slug };
+      this.preset = updated;
+      this.presetDirty = false;
+      await this.refreshPresets();
+      return true;
+    } catch (error) {
+      this.presetError = `Couldn't save preset: ${errorMessage(error)}`;
+      return false;
+    }
+  }
+
+  async renamePreset(newName: string): Promise<boolean> {
+    const settings = this.settings;
+    const preset = this.preset;
+    if (!settings || !preset) {
+      return false;
+    }
+    const trimmed = newName.trim();
+    if (!trimmed) {
+      this.presetError = "Preset name cannot be empty.";
+      return false;
+    }
+    this.presetError = null;
+    const updated = { ...preset, name: trimmed };
+    try {
+      const newSlug = await renamePresetRequest(
+        settings.activePreset,
+        trimmed,
+        updated,
+      );
+      this.preset = updated;
+      if (newSlug !== settings.activePreset) {
+        this.settings = { ...settings, activePreset: newSlug };
+      }
+      this.presetDirty = false;
+      await this.refreshPresets();
+      return true;
+    } catch (error) {
+      this.presetError = `Couldn't rename preset: ${errorMessage(error)}`;
+      return false;
+    }
+  }
+
+  async deletePreset(slug: string): Promise<boolean> {
+    const settings = this.settings;
+    if (!settings) {
+      return false;
+    }
+    this.presetError = null;
+    try {
+      const nextActive = await deletePresetRequest(slug);
+      if (nextActive !== null) {
+        const nextPreset = await loadPresetRequest(nextActive);
+        this.settings = { ...settings, activePreset: nextActive };
+        this.preset = nextPreset;
+        this.presetDirty = false;
+      }
+      await this.refreshPresets();
+      if (nextActive !== null) {
+        this.scheduleAutoProofread();
+      }
+      return true;
+    } catch (error) {
+      this.presetError = `Couldn't delete preset: ${errorMessage(error)}`;
+      return false;
+    }
+  }
+
+  private shouldAutoProofread(): boolean {
+    return Boolean(
+      this.settings &&
+        this.preset &&
+        this.inputText.trim().length > 0 &&
+        this.lastProofreadText === this.inputText,
+    );
+  }
+
+  private scheduleAutoProofread(): void {
+    this.cancelAutoProofread();
+    if (!this.shouldAutoProofread()) {
+      return;
+    }
+    this.autoProofreadTimer = setTimeout(() => {
+      this.autoProofreadTimer = undefined;
+      if (this.shouldAutoProofread()) {
+        void this.runProofread();
+      }
+    }, AUTO_PROOFREAD_DEBOUNCE_MS);
+  }
+
+  private cancelAutoProofread(): void {
+    if (this.autoProofreadTimer !== undefined) {
+      clearTimeout(this.autoProofreadTimer);
+      this.autoProofreadTimer = undefined;
+    }
   }
 
   async persistSettings(settings: Settings): Promise<void> {

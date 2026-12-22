@@ -41,6 +41,8 @@ export type Modes = { standard: ModeConfig, best: ModeConfig, };
 
 export type Preset = { name: string, language: Language, formality: Formality, readingLevel: ReadingLevel, writingStyle: WritingStyle, correctionLevel: CorrectionLevel, context: string, enableHarper: boolean, enableVale: boolean, valeConfig: string, groundWithLinters: boolean, temperature: number | null, };
 
+export type PresetSummary = { slug: string, name: string, };
+
 export type Provider = { id: string, baseUrl: string, bearerToken: string | null, };
 
 export type ReadingLevel = "std" | "a1" | "a2" | "b1" | "b2" | "c1" | "c2";

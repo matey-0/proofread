@@ -90,6 +90,14 @@ pub struct Preset {
     pub temperature: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct PresetSummary {
+    pub slug: String,
+    pub name: String,
+}
+
 impl Default for Preset {
     fn default() -> Self {
         Self {
@@ -161,8 +169,94 @@ pub fn save_preset(config_dir: &Path, slug: &str, preset: &Preset) -> Result<(),
     fs::write(&path, json).map_err(|error| format!("failed to write {}: {error}", path.display()))
 }
 
-/// List available preset slugs, sorted alphabetically.
-pub fn list_presets(config_dir: &Path) -> Result<Vec<String>, String> {
+/// Turn a display name into a file slug: lowercase ASCII letters/digits with
+/// '-' separators. Falls back to "preset" when nothing usable remains.
+pub fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_dash = false;
+            slug.push(ch.to_ascii_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    if slug.is_empty() {
+        "preset".to_owned()
+    } else {
+        slug
+    }
+}
+
+fn unique_slug(config_dir: &Path, name: &str) -> String {
+    let base = slugify(name);
+    let mut candidate = base.clone();
+    let mut suffix = 2;
+    while preset_path(config_dir, &candidate)
+        .map(|path| path.exists())
+        .unwrap_or(false)
+    {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
+/// Save `preset` under a new slug derived from `name`, renaming the preset to
+/// the trimmed display name. Returns the new slug.
+pub fn create_preset(config_dir: &Path, name: &str, preset: &Preset) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Preset name cannot be empty.".to_owned());
+    }
+    let slug = unique_slug(config_dir, trimmed);
+    let mut stored = preset.clone();
+    stored.name = trimmed.to_owned();
+    save_preset(config_dir, &slug, &stored)?;
+    Ok(slug)
+}
+
+/// Rename a preset file from `old_slug` to `new_slug` while writing `preset`.
+pub fn rename_preset(
+    config_dir: &Path,
+    old_slug: &str,
+    new_slug: &str,
+    preset: &Preset,
+) -> Result<(), String> {
+    let old_path = preset_path(config_dir, old_slug)?;
+    let new_path = preset_path(config_dir, new_slug)?;
+    if !old_path.is_file() {
+        return Err(format!("Preset “{old_slug}” doesn't exist."));
+    }
+    if new_slug != old_slug && new_path.exists() {
+        return Err(format!("A preset named “{}” already exists.", preset.name));
+    }
+    save_preset(config_dir, new_slug, preset)?;
+    if new_slug != old_slug {
+        fs::remove_file(&old_path)
+            .map_err(|error| format!("failed to remove {}: {error}", old_path.display()))?;
+    }
+    Ok(())
+}
+
+/// Delete `presets/<slug>.json`. The last remaining preset cannot be deleted.
+pub fn delete_preset(config_dir: &Path, slug: &str) -> Result<(), String> {
+    let path = preset_path(config_dir, slug)?;
+    if !path.is_file() {
+        return Err(format!("Preset “{slug}” doesn't exist."));
+    }
+    if list_presets(config_dir)?.len() <= 1 {
+        return Err("Keep at least one preset.".to_owned());
+    }
+    fs::remove_file(&path).map_err(|error| format!("failed to remove {}: {error}", path.display()))
+}
+
+/// List available presets with their display names, sorted by slug.
+pub fn list_presets(config_dir: &Path) -> Result<Vec<PresetSummary>, String> {
     let dir = config_dir.join(PRESETS_DIR);
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -170,7 +264,7 @@ pub fn list_presets(config_dir: &Path) -> Result<Vec<String>, String> {
         Err(error) => return Err(format!("failed to read {}: {error}", dir.display())),
     };
 
-    let mut slugs = Vec::new();
+    let mut presets = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| format!("failed to read {}: {error}", dir.display()))?;
         let path = entry.path();
@@ -180,12 +274,21 @@ pub fn list_presets(config_dir: &Path) -> Result<Vec<String>, String> {
         let Some(slug) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        if validate_slug(slug).is_ok() {
-            slugs.push(slug.to_owned());
+        if validate_slug(slug).is_err() {
+            continue;
         }
+        let name = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Preset>(&text).ok())
+            .map(|preset| preset.name)
+            .unwrap_or_else(|| slug.to_owned());
+        presets.push(PresetSummary {
+            slug: slug.to_owned(),
+            name,
+        });
     }
-    slugs.sort();
-    Ok(slugs)
+    presets.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(presets)
 }
 
 #[cfg(test)]
@@ -285,22 +388,111 @@ mod tests {
     }
 
     #[test]
-    fn list_presets_returns_sorted_json_slugs() {
+    fn list_presets_returns_sorted_summaries_with_names() {
         let dir = test_temp_dir("preset-list");
         let presets = dir.join(PRESETS_DIR);
         fs::create_dir_all(&presets).unwrap();
-        fs::write(presets.join("zeta.json"), "{}").unwrap();
-        fs::write(presets.join("alpha.json"), "{}").unwrap();
+        let mut zeta = Preset::default();
+        zeta.name = "Zeta".to_owned();
+        save_preset(&dir, "zeta", &zeta).unwrap();
+        let mut alpha = Preset::default();
+        alpha.name = "Alpha".to_owned();
+        save_preset(&dir, "alpha", &alpha).unwrap();
         fs::write(presets.join("notes.txt"), "ignore").unwrap();
         fs::write(presets.join("bad name.json"), "{}").unwrap();
+        fs::write(presets.join("broken.json"), "{ not json").unwrap();
 
+        let listed = list_presets(&dir).unwrap();
         assert_eq!(
-            list_presets(&dir).unwrap(),
-            vec!["alpha".to_owned(), "zeta".to_owned()]
+            listed,
+            vec![
+                PresetSummary {
+                    slug: "alpha".to_owned(),
+                    name: "Alpha".to_owned(),
+                },
+                PresetSummary {
+                    slug: "broken".to_owned(),
+                    name: "broken".to_owned(),
+                },
+                PresetSummary {
+                    slug: "zeta".to_owned(),
+                    name: "Zeta".to_owned(),
+                },
+            ]
         );
         assert_eq!(
             list_presets(&test_temp_dir("preset-list-empty")).unwrap(),
-            Vec::<String>::new()
+            Vec::<PresetSummary>::new()
         );
+    }
+
+    #[test]
+    fn slugify_normalises_names() {
+        assert_eq!(slugify("Default UK"), "default-uk");
+        assert_eq!(slugify("  My   Preset!! "), "my-preset");
+        assert_eq!(slugify("academic_2"), "academic-2");
+        assert_eq!(slugify("!!!"), "preset");
+        assert_eq!(slugify("Café"), "caf");
+    }
+
+    #[test]
+    fn create_preset_uses_unique_slug_and_sets_name() {
+        let dir = test_temp_dir("preset-create");
+        let mut preset = Preset::default();
+        preset.correction_level = CorrectionLevel::Comprehensive;
+
+        let first = create_preset(&dir, "Client Work", &preset).unwrap();
+        assert_eq!(first, "client-work");
+        let loaded = load_preset(&dir, &first).unwrap();
+        assert_eq!(loaded.name, "Client Work");
+        assert_eq!(loaded.correction_level, CorrectionLevel::Comprehensive);
+
+        let second = create_preset(&dir, "Client Work", &preset).unwrap();
+        assert_eq!(second, "client-work-2");
+        assert_eq!(load_preset(&dir, &second).unwrap().name, "Client Work");
+
+        assert!(create_preset(&dir, "   ", &preset).is_err());
+    }
+
+    #[test]
+    fn rename_preset_moves_the_file_and_updates_content() {
+        let dir = test_temp_dir("preset-rename");
+        let mut preset = Preset::default();
+        preset.name = "Old Name".to_owned();
+        save_preset(&dir, "old-name", &preset).unwrap();
+
+        let mut renamed = preset.clone();
+        renamed.name = "New Name".to_owned();
+        renamed.formality = Formality::Formal;
+        rename_preset(&dir, "old-name", "new-name", &renamed).unwrap();
+
+        assert!(!dir.join(PRESETS_DIR).join("old-name.json").exists());
+        let loaded = load_preset(&dir, "new-name").unwrap();
+        assert_eq!(loaded.name, "New Name");
+        assert_eq!(loaded.formality, Formality::Formal);
+
+        // Renaming onto another existing preset is rejected.
+        save_preset(&dir, "other", &preset).unwrap();
+        let mut clash = renamed.clone();
+        clash.name = "Other".to_owned();
+        let error = rename_preset(&dir, "new-name", "other", &clash).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert!(load_preset(&dir, "new-name").is_ok());
+        assert!(rename_preset(&dir, "missing", "whatever", &renamed).is_err());
+    }
+
+    #[test]
+    fn delete_preset_removes_files_but_keeps_one() {
+        let dir = test_temp_dir("preset-delete");
+        save_preset(&dir, "first", &Preset::default()).unwrap();
+        let error = delete_preset(&dir, "first").unwrap_err();
+        assert!(error.contains("at least one"), "{error}");
+        assert!(load_preset(&dir, "first").is_ok());
+
+        save_preset(&dir, "second", &Preset::default()).unwrap();
+        delete_preset(&dir, "first").unwrap();
+        assert!(!dir.join(PRESETS_DIR).join("first.json").exists());
+        assert!(load_preset(&dir, "second").is_ok());
+        assert!(delete_preset(&dir, "missing").is_err());
     }
 }

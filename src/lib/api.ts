@@ -4,6 +4,7 @@ import type {
   LintResult,
   Mode,
   Preset,
+  PresetSummary,
   Provider,
   Settings,
 } from "./types";
@@ -28,8 +29,24 @@ export function savePreset(slug: string, preset: Preset): Promise<void> {
   return invoke<void>("save_preset", { slug, preset });
 }
 
-export function listPresets(): Promise<string[]> {
-  return invoke<string[]>("list_presets");
+export function listPresets(): Promise<PresetSummary[]> {
+  return invoke<PresetSummary[]>("list_presets");
+}
+
+export function savePresetAs(name: string, preset: Preset): Promise<string> {
+  return invoke<string>("save_preset_as", { name, preset });
+}
+
+export function renamePreset(
+  oldSlug: string,
+  newName: string,
+  preset: Preset,
+): Promise<string> {
+  return invoke<string>("rename_preset", { oldSlug, newName, preset });
+}
+
+export function deletePreset(slug: string): Promise<string | null> {
+  return invoke<string | null>("delete_preset", { slug });
 }
 
 export function lint(text: string, preset: Preset, settings: Settings): Promise<LintResult> {

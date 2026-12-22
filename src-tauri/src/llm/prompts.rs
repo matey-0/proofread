@@ -316,6 +316,243 @@ Writing style: Keep a general-purpose style suitable for any audience.
     }
 
     #[test]
+    fn system_prompt_snapshot_comprehensive_informal_creative_en_ca() {
+        let mut preset = Preset::default();
+        preset.language = Language::EnCa;
+        preset.formality = Formality::Informal;
+        preset.reading_level = ReadingLevel::C1;
+        preset.writing_style = WritingStyle::Creative;
+        preset.correction_level = CorrectionLevel::Comprehensive;
+        preset.context = String::new();
+        preset.ground_with_linters = false;
+
+        let prompt = build_system_prompt(&preset, "Some text.", &[sample_diagnostic()]);
+        let expected = "\
+You are a meticulous proofreader and editor. Language/dialect: English (Canada).
+Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
+Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
+
+Correction level: Edit thoroughly, including style, tone, flow and concision, while keeping the author’s meaning.
+Formality: Use an informal, conversational register.
+Target reading level: Prefer vocabulary and structures appropriate to CEFR C1.
+Writing style: Allow creative expression and vivid phrasing without changing meaning.
+";
+        assert_eq!(prompt, expected);
+    }
+
+    #[test]
+    fn system_prompt_snapshot_grounding_off_omits_diagnostics() {
+        let mut preset = Preset::default();
+        preset.ground_with_linters = false;
+        let prompt = build_system_prompt(&preset, "This is teh best.", &[sample_diagnostic()]);
+        let expected = "\
+You are a meticulous proofreader and editor. Language/dialect: English (UK).
+Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
+Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
+
+Correction level: Fix only clear errors in grammar, spelling and punctuation. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Do not simplify the text even when a reading level is set; only correct errors.
+Formality: Use a standard, neutral register.
+Target reading level: Do not simplify vocabulary or sentence structure.
+Writing style: Keep a general-purpose style suitable for any audience.
+
+User rules (highest priority, follow exactly): Use Oxford commas
+";
+        assert_eq!(prompt, expected);
+    }
+
+    #[test]
+    fn every_language_changes_the_prompt() {
+        let base = Preset::default();
+        let mut prompts = std::collections::HashSet::new();
+        for (language, name) in [
+            (Language::EnGb, "English (UK)"),
+            (Language::EnUs, "English (US)"),
+            (Language::EnCa, "English (Canada)"),
+            (Language::EnAu, "English (Australia)"),
+        ] {
+            let mut preset = base.clone();
+            preset.language = language;
+            let prompt = build_system_prompt(&preset, "Text.", &[]);
+            assert!(
+                prompt.starts_with(&format!(
+                    "You are a meticulous proofreader and editor. Language/dialect: {name}."
+                )),
+                "{prompt}"
+            );
+            prompts.insert(prompt);
+        }
+        assert_eq!(prompts.len(), 4);
+    }
+
+    #[test]
+    fn every_formality_changes_the_prompt() {
+        let base = Preset::default();
+        let mut prompts = std::collections::HashSet::new();
+        for (formality, instruction) in [
+            (Formality::Standard, "Use a standard, neutral register."),
+            (Formality::Formal, "Use a formal, professional register."),
+            (
+                Formality::Informal,
+                "Use an informal, conversational register.",
+            ),
+        ] {
+            let mut preset = base.clone();
+            preset.formality = formality;
+            let prompt = build_system_prompt(&preset, "Text.", &[]);
+            assert!(
+                prompt.contains(&format!("Formality: {instruction}")),
+                "{prompt}"
+            );
+            prompts.insert(prompt);
+        }
+        assert_eq!(prompts.len(), 3);
+    }
+
+    #[test]
+    fn every_reading_level_changes_the_prompt() {
+        let base = Preset::default();
+        let mut prompts = std::collections::HashSet::new();
+        for level in [
+            ReadingLevel::Std,
+            ReadingLevel::A1,
+            ReadingLevel::A2,
+            ReadingLevel::B1,
+            ReadingLevel::B2,
+            ReadingLevel::C1,
+            ReadingLevel::C2,
+        ] {
+            let mut preset = base.clone();
+            preset.reading_level = level;
+            let prompt = build_system_prompt(&preset, "Text.", &[]);
+            match level {
+                ReadingLevel::Std => assert!(!prompt.contains("Target reading level:")),
+                ReadingLevel::C2 => assert!(
+                    prompt.contains(
+                        "Target reading level: Do not simplify vocabulary or sentence structure."
+                    ),
+                    "{prompt}"
+                ),
+                other => assert!(
+                    prompt.contains(&format!(
+                        "Target reading level: Prefer vocabulary and structures appropriate to CEFR {other:?}."
+                    )),
+                    "{prompt}"
+                ),
+            }
+            prompts.insert(prompt);
+        }
+        assert_eq!(prompts.len(), 7);
+    }
+
+    #[test]
+    fn every_writing_style_changes_the_prompt() {
+        let base = Preset::default();
+        let mut prompts = std::collections::HashSet::new();
+        for style in [
+            WritingStyle::General,
+            WritingStyle::Academic,
+            WritingStyle::Business,
+            WritingStyle::Casual,
+            WritingStyle::Creative,
+            WritingStyle::Email,
+        ] {
+            let mut preset = base.clone();
+            preset.writing_style = style;
+            let prompt = build_system_prompt(&preset, "Text.", &[]);
+            assert!(
+                prompt.contains(&format!(
+                    "Writing style: {}",
+                    writing_style_instruction(style)
+                )),
+                "{prompt}"
+            );
+            prompts.insert(prompt);
+        }
+        assert_eq!(prompts.len(), 6);
+    }
+
+    #[test]
+    fn every_correction_level_changes_the_prompt() {
+        let base = Preset::default();
+        let mut prompts = std::collections::HashSet::new();
+        for level in [
+            CorrectionLevel::Light,
+            CorrectionLevel::Standard,
+            CorrectionLevel::Comprehensive,
+        ] {
+            let mut preset = base.clone();
+            preset.correction_level = level;
+            let prompt = build_system_prompt(&preset, "Text.", &[]);
+            assert!(
+                prompt.contains(&format!(
+                    "Correction level: {}",
+                    correction_instruction(level)
+                )),
+                "{prompt}"
+            );
+            prompts.insert(prompt);
+        }
+        assert_eq!(prompts.len(), 3);
+    }
+
+    #[test]
+    fn context_and_grounding_change_the_prompt() {
+        let base = Preset::default();
+        let base_prompt = build_system_prompt(&base, "This is teh best.", &[sample_diagnostic()]);
+
+        let mut no_context = base.clone();
+        no_context.context = String::new();
+        let without_rules =
+            build_system_prompt(&no_context, "This is teh best.", &[sample_diagnostic()]);
+        assert_ne!(without_rules, base_prompt);
+        assert!(!without_rules.contains("User rules"));
+
+        let mut other_context = base.clone();
+        other_context.context = "Avoid contractions".to_owned();
+        let with_other_rules =
+            build_system_prompt(&other_context, "This is teh best.", &[sample_diagnostic()]);
+        assert_ne!(with_other_rules, base_prompt);
+        assert!(
+            with_other_rules
+                .contains("User rules (highest priority, follow exactly): Avoid contractions")
+        );
+
+        let mut no_grounding = base.clone();
+        no_grounding.ground_with_linters = false;
+        let ungrounded =
+            build_system_prompt(&no_grounding, "This is teh best.", &[sample_diagnostic()]);
+        assert_ne!(ungrounded, base_prompt);
+        assert!(!ungrounded.contains("A rule-based checker found these issues."));
+        assert!(base_prompt.contains("A rule-based checker found these issues."));
+    }
+
+    #[test]
+    fn linter_toggles_change_the_grounded_prompt() {
+        let dir = crate::test_temp_dir("prompt-linter-toggle");
+        let text = "This is teh best.";
+        let mut preset = Preset::default();
+        preset.enable_vale = false;
+        preset.context = String::new();
+
+        let harper_on = crate::lint::lint_text(&dir, text, &preset, None);
+        assert!(!harper_on.diagnostics.is_empty());
+        let grounded_on = build_system_prompt(&preset, text, &harper_on.diagnostics);
+        assert!(
+            grounded_on.contains("A rule-based checker found these issues."),
+            "{grounded_on}"
+        );
+        assert!(grounded_on.contains("[Spelling] “teh”"), "{grounded_on}");
+
+        let mut harper_off = preset.clone();
+        harper_off.enable_harper = false;
+        let without_linters = crate::lint::lint_text(&dir, text, &harper_off, None);
+        assert!(without_linters.diagnostics.is_empty());
+        let grounded_off = build_system_prompt(&harper_off, text, &without_linters.diagnostics);
+        assert!(!grounded_off.contains("A rule-based checker found these issues."));
+        assert_ne!(grounded_on, grounded_off);
+    }
+
+    #[test]
     fn other_writing_styles_have_fragments() {
         for (style, expected) in [
             (WritingStyle::Business, "business"),
