@@ -155,12 +155,7 @@
                 title={hunkLabel(segment.correction, segment.state)}
                 onclick={() => selectHunk(segment.correction.id)}
                 onkeydown={(event) => onHunkKeydown(event, segment.correction.id)}
-              >
-                {segment.correction.orig}
-                {#if segment.selected}
-                  {@render hunkActions(segment.correction, segment.state)}
-                {/if}
-              </span>
+              >{segment.correction.orig}{#if segment.selected}{@render hunkActions(segment.correction, segment.state)}{/if}</span>
             {:else}
               <span
                 class="hunk applied {segment.selected ? 'selected' : ''}"
@@ -172,17 +167,7 @@
                 title={hunkLabel(segment.correction, segment.state)}
                 onclick={() => selectHunk(segment.correction.id)}
                 onkeydown={(event) => onHunkKeydown(event, segment.correction.id)}
-              >
-                {#if segment.correction.orig.length > 0}
-                  <del class="removed">{segment.correction.orig}</del>
-                {/if}
-                {#if segment.correction.replacement.length > 0}
-                  <ins class="added">{segment.correction.replacement}</ins>
-                {/if}
-                {#if segment.selected}
-                  {@render hunkActions(segment.correction, segment.state)}
-                {/if}
-              </span>
+              >{#if segment.correction.orig.length > 0}<del class="removed">{segment.correction.orig}</del>{/if}{#if segment.correction.replacement.length > 0}<ins class="added">{segment.correction.replacement}</ins>{/if}{#if segment.selected}{@render hunkActions(segment.correction, segment.state)}{/if}</span>
             {/if}
           {/each}
         </div>
@@ -376,6 +361,8 @@
 
   .hunk {
     position: relative;
+    padding: 0;
+    margin: 0;
     border-radius: 3px;
     cursor: pointer;
     outline: none;
@@ -395,6 +382,8 @@
   }
 
   .removed {
+    padding: 0;
+    margin: 0;
     color: var(--diff-del);
     background: var(--diff-del-bg);
     text-decoration: line-through;
@@ -402,6 +391,8 @@
   }
 
   .added {
+    padding: 0;
+    margin: 0;
     color: var(--diff-add);
     background: var(--diff-add-bg);
     text-decoration: none;

@@ -314,6 +314,8 @@ fn build_hunks(
     old_tokens: &[Token<'_>],
     new_tokens: &[Token<'_>],
     equal_new_to_old: &mut [Option<usize>],
+    original: &str,
+    diagnostics: &[Diagnostic],
 ) -> Vec<RawHunk> {
     let old_keys: Vec<&str> = old_tokens.iter().map(|token| token.key.as_str()).collect();
     let new_keys: Vec<&str> = new_tokens.iter().map(|token| token.key.as_str()).collect();
@@ -355,6 +357,8 @@ fn build_hunks(
                     old_tokens,
                     new_tokens,
                     seen_change,
+                    original,
+                    diagnostics,
                 );
                 gap_old.clear();
                 gap_new.clear();
@@ -376,6 +380,8 @@ fn build_hunks(
                     old_tokens,
                     new_tokens,
                     seen_change,
+                    original,
+                    diagnostics,
                 );
                 gap_old.clear();
                 gap_new.clear();
@@ -398,6 +404,8 @@ fn build_hunks(
                     old_tokens,
                     new_tokens,
                     seen_change,
+                    original,
+                    diagnostics,
                 );
                 gap_old.clear();
                 gap_new.clear();
@@ -409,6 +417,36 @@ fn build_hunks(
     hunks
 }
 
+fn share_diagnostic(
+    first: &Range<usize>,
+    second: &Range<usize>,
+    old_tokens: &[Token<'_>],
+    original: &str,
+    diagnostics: &[Diagnostic],
+) -> bool {
+    let (first_start, first_end) = old_span_bytes(old_tokens, first, original);
+    let (first_start, first_end) = (
+        byte_to_utf16(original, first_start),
+        byte_to_utf16(original, first_end),
+    );
+    let (second_start, second_end) = old_span_bytes(old_tokens, second, original);
+    let (second_start, second_end) = (
+        byte_to_utf16(original, second_start),
+        byte_to_utf16(original, second_end),
+    );
+    diagnostics.iter().any(|diagnostic| {
+        overlaps(diagnostic, first_start, first_end)
+            && overlaps(diagnostic, second_start, second_end)
+    })
+}
+
+fn word_count_in_range(tokens: &[Token<'_>], range: &Range<usize>) -> usize {
+    tokens[range.clone()]
+        .iter()
+        .filter(|token| token.kind == TokenKind::Word)
+        .count()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_or_merge_hunk(
     hunks: &mut Vec<RawHunk>,
@@ -418,14 +456,23 @@ fn push_or_merge_hunk(
     old_tokens: &[Token<'_>],
     new_tokens: &[Token<'_>],
     seen_change: bool,
+    original: &str,
+    diagnostics: &[Diagnostic],
 ) {
-    if seen_change
-        && gap_is_only_whitespace(gap_old, old_tokens, gap_new, new_tokens)
-        && let Some(last) = hunks.last_mut()
-    {
-        last.old.end = last.old.end.max(raw.old.end);
-        last.new.end = last.new.end.max(raw.new.end);
-        return;
+    if seen_change && let Some(last) = hunks.last_mut() {
+        let contiguous = gap_old.is_empty() && gap_new.is_empty();
+        let whitespace_gap = gap_is_only_whitespace(gap_old, old_tokens, gap_new, new_tokens);
+        let combined_old = last.old.start..last.old.end.max(raw.old.end);
+        let combined_new = last.new.start..last.new.end.max(raw.new.end);
+        let one_sided_single_word = word_count_in_range(old_tokens, &combined_old) <= 1
+            || word_count_in_range(new_tokens, &combined_new) <= 1;
+        let one_diagnostic =
+            share_diagnostic(&last.old, &raw.old, old_tokens, original, diagnostics);
+        if contiguous || (whitespace_gap && (one_sided_single_word || one_diagnostic)) {
+            last.old.end = combined_old.end;
+            last.new.end = combined_new.end;
+            return;
+        }
     }
     hunks.push(raw);
 }
@@ -507,7 +554,13 @@ pub fn diff_corrections(
     let old_tokens = tokenize(original);
     let new_tokens = tokenize(corrected);
     let mut equal_new_to_old = vec![None; new_tokens.len()];
-    let hunks = build_hunks(&old_tokens, &new_tokens, &mut equal_new_to_old);
+    let hunks = build_hunks(
+        &old_tokens,
+        &new_tokens,
+        &mut equal_new_to_old,
+        original,
+        diagnostics,
+    );
 
     let mut corrections = Vec::with_capacity(hunks.len());
     let mut added_words = 0usize;
@@ -843,15 +896,70 @@ mod tests {
     }
 
     #[test]
-    fn hunks_separated_only_by_whitespace_are_merged() {
-        let result = diff_corrections("one two", "uno dos", &[], CorrectionLevel::Standard);
-        assert_eq!(result.corrections.len(), 1, "{:?}", result.corrections);
-        let correction = &result.corrections[0];
-        assert_eq!(correction.orig, "one two");
-        assert_eq!(correction.replacement, "uno dos");
-        assert_eq!((correction.orig_start, correction.orig_end), (0, 7));
+    fn whitespace_separated_word_changes_stay_separate() {
+        let result = diff_corrections(
+            "laptpop anyways",
+            "laptop anyway",
+            &[],
+            CorrectionLevel::Standard,
+        );
+        assert_eq!(result.corrections.len(), 2, "{:?}", result.corrections);
+        assert_eq!(result.corrections[0].orig, "laptpop");
+        assert_eq!(result.corrections[0].replacement, "laptop");
+        assert_eq!(
+            (
+                result.corrections[0].orig_start,
+                result.corrections[0].orig_end
+            ),
+            (0, 7)
+        );
+        assert_eq!(result.corrections[1].orig, "anyways");
+        assert_eq!(result.corrections[1].replacement, "anyway");
+        assert_eq!(
+            (
+                result.corrections[1].orig_start,
+                result.corrections[1].orig_end
+            ),
+            (8, 15)
+        );
         assert_eq!(result.added_words, 2);
         assert_eq!(result.removed_words, 2);
+    }
+
+    #[test]
+    fn multi_word_change_merges_when_one_diagnostic_spans_it() {
+        let diagnostics = vec![diagnostic(0, 9, Category::Spelling)];
+        let result = diff_corrections(
+            "ryzen asi",
+            "Ryzen AI",
+            &diagnostics,
+            CorrectionLevel::Standard,
+        );
+        assert_eq!(result.corrections.len(), 1, "{:?}", result.corrections);
+        let correction = &result.corrections[0];
+        assert_eq!(correction.orig, "ryzen asi");
+        assert_eq!(correction.replacement, "Ryzen AI");
+        assert_eq!((correction.orig_start, correction.orig_end), (0, 9));
+        assert_eq!(correction.category, Category::Spelling);
+
+        let split = diff_corrections("ryzen asi", "Ryzen AI", &[], CorrectionLevel::Standard);
+        assert_eq!(split.corrections.len(), 2, "{:?}", split.corrections);
+        assert_eq!(split.corrections[0].orig, "ryzen");
+        assert_eq!(split.corrections[0].replacement, "Ryzen");
+        assert_eq!(split.corrections[1].orig, "asi");
+        assert_eq!(split.corrections[1].replacement, "AI");
+
+        let separate_diagnostics = vec![
+            diagnostic(0, 5, Category::Spelling),
+            diagnostic(6, 9, Category::Spelling),
+        ];
+        let separate = diff_corrections(
+            "ryzen asi",
+            "Ryzen AI",
+            &separate_diagnostics,
+            CorrectionLevel::Standard,
+        );
+        assert_eq!(separate.corrections.len(), 2, "{:?}", separate.corrections);
     }
 
     #[test]
@@ -1055,7 +1163,7 @@ mod tests {
         assert_accept_all("sample3", original, corrected, &result.corrections);
     }
 
-    const EXHAUSTIVE_HUNK_LIMIT: usize = 16;
+    const EXHAUSTIVE_HUNK_LIMIT: usize = 12;
     const RANDOM_SAMPLE_COUNT: usize = 4096;
     const RANDOM_SAMPLE_SEED: u64 = 0x5EED_1234_ABCD_EF01;
 

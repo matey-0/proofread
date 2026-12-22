@@ -68,7 +68,7 @@ Triggered by Ctrl+Enter, the Proofread button, or (linters only) a 300 ms deboun
 **Stage C: diff and corrections**
 
 1. Tokenise original and corrected text into words, whitespace and punctuation tokens. Run a word-level diff (the `similar` crate, Patience or Myers).
-2. Group adjacent changed tokens into **hunks**. Merge hunks separated only by whitespace.
+2. Group adjacent changed tokens into **hunks**. Do not merge separate word changes just because only whitespace separates them (e.g. `laptpop anyways` → `laptop anyway` is two corrections). Split per word unless the combined change is one edit: one side is at most a single word/punctuation token (e.g. `I’d` → `I wouldn’t`), or a single linter diagnostic spans the multi-word change (e.g. `ryzen asi` → `Ryzen AI`).
 3. Each hunk becomes a `Correction { id, origStart, origEnd, orig, replacement, category, severity, explanation? }`.
 4. Categorise: if the hunk overlaps a Harper/Vale diagnostic, take its category (Grammar, Spelling, Punctuation, Style); else classify by heuristic (only punctuation changed → Punctuation; case only → Capitalisation); else `Style`.
 5. Severity: Spelling/Grammar → Medium, Punctuation → Low, Style → Low; High only for Harper lints flagged as such or hunks that change meaning words in Comprehensive mode. Keep this a small lookup table in one file.
