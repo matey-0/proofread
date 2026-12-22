@@ -91,6 +91,7 @@ fn category_label(category: Category) -> &'static str {
         Category::Grammar => "Grammar",
         Category::Spelling => "Spelling",
         Category::Punctuation => "Punctuation",
+        Category::Capitalisation => "Capitalisation",
         Category::Style => "Style",
     }
 }

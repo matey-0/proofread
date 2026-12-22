@@ -2,15 +2,23 @@
 
 export type AppConfig = { settings: Settings, preset: Preset, };
 
-export type Category = "grammar" | "spelling" | "punctuation" | "style";
+export type Category = "grammar" | "spelling" | "punctuation" | "capitalisation" | "style";
+
+export type Correction = { id: string, origStart: number, origEnd: number, orig: string, replacement: string, category: Category, severity: CorrectionSeverity, explanation: string | null, };
 
 export type CorrectionLevel = "light" | "standard" | "comprehensive";
+
+export type CorrectionSeverity = "low" | "medium" | "high";
+
+export type CorrectionState = "pending" | "accepted" | "rejected";
 
 export type Diagnostic = { source: DiagnosticSource, start: number, end: number, category: Category, message: string, suggestions: Array<DiagnosticSuggestion>, severity: Severity, rule: string | null, };
 
 export type DiagnosticSource = "harper" | "vale";
 
 export type DiagnosticSuggestion = { label: string, replacement: string, };
+
+export type DiffResult = { corrections: Array<Correction>, addedWords: number, removedWords: number, };
 
 export type Formality = "standard" | "formal" | "informal";
 
@@ -21,7 +29,7 @@ export type LintResult = { diagnostics: Array<Diagnostic>, valeNotice: string | 
 /**
  * Event sent to the UI on the `llm:event` channel during a proofread run.
  */
-export type LlmEvent = { runId: number, kind: LlmEventKind, text: string | null, message: string | null, provider: string | null, model: string | null, firstTokenMs: number | null, totalMs: number | null, warning: string | null, };
+export type LlmEvent = { runId: number, kind: LlmEventKind, text: string | null, message: string | null, provider: string | null, model: string | null, firstTokenMs: number | null, totalMs: number | null, warning: string | null, diff: DiffResult | null, };
 
 export type LlmEventKind = "started" | "snapshot" | "retry" | "done" | "error" | "cancelled";
 

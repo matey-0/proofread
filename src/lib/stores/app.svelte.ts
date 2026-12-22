@@ -1,11 +1,27 @@
 import { loadConfig, saveSettings, startProofread, stopProofread } from "../api";
-import type { LlmEvent, Mode, ModeConfig, Preset, Settings, Theme } from "../types";
+import { resolveOutput } from "../corrections";
+import {
+  type Correction,
+  type CorrectionState,
+  type LlmEvent,
+  type Mode,
+  type ModeConfig,
+  type Preset,
+  type Settings,
+  type Theme,
+} from "../types";
 
 export type OutputStatus = "idle" | "streaming" | "done" | "error" | "cancelled";
 
 export interface OutputState {
   status: OutputStatus;
   text: string;
+  sourceText: string;
+  corrections: Correction[];
+  addedWords: number;
+  removedWords: number;
+  correctionStates: Record<string, CorrectionState>;
+  selectedCorrectionId: string | null;
   runId: number | null;
   model: string | null;
   provider: string | null;
@@ -20,6 +36,12 @@ function emptyOutput(): OutputState {
   return {
     status: "idle",
     text: "",
+    sourceText: "",
+    corrections: [],
+    addedWords: 0,
+    removedWords: 0,
+    correctionStates: {},
+    selectedCorrectionId: null,
     runId: null,
     model: null,
     provider: null,
@@ -51,6 +73,7 @@ export class AppStore {
   valeNotice = $state<string | null>(null);
   inputText = $state("");
   output = $state<OutputState>(emptyOutput());
+  outputView = $state<"diff" | "clean">("diff");
   settingsOpen = $state(false);
   lintNonce = $state(0);
   private dismissedValeNotice: string | null = null;
@@ -72,6 +95,94 @@ export class AppStore {
 
   get isStreaming(): boolean {
     return this.output.status === "streaming";
+  }
+
+  /** True when the input has changed since the run that produced the corrections. */
+  get correctionsStale(): boolean {
+    return (
+      this.output.status === "done" && this.inputText !== this.output.sourceText
+    );
+  }
+
+  get displayedText(): string {
+    const output = this.output;
+    if (output.status !== "done") {
+      return output.text;
+    }
+    return resolveOutput(output.sourceText, output.corrections, output.correctionStates);
+  }
+
+  correctionState(id: string): CorrectionState {
+    return this.output.correctionStates[id] ?? "pending";
+  }
+
+  setCorrectionState(id: string, state: CorrectionState): void {
+    if (this.correctionsStale) {
+      return;
+    }
+    if (!(id in this.output.correctionStates)) {
+      return;
+    }
+    this.output = {
+      ...this.output,
+      correctionStates: { ...this.output.correctionStates, [id]: state },
+    };
+  }
+
+  acceptCorrection(id: string): void {
+    this.setCorrectionState(id, "accepted");
+  }
+
+  rejectCorrection(id: string): void {
+    this.setCorrectionState(id, "rejected");
+  }
+
+  undoCorrection(id: string): void {
+    this.setCorrectionState(id, "pending");
+  }
+
+  acceptAll(): void {
+    if (this.correctionsStale) {
+      return;
+    }
+    const correctionStates: Record<string, CorrectionState> = {};
+    for (const correction of this.output.corrections) {
+      correctionStates[correction.id] = "accepted";
+    }
+    this.output = { ...this.output, correctionStates };
+  }
+
+  rejectAll(): void {
+    if (this.correctionsStale) {
+      return;
+    }
+    const correctionStates: Record<string, CorrectionState> = {};
+    for (const correction of this.output.corrections) {
+      correctionStates[correction.id] = "rejected";
+    }
+    this.output = { ...this.output, correctionStates };
+  }
+
+  selectCorrection(id: string | null): void {
+    if (this.output.selectedCorrectionId === id) {
+      return;
+    }
+    this.output = { ...this.output, selectedCorrectionId: id };
+  }
+
+  clearSelection(): void {
+    if (this.output.selectedCorrectionId === null) {
+      return;
+    }
+    this.output = { ...this.output, selectedCorrectionId: null };
+  }
+
+  setOutputView(view: "diff" | "clean"): void {
+    this.outputView = view;
+  }
+
+  toggleOutputView(): void {
+    this.outputView = this.outputView === "diff" ? "clean" : "diff";
   }
 
   get activeModeConfig(): ModeConfig | null {
@@ -124,6 +235,7 @@ export class AppStore {
     // output instead of clearing it.
     if (this.output.runId === runIdAtStart) {
       this.output = emptyOutput();
+      this.outputView = "diff";
     }
   }
 
@@ -157,6 +269,7 @@ export class AppStore {
       ...emptyOutput(),
       status: "streaming",
       runId,
+      sourceText: text,
       model: modeConfig.model || null,
       provider: modeConfig.provider || null,
     };
@@ -238,18 +351,30 @@ export class AppStore {
           retryNote: event.message ?? "Retrying with a stricter prompt…",
         };
         break;
-      case "done":
+      case "done": {
+        const corrections = event.diff?.corrections ?? [];
+        const correctionStates: Record<string, CorrectionState> = {};
+        for (const correction of corrections) {
+          correctionStates[correction.id] = "pending";
+        }
         this.output = {
           ...output,
           status: "done",
           text: event.text ?? output.text,
+          corrections,
+          addedWords: event.diff?.addedWords ?? 0,
+          removedWords: event.diff?.removedWords ?? 0,
+          correctionStates,
+          selectedCorrectionId: null,
           error: null,
           warning: event.warning,
           retryNote: null,
           firstTokenMs: event.firstTokenMs ?? output.firstTokenMs,
           totalMs: event.totalMs ?? output.totalMs,
         };
+        this.outputView = "diff";
         break;
+      }
       case "error":
         this.output = {
           ...output,

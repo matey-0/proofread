@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use ts_rs::TS;
 
+use crate::diff::{self, DiffResult};
 use crate::lint::LintResult;
 use crate::llm::client::{self, CancellationToken, StreamOutcome};
 use crate::llm::prompts;
@@ -46,6 +47,7 @@ pub struct LlmEvent {
     pub first_token_ms: Option<u32>,
     pub total_ms: Option<u32>,
     pub warning: Option<String>,
+    pub diff: Option<DiffResult>,
 }
 
 impl LlmEvent {
@@ -60,6 +62,7 @@ impl LlmEvent {
             first_token_ms: None,
             total_ms: None,
             warning: None,
+            diff: None,
         }
     }
 
@@ -85,12 +88,19 @@ impl LlmEvent {
         }
     }
 
-    fn done(run_id: u32, outcome: &StreamOutcome, text: String, warning: Option<String>) -> Self {
+    fn done(
+        run_id: u32,
+        outcome: &StreamOutcome,
+        text: String,
+        warning: Option<String>,
+        diff: DiffResult,
+    ) -> Self {
         Self {
             text: Some(text),
             first_token_ms: Some(outcome.first_token_ms),
             total_ms: Some(outcome.total_ms),
             warning,
+            diff: Some(diff),
             ..Self::new(run_id, LlmEventKind::Done)
         }
     }
@@ -310,7 +320,9 @@ async fn run_proofread(
         let _ = app.emit("llm:event", event);
     };
 
-    let diagnostics = if preset.ground_with_linters {
+    // Stage A always runs: its diagnostics ground the prompt when enabled
+    // and categorise Stage C hunks even when prompt grounding is off.
+    let diagnostics = {
         let ground_preset = preset.clone();
         let ground_text = text.clone();
         let vale_path = settings.vale_path.clone();
@@ -330,8 +342,6 @@ async fn run_proofread(
         .ok()
         .flatten()
         .unwrap_or_default()
-    } else {
-        Vec::new()
     };
 
     if cancel.is_cancelled() {
@@ -388,7 +398,13 @@ async fn run_proofread(
                     None
                 };
                 let corrected = outcome.cleanup.text.clone();
-                emit(LlmEvent::done(run_id, &outcome, corrected, warning));
+                let diff = diff::diff_corrections(
+                    &text,
+                    &corrected,
+                    &diagnostics,
+                    preset.correction_level,
+                );
+                emit(LlmEvent::done(run_id, &outcome, corrected, warning, diff));
                 return;
             }
         }

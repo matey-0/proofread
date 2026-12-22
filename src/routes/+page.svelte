@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import CorrectionsTab from "../components/CorrectionsTab.svelte";
   import InputPane from "../components/InputPane.svelte";
   import OutputPane from "../components/OutputPane.svelte";
   import SettingsDialog from "../components/SettingsDialog.svelte";
@@ -64,7 +65,12 @@
     </section>
     <div class="divider" aria-hidden="true"></div>
     <section class="pane output-pane" aria-label="Output">
-      <OutputPane />
+      <div class="output-stack">
+        <div class="output-view">
+          <OutputPane />
+        </div>
+        <CorrectionsTab />
+      </div>
     </section>
   </div>
 
@@ -146,6 +152,19 @@
 
   .output-pane {
     background: var(--bg-output);
+  }
+
+  .output-stack {
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .output-view {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
   }
 
   .divider {

@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod diff;
 pub mod lint;
 pub mod llm;
 pub mod offsets;

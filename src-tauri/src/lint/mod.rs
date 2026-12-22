@@ -23,6 +23,7 @@ pub enum Category {
     Grammar,
     Spelling,
     Punctuation,
+    Capitalisation,
     Style,
 }
 

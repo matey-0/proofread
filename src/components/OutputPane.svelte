@@ -1,8 +1,201 @@
 <script lang="ts">
+  import { CATEGORY_LABELS, formatSummary, splitForDiff } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
+  import type { Correction, CorrectionState } from "$lib/types";
+
+  type RenderSegment =
+    | { kind: "equal"; text: string }
+    | {
+        kind: "correction";
+        correction: Correction;
+        state: CorrectionState;
+        selected: boolean;
+      };
+
+  let doneScroll: HTMLDivElement | undefined = $state();
+
+  const summary = $derived(
+    formatSummary(
+      app.output.corrections.length,
+      app.output.addedWords,
+      app.output.removedWords,
+    ),
+  );
+  const segments = $derived.by<RenderSegment[]>(() =>
+    splitForDiff(app.output.sourceText, app.output.corrections).map((segment) =>
+      segment.kind === "equal"
+        ? segment
+        : {
+            kind: "correction",
+            correction: segment.correction,
+            state: app.correctionState(segment.correction.id),
+            selected: app.output.selectedCorrectionId === segment.correction.id,
+          },
+    ),
+  );
+  const stale = $derived(app.correctionsStale);
+
+  $effect(() => {
+    const id = app.output.selectedCorrectionId;
+    if (!id || !doneScroll) {
+      return;
+    }
+    const hunk = doneScroll.querySelector<HTMLElement>(`[data-hunk-id="${id}"]`);
+    hunk?.scrollIntoView({ block: "nearest" });
+  });
+
+  function selectHunk(id: string): void {
+    app.selectCorrection(id);
+  }
+
+  function onHunkKeydown(event: KeyboardEvent, id: string): void {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      selectHunk(id);
+    }
+  }
+
+  function hunkLabel(correction: Correction, state: CorrectionState): string {
+    const change = `${correction.orig || "∅"} → ${correction.replacement || "∅"}`;
+    return `${CATEGORY_LABELS[correction.category]}, ${state}: ${change}`;
+  }
+
+  function stop(event: MouseEvent): void {
+    event.stopPropagation();
+  }
 </script>
 
-{#if app.output.status === "idle"}
+{#snippet hunkActions(correction: Correction, state: CorrectionState)}
+  <span class="hunk-popover" role="group" aria-label="Correction actions">
+    <button
+      type="button"
+      class="pop-action accept"
+      title="Accept"
+      aria-label="Accept"
+      disabled={stale}
+      onclick={(event) => {
+        stop(event);
+        app.acceptCorrection(correction.id);
+      }}
+    >
+      ✓
+    </button>
+    <button
+      type="button"
+      class="pop-action reject"
+      title="Reject"
+      aria-label="Reject"
+      disabled={stale}
+      onclick={(event) => {
+        stop(event);
+        app.rejectCorrection(correction.id);
+      }}
+    >
+      ✕
+    </button>
+    {#if state !== "pending"}
+      <button
+        type="button"
+        class="pop-action undo"
+        title="Undo"
+        disabled={stale}
+        onclick={(event) => {
+          stop(event);
+          app.undoCorrection(correction.id);
+        }}
+      >
+        Undo
+      </button>
+    {/if}
+  </span>
+{/snippet}
+
+{#if app.output.status === "done"}
+  <div class="done-view">
+    <header class="output-header">
+      <span class="summary">{summary}</span>
+      <div class="view-toggle" role="group" aria-label="Output view">
+        <button
+          type="button"
+          class="view {app.outputView === 'diff' ? 'active' : ''}"
+          aria-pressed={app.outputView === "diff"}
+          onclick={() => app.setOutputView("diff")}
+        >
+          Diff
+        </button>
+        <button
+          type="button"
+          class="view {app.outputView === 'clean' ? 'active' : ''}"
+          aria-pressed={app.outputView === "clean"}
+          onclick={() => app.setOutputView("clean")}
+        >
+          Clean
+        </button>
+      </div>
+    </header>
+
+    {#if stale}
+      <p class="stale-banner" role="status">Text changed: re-run</p>
+    {/if}
+
+    <div class="done-scroll" bind:this={doneScroll}>
+      {#if app.outputView === "diff"}
+        <div class="text diff-text {stale ? 'stale' : ''}">
+          {#each segments as segment, i (segment.kind === "equal" ? `equal-${i}` : segment.correction.id)}
+            {#if segment.kind === "equal"}
+              {segment.text}
+            {:else if segment.state === "rejected"}
+              <span
+                class="hunk rejected {segment.selected ? 'selected' : ''}"
+                role="button"
+                tabindex="0"
+                data-hunk-id={segment.correction.id}
+                aria-pressed={segment.selected}
+                aria-label={hunkLabel(segment.correction, segment.state)}
+                title={hunkLabel(segment.correction, segment.state)}
+                onclick={() => selectHunk(segment.correction.id)}
+                onkeydown={(event) => onHunkKeydown(event, segment.correction.id)}
+              >
+                {segment.correction.orig}
+                {#if segment.selected}
+                  {@render hunkActions(segment.correction, segment.state)}
+                {/if}
+              </span>
+            {:else}
+              <span
+                class="hunk applied {segment.selected ? 'selected' : ''}"
+                role="button"
+                tabindex="0"
+                data-hunk-id={segment.correction.id}
+                aria-pressed={segment.selected}
+                aria-label={hunkLabel(segment.correction, segment.state)}
+                title={hunkLabel(segment.correction, segment.state)}
+                onclick={() => selectHunk(segment.correction.id)}
+                onkeydown={(event) => onHunkKeydown(event, segment.correction.id)}
+              >
+                {#if segment.correction.orig.length > 0}
+                  <del class="removed">{segment.correction.orig}</del>
+                {/if}
+                {#if segment.correction.replacement.length > 0}
+                  <ins class="added">{segment.correction.replacement}</ins>
+                {/if}
+                {#if segment.selected}
+                  {@render hunkActions(segment.correction, segment.state)}
+                {/if}
+              </span>
+            {/if}
+          {/each}
+        </div>
+      {:else}
+        <div class="text clean-text {stale ? 'stale' : ''}">{app.displayedText}</div>
+      {/if}
+
+      {#if app.output.warning}
+        <p class="warning" role="status">{app.output.warning}</p>
+      {/if}
+    </div>
+  </div>
+{:else if app.output.status === "idle"}
   <div class="empty-state">
     <svg
       class="icon"
@@ -94,12 +287,180 @@
     padding: 28px 32px;
   }
 
+  .done-view {
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .output-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 20px 10px 32px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+    background: var(--bg-output);
+  }
+
+  .summary {
+    font-size: 13px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .view-toggle {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 7px;
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+  }
+
+  .view {
+    height: 24px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .view:hover {
+    color: var(--text);
+  }
+
+  .view.active {
+    background: var(--selection);
+    color: var(--text);
+  }
+
+  .stale-banner {
+    margin: 0;
+    padding: 7px 32px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--text-muted);
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+
+  .done-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 24px 32px 48px;
+  }
+
   .text {
     font-size: 19px;
     line-height: 1.6;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     color: var(--text);
+  }
+
+  .text.stale {
+    opacity: 0.5;
+  }
+
+  .diff-text {
+    padding-bottom: 8px;
+  }
+
+  .hunk {
+    position: relative;
+    border-radius: 3px;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .hunk:hover {
+    background: var(--bg-raised);
+  }
+
+  .hunk.selected {
+    background: var(--selection);
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+
+  .hunk:focus-visible {
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+
+  .removed {
+    color: var(--diff-del);
+    background: var(--diff-del-bg);
+    text-decoration: line-through;
+    text-decoration-thickness: 1.5px;
+  }
+
+  .added {
+    color: var(--diff-add);
+    background: var(--diff-add-bg);
+    text-decoration: none;
+  }
+
+  .hunk.rejected {
+    color: var(--text-muted);
+    border-bottom: 1px dotted var(--text-faint);
+  }
+
+  .hunk-popover {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 10;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-raised);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+    white-space: nowrap;
+    line-height: 1;
+  }
+
+  .pop-action {
+    min-width: 24px;
+    height: 24px;
+    padding: 0 5px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  .pop-action.accept {
+    color: var(--diff-add);
+  }
+
+  .pop-action.reject {
+    color: var(--diff-del);
+  }
+
+  .pop-action.undo {
+    color: var(--text-muted);
+    font-size: 12px;
+  }
+
+  .pop-action:hover:not(:disabled) {
+    background: var(--selection);
+  }
+
+  .pop-action:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
 
   .cursor {
@@ -177,5 +538,10 @@
     outline: 2px solid var(--accent);
     outline-offset: 2px;
     border-radius: 2px;
+  }
+
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 </style>

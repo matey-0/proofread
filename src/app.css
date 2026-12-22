@@ -11,6 +11,10 @@
   --accent: #6ea8fe;
   --selection: rgba(110, 168, 254, 0.26);
   --danger: #f08a8a;
+  --diff-add: #7fd99b;
+  --diff-add-bg: rgba(127, 217, 155, 0.14);
+  --diff-del: #f08a8a;
+  --diff-del-bg: rgba(240, 138, 138, 0.14);
   --lint-spelling: #e06c75;
   --lint-grammar: #e5a85c;
   --lint-punctuation: #61afef;
@@ -45,6 +49,10 @@
   --accent: #2563eb;
   --selection: rgba(37, 99, 235, 0.2);
   --danger: #b42318;
+  --diff-add: #15803d;
+  --diff-add-bg: rgba(21, 128, 61, 0.12);
+  --diff-del: #b42318;
+  --diff-del-bg: rgba(180, 35, 24, 0.1);
   --lint-spelling: #c0392b;
   --lint-grammar: #b26a00;
   --lint-punctuation: #2563eb;
