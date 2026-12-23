@@ -7,7 +7,7 @@
 #     -o local-proofread-$pkgver.tar.gz HEAD
 
 pkgname=local-proofread
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Local-first desktop proofreader with linters, local LLM and analytics"
 arch=('x86_64' 'aarch64')
