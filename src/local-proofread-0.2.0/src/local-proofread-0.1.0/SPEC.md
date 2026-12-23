@@ -1,0 +1,385 @@
+# Local Proofread: Design Spec
+
+A local-first, native Linux desktop clone of Kagi Proofread. It combines deterministic linters (Harper, Vale), a local OpenAI-compatible LLM server (ollama, flm, llama.cpp) and pure-code analytics (repetition, statistics) to reproduce the paste → proofread → review-diff workflow.
+
+This document is the single source of truth for the implementing agent (OpenCode). Where it says MUST, do it; where it says SHOULD, use judgement.
+
+## 1. Goals and non-goals
+
+**Goals**
+
+- Paste text, get a corrected version plus an itemised list of corrections, each individually acceptable or rejectable.
+- Fully offline. The only network traffic is to a user-configured localhost (or LAN) LLM endpoint.
+- Fast feedback: linter results appear in under 200 ms while typing; the LLM pass streams.
+- Mirror Kagi Proofread’s controls: language, formality, reading level, writing style, correction level, free-text context, and the Basic / Standard / Best modes.
+- Small, hackable codebase. Config is plain files.
+
+**Non-goals (v1)**
+
+- Text-to-speech, dictation, on-screen keyboard (icons visible in Kagi; skip).
+- Cloud providers, accounts, sync, telemetry.
+- Languages other than English (design the language field so others can be added later).
+
+## 2. Stack decision
+
+Use **Tauri v2 + Svelte 5 (TypeScript) + CodeMirror 6**, with a Rust backend.
+
+Reasons: Harper is a Rust crate (`harper-core`), so it runs in-process with no subprocess and no IPC cost. CodeMirror 6 gives inline diagnostics, decorations and range replacement for free, which is the hardest UI part. Tauri produces a small binary and works on Wayland and X11 through WebKitGTK.
+
+Fallback if Tauri/WebKitGTK is troublesome on the target machine: PySide6 with `QPlainTextEdit` extra selections. Do not switch unless blocked, and tell the user if you do.
+
+Target platform: Arch Linux (CachyOS repos), Wayland first, X11 must work. Dev commands are written for **fish**.
+
+## 3. High-level architecture
+
+```
+Svelte UI (CodeMirror input pane, diff output pane, analysis tabs)
+   │  Tauri commands + events (JSON)
+Rust core
+ ├─ lint::harper      harper-core in-process, dialect from preset language
+ ├─ lint::vale        spawn `vale --output=JSON --config=<ini> --ext=.md` via stdin temp file
+ ├─ llm::client       OpenAI-compatible /v1/chat/completions, SSE streaming
+ ├─ llm::prompts      system/user prompt builders, JSON schemas
+ ├─ diff              word-level diff + hunk grouping + offset mapping
+ ├─ analysis          repetition, statistics, readability estimate (pure Rust)
+ ├─ presets           load/save JSON in ~/.config/local-proofread/
+ └─ settings          endpoints, mode→model mapping, theme
+```
+
+All text offsets crossing the Rust/JS boundary MUST be **UTF-16 code unit offsets** (what CodeMirror and JS use). Convert in one place (`offsets.rs`) and unit-test with emoji and combining characters.
+
+## 4. Pipeline
+
+Triggered by Ctrl+Enter, the Proofread button, or (linters only) a 300 ms debounce while typing.
+
+**Stage A: deterministic lint (parallel, always runs, no LLM)**
+
+1. Harper: lint the text with the preset’s dialect (`en-GB` → British). Output `Diagnostic { source: "harper", start, end, category, message, suggestions[] }`.
+2. Vale: only if the binary exists and the preset enables it. Parse Vale JSON into the same `Diagnostic` shape (`source: "vale"`, rule name, severity). If missing, log once and show a dismissible notice. Never crash.
+3. Show these as wavy underlines in the input pane immediately.
+
+**Stage B: LLM rewrite (skipped in Basic mode)**
+
+1. Build the prompt from the preset (section 7).
+2. Stream tokens from the endpoint. The output pane shows the streaming text as plain text until complete.
+3. Temperature by correction level: Light 0.1, Standard 0.3, Comprehensive 0.5 (overridable per preset).
+4. Safety check on completion: if output length differs from the input by more than 40 % (Light) or 120 % (others), or the model emitted preamble/markdown fences, strip fences and retry once with a stricter prompt; otherwise surface a warning.
+
+**Stage C: diff and corrections**
+
+1. Tokenise original and corrected text into words, whitespace and punctuation tokens. Run a word-level diff (the `similar` crate, Patience or Myers).
+2. Group adjacent changed tokens into **hunks**. Do not merge separate word changes just because only whitespace separates them (e.g. `laptpop anyways` → `laptop anyway` is two corrections). Split per word unless the combined change is one edit: one side is at most a single word/punctuation token (e.g. `I’d` → `I wouldn’t`), or a single linter diagnostic spans the multi-word change (e.g. `ryzen asi` → `Ryzen AI`).
+3. Each hunk becomes a `Correction { id, origStart, origEnd, orig, replacement, category, severity, explanation? }`.
+4. Categorise: if the hunk overlaps a Harper/Vale diagnostic, take its category (Grammar, Spelling, Punctuation, Style); else classify by heuristic (only punctuation changed → Punctuation; case only → Capitalisation); else `Style`.
+5. Severity: Spelling/Grammar → Medium, Punctuation → Low, Style → Low; High only for Harper lints flagged as such or hunks that change meaning words in Comprehensive mode. Keep this a small lookup table in one file.
+6. Header shows `N corrections (+A/-R)`, where A and R are the added and removed word counts.
+
+**Stage D: explanation pass (Standard and Best, optional, non-blocking)**
+
+A second, short LLM call receives the list of hunks and returns JSON: a one-sentence summary of the changes (Kagi shows e.g. “A conditional construction ... are clarified.”) and an optional one-line reason per hunk. Render the corrections immediately without it and fill the text in when it arrives.
+
+**Stage E: verification (Best only)**
+
+Re-run Harper and Vale on the corrected text. Flag any new diagnostic that the original did not have (for example Oxford comma lost, US spelling introduced) as a warning chip on the corresponding correction.
+
+**Analysis (separate, runs after every successful proofread and on demand)**
+
+See section 8. Local analysis is always computed in pure Rust. The Style tab and the Statistics readability assessment are the only parts that use the LLM, on demand.
+
+## 5. Modes
+
+| Mode | Linters | LLM | Post-check | Intended model |
+| --- | --- | --- | --- | --- |
+| Basic | Harper + Vale | none | no | n/a |
+| Standard | Harper + Vale | fast model, grounding on | no | small/fast model |
+| Best | Harper + Vale | larger model, grounding on | yes (Stage E) | best installed model |
+
+Settings maps each mode to `{ provider, model, temperatureOverride? }`. Do not hardcode model names anywhere except the first-run defaults. First run MUST query `GET {base}/v1/models` and let the user pick from the list.
+
+**Linter grounding** (toggle, default on): inject the Stage A diagnostics into the prompt as a list the model should address, without breaking user context rules.
+
+## 6. Presets and data model
+
+Files live in `~/.config/local-proofread/`:
+
+```
+settings.json
+presets/<slug>.json
+vale/<slug>.ini
+vale/styles/            (StylesPath, includes LocalProof/ custom rules)
+```
+
+Preset schema (all fields required, with defaults on load so old files still work):
+
+```json
+{
+  "name": "Default UK",
+  "language": "en-GB",
+  "formality": "standard",
+  "readingLevel": "c2",
+  "writingStyle": "general",
+  "correctionLevel": "light",
+  "context": "Use Oxford commas",
+  "enableHarper": true,
+  "enableVale": true,
+  "valeConfig": "vale/default-uk.ini",
+  "groundWithLinters": true,
+  "temperature": null
+}
+```
+
+Enums, matching the Kagi UI:
+
+- `language`: `en-GB`, `en-US`, `en-CA`, `en-AU`. The Harper dialect follows it.
+- `formality`: `standard`, `formal`, `informal`.
+- `readingLevel`: `std`, `a1`, `a2`, `b1`, `b2`, `c1`, `c2`. Labels: Std, A1, A2, B1, B2, C1, C2 – Mastery. Each level has a one-line description shown under the slider (C2: full range of vocabulary including idioms, nuanced expressions and sophisticated structures).
+- `writingStyle`: `general`, `academic`, `business`, `casual`, `creative`, `email`.
+- `correctionLevel`:
+  - `light`: fix only clear errors in grammar, spelling and punctuation; never add, remove or replace words unless the text is ungrammatical without the change.
+  - `standard`: fix errors and improve clarity and readability.
+  - `comprehensive`: thorough editing including style and tone improvements.
+- `context`: free text, max 500 characters, with a live counter (“17/500”).
+
+`settings.json`:
+
+```json
+{
+  "providers": [{ "id": "ollama", "baseUrl": "http://localhost:11434" }],
+  "modes": {
+    "standard": { "provider": "ollama", "model": "" },
+    "best": { "provider": "ollama", "model": "" }
+  },
+  "activePreset": "default-uk",
+  "activeMode": "best",
+  "theme": "system",
+  "valePath": null,
+  "requestTimeoutSec": 120
+}
+```
+
+## 7. Prompt design
+
+Build prompts in `llm/prompts.rs` from small composable fragments so each preset field maps to one sentence. Unit-test the builder with snapshot tests.
+
+**System prompt skeleton**
+
+```
+You are a meticulous proofreader and editor. Language/dialect: {language_name}.
+Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
+Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
+
+Correction level: {level_instruction}
+Formality: {formality_instruction}
+Target reading level: {cefr_instruction}
+Writing style: {style_instruction}
+
+User rules (highest priority, follow exactly): {context}
+
+{if grounding}
+A rule-based checker found these issues. Fix each one unless doing so would violate the user rules:
+{diagnostics_as_list}
+{/if}
+```
+
+Fragments:
+
+- `light`: “Fix only clear errors in grammar, spelling and punctuation. Do not add, remove or replace words unless the text is ungrammatical without the change. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have "and" or "or".” Keep these rules general; never mention sample text.
+- `standard`: “Fix all errors and make small changes that improve clarity and readability. Keep sentence structure where it works.”
+- `comprehensive`: “Edit thoroughly, including style, tone, flow and concision, while keeping the author’s meaning.”
+- Reading level: for `c2`, “Do not simplify vocabulary or sentence structure.” For lower levels, “Prefer vocabulary and structures appropriate to CEFR {level}.” `std` adds no instruction.
+- Light level MUST also say “Do not simplify the text even when a reading level is set; only correct errors.” so low reading levels do not rewrite in Light mode.
+
+**User message**: the raw text, wrapped in `<text>...</text>`; strip the tags from the response if the model echoes them.
+
+**Explanation pass** uses `response_format: json_schema` when the server supports it, otherwise instructs “return JSON only” and parses defensively (strip fences, extract the first `{...}`). Schema:
+
+```json
+{ "summary": "string", "reasons": [{ "hunkId": "string", "reason": "string" }] }
+```
+
+**Readability assessment pass** (Standard and Best only, on demand when the Statistics tab is opened, cached by text hash, temperature 0):
+
+It runs without blocking the local statistics, which render immediately. Schema:
+
+```json
+{ "level": "elementary|middle|high|college|graduate", "score": 0 }
+```
+
+`level` MUST be one of `elementary`, `middle`, `high`, `college`, `graduate`; `score` MUST be an integer from 0 to 100. The prompt defines the bands: elementary 0–29, middle 30–44, high 45–59, college 60–79, graduate 80–100. It MUST instruct the model to judge vocabulary, allusion, syntax and the demands on the reader, not just sentence length, and MUST NOT include any sample text (no example passages). In Basic mode and when the pass fails, keep the local formula result and label it “estimate”.
+
+**Style analysis pass** (on demand when the Style tab is opened, cached per text hash):
+
+```json
+{
+  "tone": { "label": "informal|neutral|formal", "description": "string" },
+  "voiceNote": "string"
+}
+```
+
+`tone.label` MUST be one of `informal`, `neutral`, `formal`. `tone.description` MUST be one sentence explaining the tone and citing specific features from the text (words, phrasing, punctuation or sentence structure) as evidence. Active/passive percentages are computed locally (see below); the LLM only supplies the prose note.
+
+## 8. Local analysis (no LLM)
+
+**Repetition tab**
+
+- Repeated words: lowercase, strip stopwords, lemma-lite (strip common suffixes), flag words used 3+ times within the text. Severity is Low for 3–4 uses (always, regardless of text length), Medium for 5–7, High for 8+.
+- Repeated phrases: n-grams of 3–6 words, any repeated twice or more, longest-match wins (e.g. “when I was little”). Also report two-word proper names (such as a title) used twice or more, without flagging ordinary pairs like “of the”.
+- Clicking an item highlights all occurrences in the output pane.
+- A summary sentence at the top is optional; a static template is fine (“N repeated words and M repeated phrases found.”).
+
+**Statistics tab** (all values computed from the *corrected* text, toggleable to original)
+
+- Cards: Words, Characters (abbreviate as 1.1k), Sentences, Read time (default 238 wpm, configurable via the gear icon).
+- Readability: Flesch–Kincaid grade and Flesch reading ease computed locally.
+- Reading level (Elementary, Middle school, High school, College, Graduate) and a 0–100 **Complexity Score**: in Standard and Best modes these come from the on-demand LLM readability pass in section 7, requested when the Statistics tab is opened and cached by text hash. In Basic mode and on failure, use the local formula and label the reading level and score **estimate**:
+  - Local reading level from Flesch–Kincaid grade: Elementary < 6, Middle school 6–<9 (grades 6–8), High school 9–<13 (grades 9–12), College 13–<17, Graduate 17+. Decimal grades stay in their band (8.9 Middle school, 9.0 High school).
+  - Local Complexity Score: `100 * (0.45 * clamp(avg_sentence_words / 30) + 0.35 * clamp(avg_syllables_per_word / 3) + 0.20 * clamp(rare_word_ratio / 0.25))`, where rare words have three or more syllables and each component is clamped to 0..1. Document the formula in code.
+- Sentence analysis: average words per sentence; histogram of Short (1–10), Medium (11–20), Long (21+) with the legend text shown under it.
+- Vocabulary diversity: unique words ÷ total words, as a percentage.
+- Average characters per word, with and without spaces.
+- Document structure: paragraph count, words per paragraph, sentences per paragraph.
+- Sentence splitting must handle abbreviations (Mr., e.g.), decimals, ellipses and quoted speech. Use the `unicode-segmentation` sentence boundaries as a baseline and add a small exception list.
+
+**Style tab, local part**
+
+- Voice consistency: detect passive voice with a regex/POS heuristic (a form of *be* + past participle). Show Active % and Passive %.
+
+## 9. UI specification
+
+Dark theme by default, follow system theme. Layout is a two-pane split with a draggable divider and a circular collapse button on the divider.
+
+**Top bar (left half)**
+
+- Language selector (“English (UK)” with up/down chevron).
+- Icon buttons: Clear (✕, appears when text exists), Paste from clipboard, then a divider, then the Preset button (sliders icon with a star). The preset button shows a small dot or ✕ badge when a non-default preset is active.
+- Omit TTS, dictation and keyboard icons in v1.
+
+**Top bar (right half)**
+
+- Left: the corrections summary with a pencil icon: “4 corrections (+4/−4)”.
+- Right: a segmented control **Basic | Standard | Best** with icons, the active segment highlighted.
+
+**Preset popover** (anchored under the sliders button, scrollable)
+
+1. Preset picker at the top: select, save, save as, rename, delete.
+2. Formality: vertical list (Standard / Formal / Informal) with a check on the selection.
+3. Reading Level: label of the current level, a 7-stop slider (Std, A1, A2, B1, B2, C1, C2) with tick marks and the level description below.
+4. Two columns: Writing Style list (left) and Correction Level cards with descriptions (right). The selected one has an accent outline and check.
+5. Context textarea with a counter (max 500).
+6. Below the fold: toggles for “Use Harper”, “Use Vale”, “Ground LLM with linter results”. Keep Kagi’s look for the top part.
+
+Changes apply to the active preset immediately and mark it dirty. Re-run proofread automatically only if the user has pressed Proofread at least once for the current text, and debounce it by 800 ms.
+
+**Left pane: input**
+
+- CodeMirror 6, placeholder “Start typing some text…”, large readable font (18–20 px, 1.6 line height), no line numbers, soft wrap.
+- Harper/Vale diagnostics as wavy underlines (colour by source or category). Hover shows a tooltip with the message and suggestion buttons; clicking a suggestion applies it to the input.
+- The empty state shows a centred magnifier-and-checkmark icon on the right pane.
+
+**Right pane: output**
+
+- Shows the corrected text with the diff inline: removed text in red with strikethrough, added text in green. Toggle button: Diff / Clean.
+- Streaming state: plain text with a subtle cursor, then it swaps to the diff view when Stage C completes.
+- Bottom toolbar in its own row below the scrollable output (never overlapping the output text): Copy (copies the clean corrected text, with accepted/rejected state applied), and Export (save as .txt or .md). No TTS.
+- Clicking a hunk in the output selects the matching correction card, and vice versa. Each hunk shows an accept/reject popover.
+
+**Analysis panel (below the output, collapsible)**
+
+Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, **Statistics (n)**. When tabs overflow, the tab strip scrolls horizontally and a chevron opens an overflow menu.
+
+- *Corrections*: summary box (info icon plus the Stage D sentence), then a toolbar with Accept all (green circle ✓), Reject all (red circle ✕), and a gear (settings: which categories to show) and a chevron (sort/filter). Then cards: category pill (Grammar / Spelling / Punctuation / Style), severity pill (Low / Medium / High), the change as `~~I'd~~ → I wouldn't`, a green ✓ button to accept and a ✕ to reject. Accepted cards dim and show an undo.
+- *Style*: Tone Analysis card (overall tone label plus description) and Voice Consistency card (Active %, Passive %, note).
+- *Repetition*: Repeated Words and Repeated Phrases lists with severity pills.
+- *Statistics*: cards as in section 8. Reading level and Complexity Score show the LLM assessment with a subtle loading indicator, or the local formula tagged “estimate” in Basic mode and on failure (with a retry on failure).
+
+**Footer/status bar**: Harper count, Vale count, active model, last latency (ms to first token and total), endpoint health dot.
+
+**Keyboard shortcuts**: Ctrl+Enter proofread, Ctrl+Shift+V paste and proofread, Ctrl+Shift+C copy output, Ctrl+, settings, Alt+1/2/3 mode Basic/Standard/Best, Esc closes popover.
+
+## 10. Accept / reject semantics
+
+- Each `Correction` has a state: `pending`, `accepted`, `rejected`.
+- The displayed output is computed as: original text with every `accepted` hunk replaced and every `pending` hunk replaced as well (matching Kagi, where the output shows the full corrected text), while `rejected` hunks keep the original. Reject all yields the original text; Accept all is the default.
+- Because all hunks reference offsets in the *original* text, never mutate offsets; rebuild the output string from the ordered hunk list on each state change. Add property tests: any combination of states yields valid text, and all-rejected equals the original.
+- Editing the input invalidates the corrections (grey them out, show “Text changed: re-run”) rather than trying to remap.
+
+## 11. LLM client requirements
+
+- Endpoint: any OpenAI-compatible server (`/v1/chat/completions`, `/v1/models`). Defaults: ollama `http://localhost:11434`, llama.cpp `http://localhost:8080`. Allow custom base URL, optional bearer token, and several providers (the user has more than one local server).
+- Stream with SSE; support cancellation (a Stop button and starting a new run cancels the old one).
+- Disable thinking/reasoning output where the model supports it, and always strip `<think>...</think>` blocks from the response before diffing.
+- Timeouts and clear errors in the UI: endpoint unreachable, model not found, empty output, malformed JSON.
+- No request logging of text content by default; a debug flag may log to the console only.
+
+## 12. Vale integration
+
+- Detect with `which vale` or the configured path. Write the input to a temp file (or use stdin with `--ext=.txt`), run with the preset’s `.ini`, parse the JSON object keyed by file.
+- Ship defaults: `default-uk.ini` with `StylesPath = styles`, `MinAlertLevel = suggestion`, a custom style `LocalProof` containing an **Oxford comma** rule (only for lists that already contain “and” or “or”) and a few plain-style rules (the agent should check the current Vale docs for rule syntax and for which packages, such as Google or write-good, are available via `vale sync` before relying on them).
+- Spelling for en-GB is covered by Harper’s British dialect; do not depend on Vale dictionaries unless the user adds them.
+- Prefer a settings screen button “Run `vale sync`” that shells out and streams the output.
+
+## 13. Project layout
+
+```
+local-proofread/
+  AGENTS.md
+  README.md
+  flake.nix                 (optional dev shell: rust, node, pnpm, vale)
+  src-tauri/
+    Cargo.toml  tauri.conf.json
+    src/{main.rs, commands.rs, offsets.rs, presets.rs, settings.rs,
+         lint/{mod.rs,harper.rs,vale.rs}, llm/{client.rs,prompts.rs,stream.rs},
+         diff.rs, analysis/{repetition.rs,stats.rs,readability.rs,voice.rs}}
+  src/
+    lib/{stores, api.ts, types.ts}
+    components/{TopBar, PresetPopover, InputPane, OutputPane, DiffView,
+                CorrectionsTab, StyleTab, RepetitionTab, StatsTab, StatusBar}.svelte
+  tests/  fixtures/
+```
+
+Shared TypeScript types MUST be generated from Rust (`ts-rs` or `specta`) to avoid drift.
+
+## 14. Dev environment (fish)
+
+```fish
+# Arch packages
+sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl librsvg rustup nodejs pnpm vale
+rustup default stable
+pnpm create tauri-app local-proofread   # Svelte + TypeScript
+cd local-proofread; pnpm install; pnpm tauri dev
+```
+
+If `vale` is not in the official repos on this machine, install it from the AUR or the release binary. Do not require it for the app to start.
+
+## 15. Milestones for the agent
+
+Work in this order; after each, run the tests and make the app launch before continuing.
+
+1. **Scaffold**: Tauri v2 + Svelte + CodeMirror, empty two-pane layout, settings and preset loader with defaults, ts-rs types.
+2. **Linters**: Harper in-process with offset conversion and tests, Vale wrapper with graceful absence, wavy underlines and hover fixes in the input pane, status bar counts. This is the Basic mode, fully working.
+3. **LLM**: provider settings, model list fetch, streaming client, prompt builder with snapshot tests, Standard and Best modes producing the output text.
+4. **Diff and corrections**: tokeniser, hunk grouping, categories and severities, output diff view, correction cards, accept/reject with the state model and property tests.
+5. **Preset popover**: full Kagi-style popover with all fields, preset save/load, Light/Standard/Comprehensive behaviour verified against fixtures.
+6. **Analysis tabs**: Repetition, Statistics, local voice stats, then the LLM-based readability, Style and explanation passes.
+7. **Polish**: shortcuts, clipboard paste button (Wayland: use the Tauri clipboard plugin; do not shell out to wl-paste unless needed), export, error states, empty states, theme, packaging (AppImage and a PKGBUILD).
+
+## 16. Acceptance criteria
+
+Use the following sample paragraph as a fixture (the Kagi screenshot text). With en-GB, Light, C2, context “Use Oxford commas”, Best mode:
+
+- Input contains “otherwise, I’d even now not be considered a person”. Expected corrections include “I’d” → “I wouldn’t” and removal of “not”, “returned to the size he once was” gaining a comma before “having reached”, and “personality,” → “personality;” style punctuation changes. Exact model wording will differ; the test asserts the pipeline (hunks, categories, accept/reject, counts), not exact model output.
+- Reject all returns the original byte-for-byte. Accept all returns the model output.
+- Basic mode works with no LLM server running.
+- Killing the LLM server mid-stream yields a clear error and leaves the input intact.
+- Statistics for the fixture are close to Kagi’s: about 191 words, 7 sentences, about 27 words per sentence, 3 long / 2 medium / 2 short sentences, average characters per word about 4.6.
+- Opening the Statistics tab in Standard or Best requests the LLM readability JSON at temperature 0 without blocking the other statistics; Basic mode and failed assessments keep the formula result labelled “estimate”.
+- Linter underlines appear within 200 ms of a 10,000-character paste.
+- UTF-16 offset tests pass with emoji, accented letters and curly quotes/dashes (the fixture uses ’ and —).
+
+## 17. Notes for AGENTS.md
+
+- Never send user text anywhere except the configured LLM endpoint.
+- Do not hardcode model names or ports outside defaults.
+- Keep prompt text in one file; any prompt change needs a snapshot test update.
+- Prefer small pure functions in `diff.rs` and `analysis/*` with unit tests; these are the highest-risk logic.
+- Ask before adding dependencies larger than \~5 MB or any that need network at runtime.

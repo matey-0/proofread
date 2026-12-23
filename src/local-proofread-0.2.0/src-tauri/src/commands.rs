@@ -1,0 +1,1661 @@
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use ts_rs::TS;
+
+use crate::analysis::LocalAnalysis;
+use crate::analysis::repetition::RepetitionResult;
+use crate::diff::{self, Correction, DiffResult, LintCorrection};
+use crate::lint::{Diagnostic, LintResult};
+use crate::llm::chunk;
+use crate::llm::client::{self, CancellationToken};
+use crate::llm::json::{self, ExplanationResult, ReadabilityAssessment, StyleAnalysis};
+use crate::llm::prompts;
+use crate::llm::stream::retry_reason;
+use crate::presets::{self, Preset, PresetSummary};
+use crate::settings::{self, Mode, Provider, Settings};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct AppConfig {
+    pub settings: Settings,
+    pub preset: Preset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "types.ts", rename_all = "lowercase")]
+pub enum LlmEventKind {
+    Started,
+    Progress,
+    Snapshot,
+    Retry,
+    Done,
+    Error,
+    Cancelled,
+}
+
+/// Event sent to the UI on the `llm:event` channel during a proofread run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct LlmEvent {
+    pub run_id: u32,
+    pub kind: LlmEventKind,
+    pub text: Option<String>,
+    pub message: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub chunk_index: Option<u32>,
+    pub chunk_total: Option<u32>,
+    pub first_token_ms: Option<u32>,
+    pub total_ms: Option<u32>,
+    pub warning: Option<String>,
+    pub diff: Option<DiffResult>,
+}
+
+impl LlmEvent {
+    fn new(run_id: u32, kind: LlmEventKind) -> Self {
+        Self {
+            run_id,
+            kind,
+            text: None,
+            message: None,
+            provider: None,
+            model: None,
+            chunk_index: None,
+            chunk_total: None,
+            first_token_ms: None,
+            total_ms: None,
+            warning: None,
+            diff: None,
+        }
+    }
+
+    fn with_chunk(mut self, index: u32, total: u32) -> Self {
+        self.chunk_index = Some(index);
+        self.chunk_total = Some(total);
+        self
+    }
+
+    fn started(run_id: u32, provider: &str, model: &str) -> Self {
+        Self {
+            provider: Some(provider.to_owned()),
+            model: Some(model.to_owned()),
+            ..Self::new(run_id, LlmEventKind::Started)
+        }
+    }
+
+    fn progress(run_id: u32, index: u32, total: u32) -> Self {
+        Self::new(run_id, LlmEventKind::Progress).with_chunk(index, total)
+    }
+
+    fn snapshot(run_id: u32, text: &str) -> Self {
+        Self {
+            text: Some(text.to_owned()),
+            ..Self::new(run_id, LlmEventKind::Snapshot)
+        }
+    }
+
+    fn retry(run_id: u32, reason: &str, text: &str) -> Self {
+        Self {
+            text: Some(text.to_owned()),
+            message: Some(reason.to_owned()),
+            ..Self::new(run_id, LlmEventKind::Retry)
+        }
+    }
+
+    fn done(
+        run_id: u32,
+        first_token_ms: u32,
+        total_ms: u32,
+        text: String,
+        warning: Option<String>,
+        diff: DiffResult,
+    ) -> Self {
+        Self {
+            text: Some(text),
+            first_token_ms: Some(first_token_ms),
+            total_ms: Some(total_ms),
+            warning,
+            diff: Some(diff),
+            ..Self::new(run_id, LlmEventKind::Done)
+        }
+    }
+
+    fn error(run_id: u32, message: String) -> Self {
+        Self {
+            message: Some(message),
+            ..Self::new(run_id, LlmEventKind::Error)
+        }
+    }
+
+    fn cancelled(run_id: u32) -> Self {
+        Self::new(run_id, LlmEventKind::Cancelled)
+    }
+}
+
+struct ActiveRun {
+    id: u32,
+    cancel: CancellationToken,
+}
+
+/// Tracks the single in-flight LLM run so a new run or the Stop button can
+/// cancel it.
+#[derive(Default)]
+pub struct LlmRuns {
+    active: Mutex<Option<ActiveRun>>,
+}
+
+impl LlmRuns {
+    fn begin(&self, id: u32, cancel: CancellationToken) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = active.take() {
+            previous.cancel.cancel();
+        }
+        *active = Some(ActiveRun { id, cancel });
+    }
+
+    fn cancel_active(&self) -> bool {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match active.take() {
+            Some(run) => {
+                run.cancel.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn clear(&self, id: u32) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active.as_ref().is_some_and(|run| run.id == id) {
+            *active = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalysisKind {
+    Style,
+    Explanation,
+    Readability,
+    Repetition,
+}
+
+struct ActiveAnalysis {
+    id: u64,
+    cancel: CancellationToken,
+}
+
+/// Tracks the independent in-flight Style, explanation, readability and
+/// repetition review passes so a new request, a text change or a new proofread
+/// can cancel them.
+#[derive(Default)]
+pub struct AnalysisRuns {
+    next_id: AtomicU64,
+    style: Mutex<Option<ActiveAnalysis>>,
+    explanation: Mutex<Option<ActiveAnalysis>>,
+    readability: Mutex<Option<ActiveAnalysis>>,
+    repetition: Mutex<Option<ActiveAnalysis>>,
+}
+
+impl AnalysisRuns {
+    fn slot(&self, kind: AnalysisKind) -> &Mutex<Option<ActiveAnalysis>> {
+        match kind {
+            AnalysisKind::Style => &self.style,
+            AnalysisKind::Explanation => &self.explanation,
+            AnalysisKind::Readability => &self.readability,
+            AnalysisKind::Repetition => &self.repetition,
+        }
+    }
+
+    fn begin(&self, kind: AnalysisKind, cancel: CancellationToken) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut slot = self
+            .slot(kind)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = slot.take() {
+            previous.cancel.cancel();
+        }
+        *slot = Some(ActiveAnalysis { id, cancel });
+        id
+    }
+
+    fn clear(&self, kind: AnalysisKind, id: u64) {
+        let mut slot = self
+            .slot(kind)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_some_and(|run| run.id == id) {
+            *slot = None;
+        }
+    }
+
+    fn cancel_kind(&self, kind: AnalysisKind) {
+        let mut slot = self
+            .slot(kind)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(active) = slot.take() {
+            active.cancel.cancel();
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        self.cancel_kind(AnalysisKind::Style);
+        self.cancel_kind(AnalysisKind::Explanation);
+        self.cancel_kind(AnalysisKind::Readability);
+        self.cancel_kind(AnalysisKind::Repetition);
+    }
+}
+
+fn mode_target(settings: &Settings, mode: Mode) -> Result<(Provider, String), String> {
+    let mode_config = match mode {
+        Mode::Basic => {
+            return Err(
+                "Basic mode only uses the linters; switch to Standard or Best for the LLM."
+                    .to_owned(),
+            );
+        }
+        Mode::Standard => &settings.modes.standard,
+        Mode::Best => &settings.modes.best,
+    };
+    let provider = Provider::find(&settings.providers, &mode_config.provider)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Provider “{}” isn't configured. Open settings to add it.",
+                mode_config.provider
+            )
+        })?;
+    let model = mode_config.model.trim().to_owned();
+    if model.is_empty() {
+        return Err(
+            "No model is selected for this mode. Open settings and choose a model.".to_owned(),
+        );
+    }
+    Ok((provider, model))
+}
+
+#[tauri::command]
+pub fn load_config() -> Result<AppConfig, String> {
+    let config_dir = settings::config_dir()?;
+    let settings = settings::load_settings(&config_dir)?;
+    let preset = presets::load_preset(&config_dir, &settings.active_preset)?;
+    if let Err(error) = crate::lint::vale::ensure_default_files(&config_dir) {
+        eprintln!("[vale] {error}");
+    }
+    Ok(AppConfig { settings, preset })
+}
+
+#[tauri::command]
+pub async fn lint(text: String, preset: Preset, settings: Settings) -> Result<LintResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let config_dir = settings::config_dir()?;
+        Ok(crate::lint::lint_text(
+            &config_dir,
+            &text,
+            &preset,
+            settings.vale_path.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|error| format!("lint task failed: {error}"))?
+}
+
+/// Corrections and style advice produced in Basic mode without any LLM.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct BasicProofreadResult {
+    /// Corrections to show as cards in the Corrections tab.
+    pub corrections: Vec<Correction>,
+    /// Style advice shown in the Style tab; never auto-applied.
+    pub style_advice: Vec<LintCorrection>,
+    /// Vale's notice when it ran with problems or was skipped entirely.
+    pub vale_notice: Option<String>,
+}
+
+/// Basic-mode proofread: run the Harper/Vale linters and turn their
+/// diagnostics into [`Correction`] objects with no LLM involved.
+///
+/// Spelling, grammar, punctuation and capitalisation diagnostics with a
+/// concrete suggestion become auto-applied corrections; style advice is
+/// returned separately for the Style tab; diagnostics without suggestions
+/// (or with doubtful spelling fixes) become "needs review" cards. Overlapping
+/// fixes keep one correction (Harper wins) so the returned corrections cover
+/// disjoint spans and rejecting all of them yields the original text.
+#[tauri::command]
+pub async fn basic_proofread(
+    text: String,
+    preset: Preset,
+    settings: Settings,
+) -> Result<BasicProofreadResult, String> {
+    if text.trim().is_empty() {
+        return Err("Add some text to proofread first.".to_owned());
+    }
+    let lint_text = text.clone();
+    let lint_result = tauri::async_runtime::spawn_blocking(move || -> Result<LintResult, String> {
+        let config_dir = settings::config_dir()?;
+        Ok(crate::lint::lint_text(
+            &config_dir,
+            &lint_text,
+            &preset,
+            settings.vale_path.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|error| format!("lint task failed: {error}"))?
+    .map_err(|error| format!("lint failed: {error}"))?;
+
+    let (lint_corrections, style_advice) =
+        diff::build_lint_corrections(&text, &lint_result.diagnostics);
+    let corrections: Vec<Correction> = lint_corrections
+        .into_iter()
+        .map(|correction| Correction {
+            id: correction.id,
+            orig_start: correction.orig_start,
+            orig_end: correction.orig_end,
+            orig: correction.orig,
+            replacement: correction.replacement,
+            category: correction.category,
+            severity: correction.severity,
+            explanation: Some(correction.explanation),
+            suggestions: correction.suggestions,
+            needs_review: correction.needs_review,
+        })
+        .collect();
+    Ok(BasicProofreadResult {
+        corrections,
+        style_advice,
+        vale_notice: lint_result.vale_notice,
+    })
+}
+
+#[tauri::command]
+pub fn load_settings() -> Result<Settings, String> {
+    let config_dir = settings::config_dir()?;
+    settings::load_settings(&config_dir)
+}
+
+#[tauri::command]
+pub fn save_settings(settings: Settings) -> Result<(), String> {
+    let config_dir = settings::config_dir()?;
+    settings::save_settings(&config_dir, &settings)
+}
+
+#[tauri::command]
+pub fn load_preset(slug: String) -> Result<Preset, String> {
+    let config_dir = settings::config_dir()?;
+    presets::load_preset(&config_dir, &slug)
+}
+
+#[tauri::command]
+pub fn save_preset(slug: String, preset: Preset) -> Result<(), String> {
+    let config_dir = settings::config_dir()?;
+    presets::save_preset(&config_dir, &slug, &preset)
+}
+
+#[tauri::command]
+pub fn list_presets() -> Result<Vec<PresetSummary>, String> {
+    let config_dir = settings::config_dir()?;
+    presets::list_presets(&config_dir)
+}
+
+/// Save the current preset under a new name/slug and make it active.
+#[tauri::command]
+pub fn save_preset_as(name: String, preset: Preset) -> Result<String, String> {
+    let config_dir = settings::config_dir()?;
+    let slug = presets::create_preset(&config_dir, &name, &preset)?;
+    let mut settings = settings::load_settings(&config_dir)?;
+    settings.active_preset = slug.clone();
+    settings::save_settings(&config_dir, &settings)?;
+    Ok(slug)
+}
+
+/// Rename a preset to a new display name (and derived slug), saving `preset`
+/// under the new slug. Updates `settings.activePreset` when it was active.
+#[tauri::command]
+pub fn rename_preset(
+    old_slug: String,
+    new_name: String,
+    mut preset: Preset,
+) -> Result<String, String> {
+    let config_dir = settings::config_dir()?;
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err("Preset name cannot be empty.".to_owned());
+    }
+    let new_slug = presets::slugify(trimmed);
+    preset.name = trimmed.to_owned();
+    presets::rename_preset(&config_dir, &old_slug, &new_slug, &preset)?;
+    let mut settings = settings::load_settings(&config_dir)?;
+    if settings.active_preset == old_slug {
+        settings.active_preset = new_slug.clone();
+        settings::save_settings(&config_dir, &settings)?;
+    }
+    Ok(new_slug)
+}
+
+/// Delete a preset. When the active preset is deleted, switch to the default
+/// preset if present, otherwise the first remaining one, and return its slug.
+#[tauri::command]
+pub fn delete_preset(slug: String) -> Result<Option<String>, String> {
+    let config_dir = settings::config_dir()?;
+    let mut settings = settings::load_settings(&config_dir)?;
+    presets::delete_preset(&config_dir, &slug)?;
+    if settings.active_preset != slug {
+        return Ok(None);
+    }
+    let remaining = presets::list_presets(&config_dir)?;
+    let next = remaining
+        .iter()
+        .find(|preset| preset.slug == presets::DEFAULT_PRESET_SLUG)
+        .or_else(|| remaining.first())
+        .map(|preset| preset.slug.clone())
+        .ok_or_else(|| "Keep at least one preset.".to_owned())?;
+    settings.active_preset = next.clone();
+    settings::save_settings(&config_dir, &settings)?;
+    Ok(Some(next))
+}
+
+/// Write exported corrected text to a path chosen in the native save dialog.
+#[tauri::command]
+pub fn write_export_file(path: String, contents: String) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Choose a file name.".to_owned());
+    }
+    std::fs::write(&path, contents).map_err(|error| format!("Couldn't write {path}: {error}"))
+}
+
+/// Query `GET {base}/v1/models` for a provider (works before settings are
+/// saved, so the picker can be filled while editing).
+#[tauri::command]
+pub async fn list_models(provider: Provider, timeout_sec: u32) -> Result<Vec<String>, String> {
+    let timeout = Duration::from_secs(u64::from(timeout_sec.max(1)));
+    client::list_models(&provider, timeout)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Compute all local analysis (repetition, statistics, readability and voice)
+/// without any LLM or network call.
+#[tauri::command]
+pub fn analyze_text(text: String, wpm: Option<u32>) -> LocalAnalysis {
+    crate::analysis::analyze(&text, wpm)
+}
+
+/// Cancel any in-flight Style, explanation, readability or repetition LLM
+/// request.
+#[tauri::command]
+pub fn cancel_analysis(state: State<'_, AnalysisRuns>) {
+    state.cancel_all();
+}
+
+/// Run the on-demand Style tab LLM pass. Returns parsed tone analysis and a
+/// prose voice note; local active/passive percentages stay in `analyze_text`.
+#[tauri::command]
+pub async fn run_style_analysis(
+    state: State<'_, AnalysisRuns>,
+    text: String,
+    preset: Preset,
+    settings: Settings,
+    mode: Mode,
+) -> Result<StyleAnalysis, String> {
+    state.cancel_kind(AnalysisKind::Style);
+    if text.trim().is_empty() {
+        return Err("Add some text to analyse first.".to_owned());
+    }
+    let (provider, model) = mode_target(&settings, mode)?;
+    let cancel = CancellationToken::new();
+    let id = state.begin(AnalysisKind::Style, cancel.clone());
+    let result =
+        run_style_analysis_inner(&provider, &model, &text, &preset, &settings, &cancel).await;
+    state.clear(AnalysisKind::Style, id);
+    result
+}
+
+const ANALYSIS_TEMPERATURE: f64 = 0.2;
+
+async fn run_style_analysis_inner(
+    provider: &Provider,
+    model: &str,
+    text: &str,
+    preset: &Preset,
+    settings: &Settings,
+    cancel: &CancellationToken,
+) -> Result<StyleAnalysis, String> {
+    let voice = crate::analysis::voice::analyze(text);
+    let system_prompt = prompts::build_style_system_prompt(preset);
+    let user_message = prompts::build_style_user_message(text, &voice);
+    let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
+    let outcome = client::stream_json_chat(
+        provider,
+        model,
+        &system_prompt,
+        &user_message,
+        ANALYSIS_TEMPERATURE,
+        timeout,
+        cancel,
+        "style_analysis",
+        &prompts::style_response_schema(),
+        |_| {},
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    json::parse_style(&outcome.cleanup.text)
+        .map_err(|error| format!("Couldn't read the style analysis: {error}"))
+}
+
+/// Run the on-demand Statistics tab readability assessment. Returns a reading
+/// level and complexity score (0-100) from the LLM at temperature 0. In Basic
+/// mode and on failure the UI keeps the local formula and labels it an estimate.
+#[tauri::command]
+pub async fn run_readability_analysis(
+    state: State<'_, AnalysisRuns>,
+    text: String,
+    settings: Settings,
+    mode: Mode,
+) -> Result<ReadabilityAssessment, String> {
+    state.cancel_kind(AnalysisKind::Readability);
+    if text.trim().is_empty() {
+        return Err("Add some text to analyse first.".to_owned());
+    }
+    let (provider, model) = mode_target(&settings, mode)?;
+    let cancel = CancellationToken::new();
+    let id = state.begin(AnalysisKind::Readability, cancel.clone());
+    let result = run_readability_analysis_inner(&provider, &model, &text, &settings, &cancel).await;
+    state.clear(AnalysisKind::Readability, id);
+    result
+}
+
+const READABILITY_TEMPERATURE: f64 = 0.0;
+
+async fn run_readability_analysis_inner(
+    provider: &Provider,
+    model: &str,
+    text: &str,
+    settings: &Settings,
+    cancel: &CancellationToken,
+) -> Result<ReadabilityAssessment, String> {
+    let system_prompt = prompts::build_readability_system_prompt();
+    let user_message = prompts::build_user_message(text);
+    let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
+    let outcome = client::stream_json_chat(
+        provider,
+        model,
+        &system_prompt,
+        &user_message,
+        READABILITY_TEMPERATURE,
+        timeout,
+        cancel,
+        "readability",
+        &prompts::readability_response_schema(),
+        |_| {},
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    json::parse_readability(&outcome.cleanup.text)
+        .map_err(|error| format!("Couldn't read the readability assessment: {error}"))
+}
+
+/// Run the on-demand Repetition tab LLM review. All Medium and High local
+/// items are sent in one request at temperature 0; intentional items drop one
+/// level and every reviewed item gains a verdict and reason. Basic mode, empty
+/// review sets and failures keep the local result.
+#[tauri::command]
+pub async fn run_repetition_analysis(
+    state: State<'_, AnalysisRuns>,
+    text: String,
+    settings: Settings,
+    mode: Mode,
+) -> Result<RepetitionResult, String> {
+    state.cancel_kind(AnalysisKind::Repetition);
+    if text.trim().is_empty() {
+        return Err("Add some text to analyse first.".to_owned());
+    }
+    let local = crate::analysis::repetition::analyze(&text);
+    if mode == Mode::Basic
+        || crate::analysis::repetition::review_prompt_items(&text, &local).is_empty()
+    {
+        return Ok(local);
+    }
+    let (provider, model) = mode_target(&settings, mode)?;
+    let cancel = CancellationToken::new();
+    let id = state.begin(AnalysisKind::Repetition, cancel.clone());
+    let result = run_repetition_analysis_inner(&provider, &model, &text, &settings, &cancel).await;
+    state.clear(AnalysisKind::Repetition, id);
+    result
+}
+
+const REPETITION_TEMPERATURE: f64 = 0.0;
+
+async fn run_repetition_analysis_inner(
+    provider: &Provider,
+    model: &str,
+    text: &str,
+    settings: &Settings,
+    cancel: &CancellationToken,
+) -> Result<RepetitionResult, String> {
+    let local = crate::analysis::repetition::analyze(text);
+    let items = crate::analysis::repetition::review_prompt_items(text, &local);
+    if items.is_empty() {
+        return Ok(local);
+    }
+    let system_prompt = prompts::build_repetition_system_prompt();
+    let user_message = prompts::build_repetition_user_message(&items);
+    let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
+    let outcome = client::stream_json_chat(
+        provider,
+        model,
+        &system_prompt,
+        &user_message,
+        REPETITION_TEMPERATURE,
+        timeout,
+        cancel,
+        "repetition_review",
+        &prompts::repetition_response_schema(),
+        |_| {},
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let verdicts = json::parse_repetition_review(&outcome.cleanup.text)
+        .map_err(|error| format!("Couldn't read the repetition review: {error}"))?;
+    crate::analysis::repetition::apply_review(local, &verdicts)
+        .map_err(|error| format!("Couldn't apply the repetition review: {error}"))
+}
+
+/// Run the non-blocking Stage D explanation pass for the given correction
+/// hunks. It returns a one-sentence summary and optional per-hunk reasons.
+#[tauri::command]
+pub async fn run_explanation(
+    state: State<'_, AnalysisRuns>,
+    corrections: Vec<Correction>,
+    preset: Preset,
+    settings: Settings,
+    mode: Mode,
+) -> Result<ExplanationResult, String> {
+    state.cancel_kind(AnalysisKind::Explanation);
+    if corrections.is_empty() {
+        return Err("There are no corrections to explain.".to_owned());
+    }
+    let (provider, model) = mode_target(&settings, mode)?;
+    let cancel = CancellationToken::new();
+    let id = state.begin(AnalysisKind::Explanation, cancel.clone());
+    let result =
+        run_explanation_inner(&provider, &model, &corrections, &preset, &settings, &cancel).await;
+    state.clear(AnalysisKind::Explanation, id);
+    result
+}
+
+async fn run_explanation_inner(
+    provider: &Provider,
+    model: &str,
+    corrections: &[Correction],
+    preset: &Preset,
+    settings: &Settings,
+    cancel: &CancellationToken,
+) -> Result<ExplanationResult, String> {
+    let system_prompt = prompts::build_explanation_system_prompt(preset);
+    let user_message = prompts::build_explanation_user_message(corrections);
+    let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
+    let outcome = client::stream_json_chat(
+        provider,
+        model,
+        &system_prompt,
+        &user_message,
+        ANALYSIS_TEMPERATURE,
+        timeout,
+        cancel,
+        "explanation",
+        &prompts::explanation_response_schema(),
+        |_| {},
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    json::parse_explanation(&outcome.cleanup.text)
+        .map_err(|error| format!("Couldn't read the explanation: {error}"))
+}
+
+/// Cancel whichever proofread run is in flight. Returns whether there was one.
+#[tauri::command]
+pub fn stop_proofread(state: State<'_, LlmRuns>) -> bool {
+    state.cancel_active()
+}
+
+/// Start a streaming proofread run. Emits `llm:event` messages tagged with
+/// `run_id`. Starting a new run cancels the previous one.
+#[tauri::command]
+pub async fn start_proofread(
+    app: AppHandle,
+    state: State<'_, LlmRuns>,
+    run_id: u32,
+    text: String,
+    preset: Preset,
+    settings: Settings,
+    mode: Mode,
+) -> Result<(), String> {
+    if mode == Mode::Basic {
+        return Err(
+            "Basic mode only uses the linters; switch to Standard or Best for the LLM.".to_owned(),
+        );
+    }
+    if text.trim().is_empty() {
+        return Err("Add some text to proofread first.".to_owned());
+    }
+
+    // Clicking Proofread again replaces the old run even if the new request
+    // turns out to be misconfigured. Analysis passes for the previous output
+    // are also cancelled when a new proofread starts.
+    state.cancel_active();
+    app.state::<AnalysisRuns>().cancel_all();
+
+    let (provider, model) = mode_target(&settings, mode)?;
+
+    let cancel = CancellationToken::new();
+    state.begin(run_id, cancel.clone());
+    let task_app = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        run_proofread(
+            task_app.clone(),
+            run_id,
+            cancel,
+            provider,
+            model,
+            preset,
+            settings,
+            text,
+        )
+        .await;
+        task_app.state::<LlmRuns>().clear(run_id);
+    });
+
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ProofreadOutcome {
+    corrected: String,
+    first_token_ms: u32,
+    total_ms: u32,
+    warning: Option<String>,
+}
+
+#[derive(Debug)]
+enum ProofreadFailure {
+    Cancelled,
+    Error(String),
+}
+
+fn elapsed_ms(started: Instant) -> u32 {
+    started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32
+}
+
+/// Keep only diagnostics that overlap a chunk and move their UTF-16 offsets
+/// into chunk-local coordinates for the grounding prompt.
+fn localize_diagnostics(
+    diagnostics: &[Diagnostic],
+    chunk_start: usize,
+    chunk_end: usize,
+) -> Vec<Diagnostic> {
+    diagnostics
+        .iter()
+        .filter_map(|diagnostic| {
+            if diagnostic.end <= chunk_start || diagnostic.start >= chunk_end {
+                return None;
+            }
+            let start = diagnostic.start.max(chunk_start);
+            let end = diagnostic.end.min(chunk_end);
+            let mut local = diagnostic.clone();
+            local.start = start - chunk_start;
+            local.end = end - chunk_start;
+            Some(local)
+        })
+        .collect()
+}
+
+fn chunk_warning(index: u32, total: u32, reason: &str) -> String {
+    if total > 1 {
+        format!("Chunk {index} of {total}: the retried reply still had a problem: {reason}.")
+    } else {
+        format!("The retried reply still had a problem: {reason}.")
+    }
+}
+
+fn chunk_error(index: u32, total: u32, error: &client::LlmError) -> String {
+    if total > 1 {
+        format!("Chunk {index} of {total}: {error}")
+    } else {
+        error.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proofread_chunks<E>(
+    provider: &Provider,
+    model: &str,
+    text: &str,
+    diagnostics: &[Diagnostic],
+    preset: &Preset,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    run_id: u32,
+    emit: &mut E,
+) -> Result<ProofreadOutcome, ProofreadFailure>
+where
+    E: FnMut(LlmEvent) + Send,
+{
+    let chunked = chunk::split_text(text);
+    let total = chunked.chunks.len();
+    if total == 0 {
+        return Err(ProofreadFailure::Error(
+            "Add some text to proofread first.".to_owned(),
+        ));
+    }
+    let total_u32 = total as u32;
+    let ranges = chunked.chunk_utf16_ranges();
+    let mut corrected: Vec<String> = Vec::with_capacity(total);
+    let mut warnings = Vec::new();
+    let mut first_token_ms: Option<u32> = None;
+    let run_started = Instant::now();
+
+    for (index, chunk) in chunked.chunks.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(ProofreadFailure::Cancelled);
+        }
+        let chunk_number = (index + 1) as u32;
+        emit(LlmEvent::progress(run_id, chunk_number, total_u32));
+        if cancel.is_cancelled() {
+            return Err(ProofreadFailure::Cancelled);
+        }
+
+        let (range_start, range_end) = ranges.get(index).copied().unwrap_or((0, 0));
+        let chunk_diagnostics = localize_diagnostics(diagnostics, range_start, range_end);
+        let user_message = prompts::build_user_message(&chunk.text);
+        let temperature = prompts::temperature_for(preset);
+        let mut attempts = 0;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ProofreadFailure::Cancelled);
+            }
+            attempts += 1;
+            let system_prompt = if attempts == 1 {
+                prompts::build_system_prompt(preset, &chunk.text, &chunk_diagnostics)
+            } else {
+                prompts::build_retry_system_prompt(preset, &chunk.text, &chunk_diagnostics)
+            };
+            let result = client::stream_chat(
+                provider,
+                model,
+                &system_prompt,
+                &user_message,
+                temperature,
+                timeout,
+                cancel,
+                |snapshot| {
+                    let combined = chunked.join_so_far(&corrected, snapshot);
+                    emit(LlmEvent::snapshot(run_id, &combined).with_chunk(chunk_number, total_u32));
+                },
+            )
+            .await;
+
+            match result {
+                Err(client::LlmError::Cancelled) => return Err(ProofreadFailure::Cancelled),
+                Err(error) => {
+                    return Err(ProofreadFailure::Error(chunk_error(
+                        chunk_number,
+                        total_u32,
+                        &error,
+                    )));
+                }
+                Ok(outcome) => {
+                    if attempts == 1
+                        && let Some(reason) =
+                            retry_reason(&chunk.text, &outcome.cleanup, preset.correction_level)
+                    {
+                        let prefix = chunked.join_so_far(&corrected, "");
+                        emit(
+                            LlmEvent::retry(run_id, &reason, &prefix)
+                                .with_chunk(chunk_number, total_u32),
+                        );
+                        continue;
+                    }
+                    if attempts > 1
+                        && let Some(reason) =
+                            retry_reason(&chunk.text, &outcome.cleanup, preset.correction_level)
+                    {
+                        warnings.push(chunk_warning(chunk_number, total_u32, &reason));
+                    }
+                    if first_token_ms.is_none() {
+                        first_token_ms = Some(outcome.first_token_ms);
+                    }
+                    corrected.push(outcome.cleanup.text);
+                    break;
+                }
+            }
+        }
+    }
+
+    let corrected = chunked.join_corrected(&corrected);
+    let total_ms = elapsed_ms(run_started);
+    let first_token_ms = first_token_ms.unwrap_or(total_ms);
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join(" "))
+    };
+    Ok(ProofreadOutcome {
+        corrected,
+        first_token_ms,
+        total_ms,
+        warning,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_proofread(
+    app: AppHandle,
+    run_id: u32,
+    cancel: CancellationToken,
+    provider: Provider,
+    model: String,
+    preset: Preset,
+    settings: Settings,
+    text: String,
+) {
+    let mut emit = |event: LlmEvent| {
+        let _ = app.emit("llm:event", event);
+    };
+
+    // Stage A always runs: its diagnostics ground the prompt when enabled
+    // and categorise Stage C hunks even when prompt grounding is off.
+    let diagnostics = {
+        let ground_preset = preset.clone();
+        let ground_text = text.clone();
+        let vale_path = settings.vale_path.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let config_dir = settings::config_dir().ok()?;
+            Some(
+                crate::lint::lint_text(
+                    &config_dir,
+                    &ground_text,
+                    &ground_preset,
+                    vale_path.as_deref(),
+                )
+                .diagnostics,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    };
+
+    if cancel.is_cancelled() {
+        emit(LlmEvent::cancelled(run_id));
+        return;
+    }
+
+    emit(LlmEvent::started(run_id, &provider.id, &model));
+
+    let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
+    let result = proofread_chunks(
+        &provider,
+        &model,
+        &text,
+        &diagnostics,
+        &preset,
+        timeout,
+        &cancel,
+        run_id,
+        &mut emit,
+    )
+    .await;
+
+    match result {
+        Err(ProofreadFailure::Cancelled) => emit(LlmEvent::cancelled(run_id)),
+        Err(ProofreadFailure::Error(message)) => emit(LlmEvent::error(run_id, message)),
+        Ok(outcome) => {
+            let diff = diff::diff_corrections(
+                &text,
+                &outcome.corrected,
+                &diagnostics,
+                preset.correction_level,
+            );
+            emit(LlmEvent::done(
+                run_id,
+                outcome.first_token_ms,
+                outcome.total_ms,
+                outcome.corrected,
+                outcome.warning,
+                diff,
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starting_a_new_run_cancels_the_previous_one() {
+        let runs = LlmRuns::default();
+        let first = CancellationToken::new();
+        runs.begin(1, first.clone());
+        assert!(!first.is_cancelled());
+
+        let second = CancellationToken::new();
+        runs.begin(2, second.clone());
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+
+        assert!(runs.cancel_active());
+        assert!(second.is_cancelled());
+        assert!(!runs.cancel_active());
+    }
+
+    #[test]
+    fn clearing_a_finished_run_only_drops_matching_ids() {
+        let runs = LlmRuns::default();
+        let first = CancellationToken::new();
+        runs.begin(1, first.clone());
+        let second = CancellationToken::new();
+        runs.begin(2, second.clone());
+
+        runs.clear(1);
+        assert!(!second.is_cancelled());
+        runs.clear(2);
+        assert!(!runs.cancel_active());
+        assert!(!second.is_cancelled());
+    }
+
+    #[test]
+    fn analysis_passes_are_independent_until_cancelled() {
+        let runs = AnalysisRuns::default();
+        let style = CancellationToken::new();
+        let explanation = CancellationToken::new();
+        let readability = CancellationToken::new();
+        let repetition = CancellationToken::new();
+        let style_id = runs.begin(AnalysisKind::Style, style.clone());
+        let _explanation_id = runs.begin(AnalysisKind::Explanation, explanation.clone());
+        let _readability_id = runs.begin(AnalysisKind::Readability, readability.clone());
+        let _repetition_id = runs.begin(AnalysisKind::Repetition, repetition.clone());
+
+        // A new Style request replaces the previous Style token only.
+        let new_style = CancellationToken::new();
+        let new_style_id = runs.begin(AnalysisKind::Style, new_style.clone());
+        assert!(style.is_cancelled());
+        assert!(new_style_id > style_id);
+        assert!(!explanation.is_cancelled());
+        assert!(!repetition.is_cancelled());
+        assert!(!new_style.is_cancelled());
+
+        // Clearing an old id does not drop the newer request.
+        runs.clear(AnalysisKind::Style, style_id);
+        assert!(!new_style.is_cancelled());
+
+        // Clearing a finished pass drops its slot without cancelling the token.
+        runs.clear(AnalysisKind::Style, new_style_id);
+        assert!(!new_style.is_cancelled());
+
+        // Restore active passes and cancel both kinds.
+        let current_style = CancellationToken::new();
+        runs.begin(AnalysisKind::Style, current_style.clone());
+        let current_explanation = CancellationToken::new();
+        runs.begin(AnalysisKind::Explanation, current_explanation.clone());
+        let current_readability = CancellationToken::new();
+        runs.begin(AnalysisKind::Readability, current_readability.clone());
+        let current_repetition = CancellationToken::new();
+        runs.begin(AnalysisKind::Repetition, current_repetition.clone());
+        runs.cancel_all();
+        assert!(current_style.is_cancelled());
+        assert!(current_explanation.is_cancelled());
+        assert!(current_readability.is_cancelled());
+        assert!(current_repetition.is_cancelled());
+    }
+
+    #[test]
+    fn export_file_writes_utf8_contents() {
+        let dir = crate::test_temp_dir("export");
+        let path = dir.join("corrected.md");
+        write_export_file(
+            path.to_string_lossy().into_owned(),
+            "Café — corrected.\n".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Café — corrected.\n"
+        );
+        assert!(write_export_file("  ".to_owned(), "text".to_owned()).is_err());
+    }
+
+    #[test]
+    fn mode_target_resolves_configured_mode_and_rejects_basic() {
+        let mut settings = Settings::default();
+        settings.modes.standard.model = "fast-model".to_owned();
+        let (provider, model) = mode_target(&settings, Mode::Standard).unwrap();
+        assert_eq!(provider.id, "ollama");
+        assert_eq!(model, "fast-model");
+        let basic = mode_target(&settings, Mode::Basic).unwrap_err();
+        assert!(basic.contains("Basic mode"), "{basic}");
+        settings.modes.standard.model.clear();
+        let empty = mode_target(&settings, Mode::Standard).unwrap_err();
+        assert!(empty.contains("No model"), "{empty}");
+    }
+
+    fn long_test_text() -> String {
+        let paragraph = || {
+            let mut words = vec!["word"; 399];
+            words.push("teh");
+            words.join(" ")
+        };
+        format!("\n  {}\r\n\r\n  {}\n", paragraph(), paragraph())
+    }
+
+    #[test]
+    fn proofread_chunks_processes_in_order_and_preserves_original_whitespace() {
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        let server = MockServer::start(|request| {
+            let body = request.json();
+            let user = body["messages"][1]["content"].as_str().unwrap();
+            let inner = user
+                .strip_prefix("<text>\n")
+                .unwrap()
+                .strip_suffix("\n</text>")
+                .unwrap();
+            let corrected = inner.replace("teh", "the");
+            let split = corrected.len() / 2;
+            assert!(corrected.is_char_boundary(split));
+            MockResponse::Sse {
+                chunks: vec![
+                    sse_delta(&corrected[..split]),
+                    sse_delta(&corrected[split..]),
+                    sse_done(),
+                ],
+                delay_ms: 0,
+            }
+        });
+        let provider = Provider {
+            id: "test".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let text = long_test_text();
+        let preset = Preset::default();
+        let cancel = CancellationToken::new();
+        let run_id = 7;
+        let mut events = Vec::new();
+        let outcome = tauri::async_runtime::block_on(proofread_chunks(
+            &provider,
+            "model",
+            &text,
+            &[],
+            &preset,
+            Duration::from_secs(2),
+            &cancel,
+            run_id,
+            &mut |event| events.push(event),
+        ))
+        .unwrap();
+
+        assert_eq!(outcome.corrected, text.replace("teh", "the"));
+        assert!(outcome.corrected.starts_with("\n  "));
+        assert!(outcome.corrected.ends_with("\n"));
+        assert!(outcome.corrected.contains("\r\n\r\n  "));
+        assert_eq!(outcome.warning, None);
+        assert!(outcome.first_token_ms <= outcome.total_ms);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let sent: Vec<String> = requests
+            .iter()
+            .map(|request| {
+                request.json()["messages"][1]["content"]
+                    .as_str()
+                    .expect("user message")
+                    .to_owned()
+            })
+            .collect();
+        let paragraph = {
+            let mut words = vec!["word"; 399];
+            words.push("teh");
+            words.join(" ")
+        };
+        let expected_message = prompts::build_user_message(&paragraph);
+        assert_eq!(sent, vec![expected_message.clone(), expected_message]);
+        // Each request was a single chunk (the outer whitespace is restored
+        // locally, not sent to the model).
+        assert!(sent.iter().all(|message| !message.contains("\r\n\r\n")));
+
+        let progress: Vec<(u32, u32)> = events
+            .iter()
+            .filter(|event| event.kind == LlmEventKind::Progress)
+            .map(|event| (event.chunk_index.unwrap(), event.chunk_total.unwrap()))
+            .collect();
+        assert_eq!(progress, vec![(1, 2), (2, 2)]);
+        let snapshots: Vec<&str> = events
+            .iter()
+            .filter_map(|event| event.text.as_deref())
+            .collect();
+        assert!(
+            snapshots
+                .iter()
+                .any(|snapshot| snapshot.starts_with("\n  ")),
+            "{snapshots:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .filter(|event| event.kind == LlmEventKind::Snapshot)
+                .all(|event| event.run_id == run_id
+                    && event.chunk_index.is_some()
+                    && event.chunk_total == Some(2)),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_chunk_aborts_the_run_without_partial_output() {
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done, sse_finish};
+
+        let server = MockServer::start(|request| {
+            let body = request.json();
+            let user = body["messages"][1]["content"].as_str().unwrap();
+            if user.contains("firstchunk") {
+                let inner = user
+                    .strip_prefix("<text>\n")
+                    .unwrap()
+                    .strip_suffix("\n</text>")
+                    .unwrap();
+                MockResponse::Sse {
+                    chunks: vec![sse_delta(inner), sse_done()],
+                    delay_ms: 0,
+                }
+            } else {
+                MockResponse::Sse {
+                    chunks: vec![
+                        sse_delta("Partial second"),
+                        sse_finish("length"),
+                        sse_done(),
+                    ],
+                    delay_ms: 0,
+                }
+            }
+        });
+        let provider = Provider {
+            id: "test".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let first = format!("firstchunk {}", "word ".repeat(399));
+        let second = format!("secondchunk {}", "word ".repeat(399));
+        let text = format!("{first}\n\n{second}");
+        let preset = Preset::default();
+        let cancel = CancellationToken::new();
+        let mut events = Vec::new();
+        let error = tauri::async_runtime::block_on(proofread_chunks(
+            &provider,
+            "model",
+            &text,
+            &[],
+            &preset,
+            Duration::from_secs(2),
+            &cancel,
+            1,
+            &mut |event| events.push(event),
+        ))
+        .unwrap_err();
+
+        match error {
+            ProofreadFailure::Error(message) => {
+                assert!(message.contains("Chunk 2 of 2"), "{message}");
+                assert!(message.contains("finish_reason: length"), "{message}");
+            }
+            other => panic!("expected a truncation error, got {other:?}"),
+        }
+        assert_eq!(server.requests().len(), 2);
+        assert!(
+            events
+                .iter()
+                .filter(|event| event.kind == LlmEventKind::Progress)
+                .any(|event| event.chunk_index == Some(2))
+        );
+        // The partial second chunk never became a retry/result event.
+        assert!(
+            events
+                .iter()
+                .all(|event| event.kind != LlmEventKind::Retry && event.kind != LlmEventKind::Done)
+        );
+    }
+
+    #[test]
+    fn stopping_cancels_the_whole_chunked_run() {
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        let server = MockServer::start(|_| MockResponse::Sse {
+            chunks: vec![sse_delta("first fixed"), sse_delta(" rest"), sse_done()],
+            delay_ms: 400,
+        });
+        let url = server.url();
+        let text = long_test_text();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let task = tauri::async_runtime::spawn(async move {
+            let provider = Provider {
+                id: "test".to_owned(),
+                base_url: url,
+                bearer_token: None,
+            };
+            let preset = Preset::default();
+            let mut emit = |event| {
+                let _ = tx.send(event);
+            };
+            proofread_chunks(
+                &provider,
+                "model",
+                &text,
+                &[],
+                &preset,
+                Duration::from_secs(5),
+                &task_cancel,
+                1,
+                &mut emit,
+            )
+            .await
+        });
+
+        let event = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("a chunk snapshot should arrive");
+        let mut saw_snapshot = event.kind == LlmEventKind::Snapshot;
+        let mut event = event;
+        while !saw_snapshot {
+            if event.kind == LlmEventKind::Progress && event.chunk_index == Some(2) {
+                panic!("second chunk started before cancellation");
+            }
+            event = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("snapshot event");
+            if event.kind == LlmEventKind::Snapshot {
+                saw_snapshot = true;
+            }
+        }
+        cancel.cancel();
+        let result = tauri::async_runtime::block_on(task).unwrap();
+        assert!(
+            matches!(result, Err(ProofreadFailure::Cancelled)),
+            "{result:?}"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn diagnostics_are_localized_and_filtered_per_chunk() {
+        let source = "This is teh best. Another error here.";
+        let full = crate::lint::lint_text(
+            &crate::test_temp_dir("chunk-localize"),
+            source,
+            &{
+                let mut preset = Preset::default();
+                preset.enable_vale = false;
+                preset
+            },
+            None,
+        )
+        .diagnostics;
+        assert!(!full.is_empty());
+        let typo = full
+            .iter()
+            .find(|diagnostic| diagnostic.start <= 8 && diagnostic.end >= 11)
+            .expect("teh diagnostic");
+        let localized = localize_diagnostics(&full, 8, source.len());
+        let local_typo = localized.iter().find(|diagnostic| {
+            diagnostic.start == typo.start - 8 && diagnostic.end == typo.end - 8
+        });
+        assert!(local_typo.is_some(), "{localized:?}");
+        assert!(localize_diagnostics(&full, 0, 8).is_empty());
+    }
+
+    #[test]
+    fn readability_analysis_calls_model_at_temperature_zero_and_parses_json() {
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        let server = MockServer::start(|request| {
+            assert_eq!(request.path, "/v1/chat/completions");
+            let body = request.json();
+            assert_eq!(body["temperature"], 0.0);
+            assert_eq!(
+                body["response_format"]["json_schema"]["name"],
+                "readability"
+            );
+            assert_eq!(
+                body["messages"][1]["content"],
+                "<text>\nPlain text.\n</text>"
+            );
+            MockResponse::Sse {
+                chunks: vec![
+                    sse_delta(r#"{"level":"elementary","score":22}"#),
+                    sse_done(),
+                ],
+                delay_ms: 0,
+            }
+        });
+        let provider = Provider {
+            id: "test".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let settings = Settings::default();
+        let result = tauri::async_runtime::block_on(run_readability_analysis_inner(
+            &provider,
+            "model",
+            "Plain text.",
+            &settings,
+            &CancellationToken::new(),
+        ))
+        .unwrap();
+        assert_eq!(
+            result,
+            ReadabilityAssessment {
+                level: "elementary".to_owned(),
+                score: 22,
+            }
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn repetition_analysis_sends_all_review_items_and_applies_verdicts() {
+        use crate::analysis::repetition::RepetitionVerdict;
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        let server = MockServer::start(|request| {
+            assert_eq!(request.path, "/v1/chat/completions");
+            let body = request.json();
+            assert_eq!(body["temperature"], 0.0);
+            assert_eq!(
+                body["response_format"]["json_schema"]["name"],
+                "repetition_review"
+            );
+            let user = body["messages"][1]["content"].as_str().unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(user).unwrap();
+            let items = parsed["items"].as_array().unwrap();
+            let ids: std::collections::HashSet<&str> = items
+                .iter()
+                .map(|item| item["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                ids,
+                std::collections::HashSet::from([
+                    "word:echo",
+                    "word:bright",
+                    "word:lantern",
+                    "phrase:echo bright lantern",
+                ])
+            );
+            for item in items {
+                assert_eq!(item["severity"], "high");
+                assert_eq!(item["count"], 8);
+                assert_eq!(item["sentences"].as_array().unwrap().len(), 8);
+                assert_eq!(
+                    item["sentences"][0],
+                    "Echo bright lantern one."
+                );
+            }
+            MockResponse::Sse {
+                chunks: vec![
+                    sse_delta(
+                        r#"{"items":[
+                            {"id":"word:echo","verdict":"intentional","reason":"Builds a refrain."},
+                            {"id":"word:bright","verdict":"distracting","reason":"Could be varied."},
+                            {"id":"word:lantern","verdict":"intentional","reason":"Key image."},
+                            {"id":"phrase:echo bright lantern","verdict":"distracting","reason":"Repeated too often."}
+                        ]}"#,
+                    ),
+                    sse_done(),
+                ],
+                delay_ms: 0,
+            }
+        });
+        let provider = Provider {
+            id: "test".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let settings = Settings::default();
+        let text = "Echo bright lantern one. Echo bright lantern two. \
+                    Echo bright lantern three. Echo bright lantern four. \
+                    Echo bright lantern five. Echo bright lantern six. \
+                    Echo bright lantern seven. Echo bright lantern eight.";
+        let result = tauri::async_runtime::block_on(run_repetition_analysis_inner(
+            &provider,
+            "model",
+            text,
+            &settings,
+            &CancellationToken::new(),
+        ))
+        .unwrap();
+        assert_eq!(server.requests().len(), 1);
+
+        let word = |term: &str| {
+            result
+                .words
+                .iter()
+                .find(|item| item.word == term)
+                .expect("word item")
+        };
+        let echo = word("echo");
+        assert_eq!(
+            echo.severity,
+            crate::analysis::repetition::RepetitionSeverity::Medium
+        );
+        assert_eq!(echo.verdict, Some(RepetitionVerdict::Intentional));
+        assert_eq!(echo.reason.as_deref(), Some("Builds a refrain."));
+
+        let bright = word("bright");
+        assert_eq!(
+            bright.severity,
+            crate::analysis::repetition::RepetitionSeverity::High
+        );
+        assert_eq!(bright.verdict, Some(RepetitionVerdict::Distracting));
+        assert_eq!(bright.reason.as_deref(), Some("Could be varied."));
+
+        let lantern = word("lantern");
+        assert_eq!(
+            lantern.severity,
+            crate::analysis::repetition::RepetitionSeverity::Medium
+        );
+        assert_eq!(lantern.verdict, Some(RepetitionVerdict::Intentional));
+
+        let phrase = result
+            .phrases
+            .iter()
+            .find(|item| item.phrase == "echo bright lantern")
+            .expect("phrase item");
+        assert_eq!(
+            phrase.severity,
+            crate::analysis::repetition::RepetitionSeverity::High
+        );
+        assert_eq!(phrase.verdict, Some(RepetitionVerdict::Distracting));
+        assert_eq!(phrase.reason.as_deref(), Some("Repeated too often."));
+    }
+
+    #[test]
+    fn repetition_analysis_skips_the_model_when_nothing_is_medium_or_high() {
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        let server = MockServer::start(|_| MockResponse::Sse {
+            chunks: vec![sse_delta("{}"), sse_done()],
+            delay_ms: 0,
+        });
+        let provider = Provider {
+            id: "test".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let settings = Settings::default();
+        let result = tauri::async_runtime::block_on(run_repetition_analysis_inner(
+            &provider,
+            "model",
+            "A single quiet sentence.",
+            &settings,
+            &CancellationToken::new(),
+        ))
+        .unwrap();
+        assert!(result.words.is_empty());
+        assert!(result.phrases.is_empty());
+        assert_eq!(server.requests().len(), 0);
+    }
+
+    #[test]
+    fn repetition_analysis_errors_on_malformed_or_missing_verdicts() {
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        let server = MockServer::start(|_| MockResponse::Sse {
+            chunks: vec![
+                sse_delta(r#"{"items":[{"id":"word:echo","verdict":"intentional"}]}"#),
+                sse_done(),
+            ],
+            delay_ms: 0,
+        });
+        let provider = Provider {
+            id: "test".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let settings = Settings::default();
+        let text = "Echo one. Echo two. Echo three. Echo four. Echo five. Echo six.";
+        let error = tauri::async_runtime::block_on(run_repetition_analysis_inner(
+            &provider,
+            "model",
+            text,
+            &settings,
+            &CancellationToken::new(),
+        ))
+        .unwrap_err();
+        assert!(error.contains("Couldn't read the repetition review"), "{error}");
+        assert_eq!(server.requests().len(), 1);
+    }
+}

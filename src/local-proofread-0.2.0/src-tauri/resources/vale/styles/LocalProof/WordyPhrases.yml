@@ -1,0 +1,15 @@
+extends: substitution
+message: "Use '%s' instead of '%s'."
+level: suggestion
+ignorecase: true
+matchcase: true
+action:
+  name: replace
+swap:
+  'in order to': to
+  'due to the fact that': because
+  'at this point in time': now
+  'in spite of the fact that': although
+  'has the ability to': can
+  'a large number of': many
+  'the vast majority of': most

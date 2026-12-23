@@ -3,12 +3,12 @@
 pkgname = local-proofread
 pkgbase = local-proofread
 xdata = pkgtype=pkg
-pkgver = 0.1.0-1
+pkgver = 0.2.0-1
 pkgdesc = Local-first desktop proofreader with linters, local LLM and analytics
 url = 
-builddate = 1797998398
+builddate = 1798042432
 packager = Unknown Packager
-size = 16338169
+size = 16490201
 arch = x86_64
 license = MIT
 depend = gtk3
