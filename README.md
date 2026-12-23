@@ -43,6 +43,3 @@ Config is plain JSON under `~/.config/local-proofread/` (`settings.json`, `prese
 
 Test fixtures live in `samples/`.
 
-## Dependencies
-
-The app uses the official Tauri clipboard manager and dialog plugins for clipboard access and the export save dialog.
