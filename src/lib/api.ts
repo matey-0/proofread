@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
+  BasicProofreadResult,
   Correction,
   ExplanationResult,
   LintResult,
@@ -10,6 +11,7 @@ import type {
   PresetSummary,
   Provider,
   ReadabilityAssessment,
+  RepetitionResult,
   Settings,
   StyleAnalysis,
 } from "./types";
@@ -58,6 +60,14 @@ export function lint(text: string, preset: Preset, settings: Settings): Promise<
   return invoke<LintResult>("lint", { text, preset, settings });
 }
 
+export function basicProofread(
+  text: string,
+  preset: Preset,
+  settings: Settings,
+): Promise<BasicProofreadResult> {
+  return invoke<BasicProofreadResult>("basic_proofread", { text, preset, settings });
+}
+
 export function listModels(provider: Provider, timeoutSec: number): Promise<string[]> {
   return invoke<string[]>("list_models", { provider, timeoutSec });
 }
@@ -104,6 +114,18 @@ export function runReadabilityAnalysis(
   mode: Mode,
 ): Promise<ReadabilityAssessment> {
   return invoke<ReadabilityAssessment>("run_readability_analysis", {
+    text,
+    settings,
+    mode,
+  });
+}
+
+export function runRepetitionAnalysis(
+  text: string,
+  settings: Settings,
+  mode: Mode,
+): Promise<RepetitionResult> {
+  return invoke<RepetitionResult>("run_repetition_analysis", {
     text,
     settings,
     mode,

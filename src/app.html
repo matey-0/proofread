@@ -6,11 +6,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Local Proofread</title>
     <script>
-      document.documentElement.dataset.theme = window.matchMedia(
-        "(prefers-color-scheme: dark)",
-      ).matches
-        ? "dark"
-        : "light";
+      (function () {
+        var dark = window.matchMedia(
+          "(prefers-color-scheme: dark)",
+        ).matches;
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        document.documentElement.style.background = dark ? "#17181a" : "#f4f4f5";
+      })();
     </script>
     %sveltekit.head%
   </head>

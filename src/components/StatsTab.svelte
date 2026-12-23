@@ -142,17 +142,10 @@
       {/if}
     </div>
 
-    <div class="summary-grid">
+    <div class="hero-grid">
       <article class="card stat-card">
         <span class="stat-label">Words</span>
         <span class="stat-value">{stats.words}</span>
-      </article>
-      <article class="card stat-card">
-        <span class="stat-label">Characters</span>
-        <span
-          class="stat-value"
-          title={`${stats.characters} characters`}
-        >{formatCompactNumber(stats.characters)}</span>
       </article>
       <article class="card stat-card">
         <span class="stat-label">Sentences</span>
@@ -164,7 +157,7 @@
           <div class="wpm-wrap" bind:this={wpmWrapEl}>
             <button
               type="button"
-              class="gear-button {wpmOpen ? 'active' : ''}"
+              class="wpm-button {wpmOpen ? 'active' : ''}"
               aria-label="Reading speed settings"
               title="Reading speed"
               aria-haspopup="dialog"
@@ -173,19 +166,17 @@
             >
               <svg
                 viewBox="0 0 24 24"
-                width="13"
-                height="13"
+                width="14"
+                height="14"
                 fill="none"
                 stroke="currentColor"
-                stroke-width="1.8"
+                stroke-width="1.75"
                 stroke-linecap="round"
                 stroke-linejoin="round"
                 aria-hidden="true"
               >
-                <path
-                  d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
-                />
-                <circle cx="12" cy="12" r="3" />
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" />
               </svg>
             </button>
             {#if wpmOpen}
@@ -215,138 +206,157 @@
         >{formatReadTime(stats.readTimeSeconds)}</span>
         <span class="stat-sub">{stats.readingWpm} wpm</span>
       </article>
+      <article class="card stat-card">
+        <div class="stat-head">
+          <span class="stat-label">Flesch–Kincaid grade</span>
+          {#if app.readabilityState.status === "loading" && app.settings?.activeMode !== "basic"}
+            <span class="assessment-status" role="status">Assessing…</span>
+          {/if}
+        </div>
+        <span class="stat-value">{formatDecimal(stats.fleschKincaidGrade, 1)}</span>
+        <span class="stat-sub readability-row">
+          <span class="readability-pill">{readability.level}</span>
+          {#if readability.estimated}
+            <span
+              class="estimate-tag"
+              title="Local estimate; the model assessment has not run"
+            >estimate</span>
+          {/if}
+        </span>
+      </article>
     </div>
 
-    <article class="card">
-      <div class="card-head">
-        <h3 class="card-title">Readability</h3>
-        {#if app.readabilityState.status === "loading" && app.settings?.activeMode !== "basic"}
-          <span class="assessment-status" role="status">Assessing…</span>
-        {/if}
+    {#if app.readabilityState.status === "error" && app.settings?.activeMode !== "basic"}
+      <div class="error-line readability-error" role="alert">
+        <span>
+          {app.readabilityState.error ?? "Readability assessment failed"}; showing
+          estimate.
+        </span>
+        <button
+          type="button"
+          class="link-button"
+          disabled={app.correctionsStale}
+          onclick={() => app.retryReadabilityAnalysis()}
+        >
+          Retry
+        </button>
       </div>
-      <div class="metric-grid">
-        <div class="metric">
-          <span class="metric-label">Flesch–Kincaid grade</span>
-          <span class="metric-value">{formatDecimal(stats.fleschKincaidGrade, 1)}</span>
-          <span class="metric-sub readability-row">
-            <span class="readability-pill">{readability.level}</span>
-            {#if readability.estimated}
-              <span class="estimate-tag">estimate</span>
-            {/if}
-          </span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Flesch reading ease</span>
-          <span class="metric-value">{formatDecimal(stats.fleschReadingEase, 1)}</span>
-          <span class="metric-sub">out of 100</span>
-        </div>
-        <div class="metric">
-          <div class="metric-head">
-            <span class="metric-label">Complexity score</span>
-            {#if readability.estimated}
-              <span class="estimate-tag">estimate</span>
-            {/if}
-          </div>
-          <span class="metric-value">
-            {readability.score}<span class="metric-unit">/100</span>
-          </span>
-          <div
-            class="meter"
-            role="img"
-            aria-label={`Complexity score ${readability.score} out of 100`}
-          >
-            <span class="meter-fill" style:width={`${readability.score}%`}></span>
-          </div>
-        </div>
-      </div>
-      {#if app.readabilityState.status === "error" && app.settings?.activeMode !== "basic"}
-        <div class="error-line readability-error" role="alert">
-          <span>
-            {app.readabilityState.error ?? "Readability assessment failed"}; showing
-            estimate.
-          </span>
-          <button
-            type="button"
-            class="link-button"
-            disabled={app.correctionsStale}
-            onclick={() => app.retryReadabilityAnalysis()}
-          >
-            Retry
-          </button>
-        </div>
-      {/if}
-    </article>
+    {/if}
 
-    <article class="card">
-      <h3 class="card-title">Sentence analysis</h3>
-      <div class="inline-metric">
-        <span class="metric-label">Average words per sentence</span>
-        <span class="metric-value small">{formatDecimal(stats.averageWordsPerSentence, 1)}</span>
-      </div>
-      <div
-        class="histogram"
-        role="img"
-        aria-label={`Sentence length histogram: ${stats.shortSentences} short, ${stats.mediumSentences} medium, ${stats.longSentences} long`}
-      >
-        {#each buckets as bucket (bucket.label)}
-          <div class="bar-column">
-            <span class="bar-count">{bucket.count}</span>
-            <div class="bar-track">
-              <span class="bar-fill" style:height={barHeight(bucket.count)}></span>
+    <details class="more">
+      <summary>More statistics</summary>
+      <div class="more-body">
+        <article class="card">
+          <h3 class="card-title">Readability</h3>
+          <div class="metric-grid">
+            <div class="metric">
+              <span class="metric-label">Characters</span>
+              <span
+                class="metric-value small"
+                title={`${stats.characters} characters`}
+              >{formatCompactNumber(stats.characters)}</span>
             </div>
-            <span class="bar-label">{bucket.label}</span>
+            <div class="metric">
+              <span class="metric-label">Flesch reading ease</span>
+              <span class="metric-value small">{formatDecimal(stats.fleschReadingEase, 1)}</span>
+              <span class="metric-sub">out of 100</span>
+            </div>
+            <div class="metric">
+              <div class="metric-head">
+                <span class="metric-label">Complexity score</span>
+                {#if readability.estimated}
+                  <span
+                    class="estimate-tag"
+                    title="Local estimate; the model assessment has not run"
+                  >estimate</span>
+                {/if}
+              </div>
+              <span class="metric-value small">
+                {readability.score}<span class="metric-unit">/100</span>
+              </span>
+              <div
+                class="meter"
+                role="img"
+                aria-label={`Complexity score ${readability.score} out of 100`}
+              >
+                <span class="meter-fill" style:width={`${readability.score}%`}></span>
+              </div>
+            </div>
           </div>
-        {/each}
-      </div>
-      <p class="histogram-legend">
-        Short: 1–10 words · Medium: 11–20 words · Long: 21+ words
-      </p>
-    </article>
+        </article>
 
-    <div class="two-col">
-      <article class="card">
-        <h3 class="card-title">Vocabulary diversity</h3>
-        <span class="metric-value">{formatPercent(stats.vocabularyDiversityPercent, 1)}</span>
-        <p class="metric-note">
-          {stats.uniqueWords} unique of {stats.words} words
-        </p>
-      </article>
-      <article class="card">
-        <h3 class="card-title">Average characters per word</h3>
-        <div class="metric-grid two">
-          <div class="metric">
-            <span class="metric-label">With spaces</span>
-            <span class="metric-value small">
-              {formatDecimal(stats.averageCharsPerWordWithSpaces, 2)}
-            </span>
+        <article class="card">
+          <h3 class="card-title">Sentence analysis</h3>
+          <div class="inline-metric">
+            <span class="metric-label">Average words per sentence</span>
+            <span class="metric-value small">{formatDecimal(stats.averageWordsPerSentence, 1)}</span>
           </div>
-          <div class="metric">
-            <span class="metric-label">Without spaces</span>
-            <span class="metric-value small">
-              {formatDecimal(stats.averageCharsPerWordWithoutSpaces, 2)}
-            </span>
+          <div
+            class="histogram"
+            role="img"
+            aria-label={`Sentence length histogram: ${stats.shortSentences} short, ${stats.mediumSentences} medium, ${stats.longSentences} long`}
+          >
+            {#each buckets as bucket (bucket.label)}
+              <div class="bar-column">
+                <span class="bar-count">{bucket.count}</span>
+                <div class="bar-track">
+                  <span class="bar-fill" style:height={barHeight(bucket.count)}></span>
+                </div>
+                <span class="bar-label">{bucket.label}</span>
+              </div>
+            {/each}
           </div>
-        </div>
-      </article>
-    </div>
+          <p class="histogram-legend">
+            Short: 1–10 words · Medium: 11–20 words · Long: 21+ words
+          </p>
+        </article>
 
-    <article class="card">
-      <h3 class="card-title">Document structure</h3>
-      <div class="metric-grid">
-        <div class="metric">
-          <span class="metric-label">Paragraphs</span>
-          <span class="metric-value small">{stats.paragraphs}</span>
+        <div class="two-col">
+          <article class="card">
+            <h3 class="card-title">Vocabulary diversity</h3>
+            <span class="metric-value">{formatPercent(stats.vocabularyDiversityPercent, 1)}</span>
+            <p class="metric-note">
+              {stats.uniqueWords} unique of {stats.words} words
+            </p>
+          </article>
+          <article class="card">
+            <h3 class="card-title">Average characters per word</h3>
+            <div class="metric-grid two">
+              <div class="metric">
+                <span class="metric-label">With spaces</span>
+                <span class="metric-value small">
+                  {formatDecimal(stats.averageCharsPerWordWithSpaces, 2)}
+                </span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">Without spaces</span>
+                <span class="metric-value small">
+                  {formatDecimal(stats.averageCharsPerWordWithoutSpaces, 2)}
+                </span>
+              </div>
+            </div>
+          </article>
         </div>
-        <div class="metric">
-          <span class="metric-label">Words per paragraph</span>
-          <span class="metric-value small">{formatDecimal(stats.wordsPerParagraph, 1)}</span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Sentences per paragraph</span>
-          <span class="metric-value small">{formatDecimal(stats.sentencesPerParagraph, 1)}</span>
-        </div>
+
+        <article class="card">
+          <h3 class="card-title">Document structure</h3>
+          <div class="metric-grid">
+            <div class="metric">
+              <span class="metric-label">Paragraphs</span>
+              <span class="metric-value small">{stats.paragraphs}</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Words per paragraph</span>
+              <span class="metric-value small">{formatDecimal(stats.wordsPerParagraph, 1)}</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Sentences per paragraph</span>
+              <span class="metric-value small">{formatDecimal(stats.sentencesPerParagraph, 1)}</span>
+            </div>
+          </div>
+        </article>
       </div>
-    </article>
+    </details>
   {/if}
 </div>
 
@@ -415,10 +425,37 @@
     color: var(--text-muted);
   }
 
-  .summary-grid {
+  .hero-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
     gap: 8px;
+  }
+
+  .more {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-output);
+  }
+
+  .more summary {
+    padding: 10px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    cursor: pointer;
+  }
+
+  .more-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 0 12px 12px;
+  }
+
+  .more-body .card {
+    border: none;
+    padding: 0;
+    background: transparent;
   }
 
   .card {
@@ -468,13 +505,6 @@
     color: var(--text);
   }
 
-  .card-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
   .assessment-status {
     font-size: 11.5px;
     color: var(--text-muted);
@@ -519,7 +549,7 @@
   }
 
   .metric-value.small {
-    font-size: 17px;
+    font-size: 16px;
   }
 
   .metric-unit {
@@ -651,20 +681,20 @@
     position: relative;
   }
 
-  .gear-button {
+  .wpm-button {
     display: grid;
     place-items: center;
     width: 22px;
     height: 22px;
     border: none;
-    border-radius: 4px;
+    border-radius: 6px;
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
   }
 
-  .gear-button:hover,
-  .gear-button.active {
+  .wpm-button:hover,
+  .wpm-button.active {
     background: var(--bg);
     color: var(--text);
   }
@@ -708,9 +738,9 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .wpm-row input:focus {
-    outline: none;
-    border-color: var(--accent);
+  .wpm-row input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
   }
 
   .wpm-unit {
@@ -754,6 +784,6 @@
   button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
-    border-radius: 4px;
+    border-radius: 3px;
   }
 </style>

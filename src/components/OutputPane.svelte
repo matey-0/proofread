@@ -1,6 +1,6 @@
 <script lang="ts">
   import { splitHighlights } from "$lib/analysis";
-  import { CATEGORY_LABELS, formatSummary, splitForDiff } from "$lib/corrections";
+  import { CATEGORY_LABELS, splitForDiff } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
   import type { Correction, CorrectionState } from "$lib/types";
 
@@ -17,13 +17,6 @@
   let exportMenuOpen = $state(false);
   let exportWrapEl: HTMLDivElement | undefined = $state();
 
-  const summary = $derived(
-    formatSummary(
-      app.output.corrections.length,
-      app.output.addedWords,
-      app.output.removedWords,
-    ),
-  );
   const segments = $derived.by<RenderSegment[]>(() =>
     splitForDiff(app.output.sourceText, app.output.corrections).map((segment) =>
       segment.kind === "equal"
@@ -69,7 +62,9 @@
   }
 
   function hunkLabel(correction: Correction, state: CorrectionState): string {
-    const change = `${correction.orig || "∅"} → ${correction.replacement || "∅"}`;
+    const change = correction.needsReview
+      ? `${correction.orig} needs review`
+      : `${correction.orig || "nothing"} to ${correction.replacement || "nothing"}`;
     return `${CATEGORY_LABELS[correction.category]}, ${state}: ${change}`;
   }
 
@@ -128,7 +123,19 @@
         app.acceptCorrection(correction.id);
       }}
     >
-      ✓
+      <svg
+        viewBox="0 0 16 16"
+        width="14"
+        height="14"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.75"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M3 8.5 6.5 12 13 4.5" />
+      </svg>
     </button>
     <button
       type="button"
@@ -141,7 +148,20 @@
         app.rejectCorrection(correction.id);
       }}
     >
-      ✕
+      <svg
+        viewBox="0 0 16 16"
+        width="14"
+        height="14"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.75"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M4 4l8 8" />
+        <path d="M12 4L4 12" />
+      </svg>
     </button>
     {#if state !== "pending"}
       <button
@@ -162,28 +182,6 @@
 
 {#if app.output.status === "done"}
   <div class="done-view">
-    <header class="output-header">
-      <span class="summary">{summary}</span>
-      <div class="view-toggle" role="group" aria-label="Output view">
-        <button
-          type="button"
-          class="view {app.outputView === 'diff' ? 'active' : ''}"
-          aria-pressed={app.outputView === "diff"}
-          onclick={() => app.setOutputView("diff")}
-        >
-          Diff
-        </button>
-        <button
-          type="button"
-          class="view {app.outputView === 'clean' ? 'active' : ''}"
-          aria-pressed={app.outputView === "clean"}
-          onclick={() => app.setOutputView("clean")}
-        >
-          Clean
-        </button>
-      </div>
-    </header>
-
     {#if stale}
       <p class="stale-banner" role="status">Text changed: re-run</p>
     {/if}
@@ -194,6 +192,18 @@
           {#each segments as segment, i (segment.kind === "equal" ? `equal-${i}` : segment.correction.id)}
             {#if segment.kind === "equal"}
               {@render highlighted(segment.text)}
+            {:else if segment.correction.needsReview}
+              <span
+                class="hunk needs-review {segment.selected ? 'selected' : ''}"
+                role="button"
+                tabindex="0"
+                data-hunk-id={segment.correction.id}
+                aria-pressed={segment.selected}
+                aria-label={hunkLabel(segment.correction, segment.state)}
+                title={hunkLabel(segment.correction, segment.state)}
+                onclick={() => selectHunk(segment.correction.id)}
+                onkeydown={(event) => onHunkKeydown(event, segment.correction.id)}
+              >{@render highlighted(segment.correction.orig)}{#if segment.selected}{@render hunkActions(segment.correction, segment.state)}{/if}</span>
             {:else if segment.state === "rejected"}
               <span
                 class="hunk rejected {segment.selected ? 'selected' : ''}"
@@ -295,33 +305,48 @@
     </svg>
     {#if app.settings?.activeMode === "basic" && app.inputText.trim().length > 0}
       <p class="empty-note">
-        Basic mode checks grammar and spelling only. Choose Standard or Best to rewrite.
+        Basic mode applies the linters' fixes for spelling, grammar, punctuation and
+        capitalisation. Choose Standard or Best to rewrite with a model.
       </p>
+    {:else}
+      <p class="empty-note">Paste text on the left and press Proofread.</p>
     {/if}
   </div>
 {:else}
   <div class="output">
+    {#if app.output.status === "streaming" && app.output.chunkTotal !== null && app.output.chunkTotal > 1}
+      <p class="status-line" role="status">Chunk {app.output.chunkIndex ?? 1} of {app.output.chunkTotal}</p>
+    {/if}
     {#if app.output.status === "streaming" && app.output.retryNote}
-      <p class="status-line">Retrying: {app.output.retryNote}</p>
+      <p class="status-line" role="status">Retrying: {app.output.retryNote}</p>
     {/if}
 
     {#if app.output.status === "error"}
       <div class="error" role="alert">
-        <p>{app.output.error ?? "The model request failed."}</p>
+        <p class="error-title">The proofread request failed.</p>
+        {#if app.output.error}
+          <details class="error-details">
+            <summary>Details</summary>
+            <p>{app.output.error}</p>
+          </details>
+        {/if}
         <button type="button" class="link-button" onclick={() => app.openSettings()}>
           Open settings
         </button>
       </div>
     {:else}
       {#if app.output.text.length > 0}
-        <div class={app.output.status === "streaming" ? "text streaming" : "text"}>
+        <div
+          class={app.output.status === "streaming" ? "text streaming" : "text"}
+          aria-live={app.output.status === "streaming" ? "polite" : undefined}
+        >
           {app.output.text}{#if app.output.status === "streaming"}<span
               class="cursor"
               aria-hidden="true"
             ></span>{/if}
         </div>
       {:else if app.output.status === "streaming"}
-        <div class="text streaming" aria-label="Waiting for the model">
+        <div class="text streaming" aria-label="Waiting for the model" role="status">
           <span class="cursor" aria-hidden="true"></span>
         </div>
       {/if}
@@ -446,53 +471,6 @@
     background: var(--selection);
   }
 
-  .output-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px 20px 10px 32px;
-    border-bottom: 1px solid var(--border);
-    flex-shrink: 0;
-    background: var(--bg-output);
-  }
-
-  .summary {
-    font-size: 13px;
-    color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-
-  .view-toggle {
-    display: inline-flex;
-    padding: 2px;
-    border-radius: 7px;
-    background: var(--bg-raised);
-    border: 1px solid var(--border);
-  }
-
-  .view {
-    height: 24px;
-    padding: 0 10px;
-    border: none;
-    border-radius: 5px;
-    background: transparent;
-    color: var(--text-muted);
-    font: inherit;
-    font-size: 12px;
-    cursor: pointer;
-  }
-
-  .view:hover {
-    color: var(--text);
-  }
-
-  .view.active {
-    background: var(--selection);
-    color: var(--text);
-  }
-
   .stale-banner {
     margin: 0;
     padding: 7px 32px;
@@ -545,7 +523,8 @@
   }
 
   .hunk:focus-visible {
-    box-shadow: 0 0 0 2px var(--accent);
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .removed {
@@ -571,7 +550,7 @@
 
   mark {
     padding: 0;
-    border-radius: 2px;
+    border-radius: 3px;
     background: var(--selection);
     color: inherit;
     box-shadow: inset 0 -1.5px 0 var(--accent);
@@ -580,6 +559,11 @@
   .hunk.rejected {
     color: var(--text-muted);
     border-bottom: 1px dotted var(--text-faint);
+  }
+
+  .hunk.needs-review {
+    color: var(--lint-style);
+    border-bottom: 1px dotted var(--lint-style);
   }
 
   .hunk-popover {
@@ -600,14 +584,17 @@
   }
 
   .pop-action {
+    display: grid;
+    place-items: center;
     min-width: 24px;
     height: 24px;
     padding: 0 5px;
     border: none;
-    border-radius: 4px;
+    border-radius: 5px;
     background: transparent;
     font: inherit;
     font-size: 13px;
+    line-height: 1;
     cursor: pointer;
   }
 
@@ -690,6 +677,26 @@
     margin: 0;
   }
 
+  .error-title {
+    font-weight: 600;
+  }
+
+  .error-details {
+    font-family: inherit;
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
+  .error-details summary {
+    cursor: pointer;
+    color: var(--text-muted);
+  }
+
+  .error-details p {
+    margin: 4px 0 0;
+    white-space: pre-wrap;
+  }
+
   .link-button {
     border: none;
     background: none;
@@ -707,7 +714,7 @@
   .link-button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
-    border-radius: 2px;
+    border-radius: 3px;
   }
 
   button:focus-visible {

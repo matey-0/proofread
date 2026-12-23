@@ -65,6 +65,9 @@
 
   const count = $derived(app.output.corrections.length);
   const stale = $derived(app.correctionsStale);
+  const filtersActive = $derived(
+    stateFilter !== "all" || CATEGORIES.some((category) => !visibleCategories[category]),
+  );
   const cards = $derived.by<CardItem[]>(() => {
     const items: CardItem[] = app.output.corrections.map((correction) => ({
       correction,
@@ -93,6 +96,19 @@
     return visible;
   });
 
+  /** True when the card offers linter suggestions to pick from. */
+  function hasAlternatives(correction: Correction): boolean {
+    return (
+      correction.suggestions.length > 1 ||
+      (correction.needsReview && correction.suggestions.length > 0)
+    );
+  }
+
+  /** Pick a different suggestion: swap the card's replacement. */
+  function pickSuggestion(correction: Correction, replacement: string): void {
+    app.pickCorrectionSuggestion(correction.id, replacement);
+  }
+
   $effect(() => {
     const id = app.output.selectedCorrectionId;
     if (!id || !listEl) {
@@ -106,6 +122,15 @@
 
   function select(id: string): void {
     app.selectCorrection(id);
+  }
+
+  /** Bulk actions apply only to corrections visible under the current filters. */
+  function acceptVisible(): void {
+    app.acceptAll(cards.map((item) => item.correction.id));
+  }
+
+  function rejectVisible(): void {
+    app.rejectAll(cards.map((item) => item.correction.id));
   }
 
   function toggleMenu(menu: Exclude<OpenMenu, null>): void {
@@ -147,7 +172,7 @@
 <svelte:window onpointerdown={onWindowPointerDown} onkeydown={onWindowKeydown} />
 
 <div class="corrections-tab">
-  {#if count > 0}
+  {#if count > 0 && app.settings?.activeMode !== "basic"}
     <div class="summary-box" aria-live="polite">
       <svg
         class="info-icon"
@@ -195,20 +220,47 @@
     <button
       type="button"
       class="bulk-button"
-      disabled={stale || count === 0}
-      onclick={() => app.acceptAll()}
+      disabled={stale || cards.length === 0}
+      onclick={acceptVisible}
     >
-      <span class="round-icon accept" aria-hidden="true">✓</span>
-      Accept all
+      <span class="round-icon accept" aria-hidden="true">
+        <svg
+          viewBox="0 0 16 16"
+          width="11"
+          height="11"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M3 8.5 6.5 12 13 4.5" />
+        </svg>
+      </span>
+      {filtersActive ? `Accept shown (${cards.length})` : `Accept all (${cards.length})`}
     </button>
     <button
       type="button"
       class="bulk-button"
-      disabled={stale || count === 0}
-      onclick={() => app.rejectAll()}
+      disabled={stale || cards.length === 0}
+      onclick={rejectVisible}
     >
-      <span class="round-icon reject" aria-hidden="true">✕</span>
-      Reject all
+      <span class="round-icon reject" aria-hidden="true">
+        <svg
+          viewBox="0 0 16 16"
+          width="11"
+          height="11"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M4 4l8 8" />
+          <path d="M12 4L4 12" />
+        </svg>
+      </span>
+      {filtersActive ? `Reject shown (${cards.length})` : `Reject all (${cards.length})`}
     </button>
     {#if stale}
       <span class="stale-note" role="status">Text changed: re-run</span>
@@ -225,19 +277,16 @@
       >
         <svg
           viewBox="0 0 24 24"
-          width="15"
-          height="15"
+          width="16"
+          height="16"
           fill="none"
           stroke="currentColor"
-          stroke-width="1.7"
+          stroke-width="1.75"
           stroke-linecap="round"
           stroke-linejoin="round"
           aria-hidden="true"
         >
-          <path
-            d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
-          />
-          <circle cx="12" cy="12" r="3" />
+          <path d="M3 5h18l-7 8v6l-4-2v-4z" />
         </svg>
       </button>
       <button
@@ -250,17 +299,19 @@
         onclick={() => toggleMenu("sort")}
       >
         <svg
-          viewBox="0 0 16 16"
-          width="14"
-          height="14"
+          viewBox="0 0 24 24"
+          width="16"
+          height="16"
           fill="none"
           stroke="currentColor"
-          stroke-width="1.6"
+          stroke-width="1.75"
           stroke-linecap="round"
           stroke-linejoin="round"
           aria-hidden="true"
         >
-          <path d="M4 6l4 4 4-4" />
+          <path d="M4 7h16" />
+          <path d="M7 12h10" />
+          <path d="M10 17h4" />
         </svg>
       </button>
 
@@ -290,7 +341,22 @@
                 aria-checked={sortMode === option.value}
                 onclick={() => chooseSort(option.value)}
               >
-                <span class="check" aria-hidden="true">{sortMode === option.value ? "✓" : ""}</span>
+                <span class="check" aria-hidden="true">
+                  {#if sortMode === option.value}
+                    <svg
+                      viewBox="0 0 16 16"
+                      width="12"
+                      height="12"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <path d="M3 8.5 6.5 12 13 4.5" />
+                    </svg>
+                  {/if}
+                </span>
                 {option.label}
               </button>
             {/each}
@@ -305,7 +371,22 @@
                 aria-checked={stateFilter === option.value}
                 onclick={() => chooseFilter(option.value)}
               >
-                <span class="check" aria-hidden="true">{stateFilter === option.value ? "✓" : ""}</span>
+                <span class="check" aria-hidden="true">
+                  {#if stateFilter === option.value}
+                    <svg
+                      viewBox="0 0 16 16"
+                      width="12"
+                      height="12"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <path d="M3 8.5 6.5 12 13 4.5" />
+                    </svg>
+                  {/if}
+                </span>
                 {option.label}
               </button>
             {/each}
@@ -321,7 +402,7 @@
   >
     {#if cards.length === 0}
       <p class="no-corrections">
-        {count === 0 ? "No corrections." : "No corrections match these filters."}
+        {count === 0 ? "Nothing to change." : "No corrections match these filters."}
       </p>
     {:else}
       {#each cards as item (item.correction.id)}
@@ -349,22 +430,46 @@
               {/if}
             </span>
             <span class="change">
-              {#if item.correction.orig.length > 0}
-                <del class="before">{item.correction.orig}</del>
+              {#if item.correction.needsReview}
+                <span class="needs-review-pill" role="status">Needs review</span>
+                <span class="before flagged">{item.correction.orig}</span>
               {:else}
-                <span class="empty-change" aria-label="nothing">∅</span>
-              {/if}
-              <span class="arrow" aria-hidden="true">→</span>
-              {#if item.correction.replacement.length > 0}
-                <ins class="after">{item.correction.replacement}</ins>
-              {:else}
-                <span class="empty-change" aria-label="nothing">∅</span>
+                {#if item.correction.orig.length > 0}
+                  <del class="before">{item.correction.orig}</del>
+                {:else}
+                  <span class="empty-change" aria-label="nothing">∅</span>
+                {/if}
+                <span class="arrow" aria-hidden="true">→</span>
+                {#if item.correction.replacement.length > 0}
+                  <ins class="after">{item.correction.replacement}</ins>
+                {:else}
+                  <span class="empty-change" aria-label="nothing">∅</span>
+                {/if}
               {/if}
             </span>
             {#if item.reason}
               <span class="reason">{item.reason}</span>
             {/if}
           </button>
+
+          {#if hasAlternatives(item.correction)}
+            <div class="suggestion-picker">
+              <span class="suggestion-label">Suggestions</span>
+              {#each item.correction.suggestions as suggestion, index (index)}
+                <button
+                  type="button"
+                  class="suggestion-option {item.correction.replacement === suggestion.replacement
+                    ? 'active'
+                    : ''}"
+                  aria-pressed={item.correction.replacement === suggestion.replacement}
+                  disabled={stale}
+                  onclick={() => pickSuggestion(item.correction, suggestion.replacement)}
+                >
+                  {suggestion.label}
+                </button>
+              {/each}
+            </div>
+          {/if}
 
           <div class="card-actions">
             <button
@@ -376,7 +481,19 @@
               disabled={stale}
               onclick={() => app.acceptCorrection(item.correction.id)}
             >
-              ✓
+              <svg
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M3 8.5 6.5 12 13 4.5" />
+              </svg>
             </button>
             <button
               type="button"
@@ -387,7 +504,20 @@
               disabled={stale}
               onclick={() => app.rejectCorrection(item.correction.id)}
             >
-              ✕
+              <svg
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M4 4l8 8" />
+                <path d="M12 4L4 12" />
+              </svg>
             </button>
             {#if item.state !== "pending"}
               <button
@@ -494,8 +624,6 @@
     width: 18px;
     height: 18px;
     border-radius: 50%;
-    font-size: 11px;
-    font-weight: 700;
     line-height: 1;
   }
 
@@ -531,7 +659,7 @@
     width: 28px;
     height: 28px;
     border: none;
-    border-radius: 5px;
+    border-radius: 6px;
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
@@ -569,7 +697,7 @@
     gap: 7px;
     height: 28px;
     padding: 0 6px;
-    border-radius: 4px;
+    border-radius: 5px;
     font-size: 12px;
     color: var(--text);
     cursor: pointer;
@@ -632,7 +760,7 @@
     height: 26px;
     padding: 0 6px;
     border: none;
-    border-radius: 4px;
+    border-radius: 5px;
     background: transparent;
     color: var(--text);
     font: inherit;
@@ -646,8 +774,10 @@
   }
 
   .check {
+    display: inline-grid;
+    place-items: center;
     width: 12px;
-    font-size: 11px;
+    height: 12px;
     color: var(--accent);
   }
 
@@ -714,7 +844,6 @@
 
   .card.selected {
     border-color: var(--accent);
-    border-left-color: var(--accent);
     background: var(--selection);
   }
 
@@ -724,6 +853,14 @@
 
   .card.rejected {
     border-left-color: var(--diff-del);
+  }
+
+  .card.accepted .state-label {
+    color: var(--diff-add);
+  }
+
+  .card.rejected .state-label {
+    color: var(--diff-del);
   }
 
   .card-select {
@@ -757,7 +894,7 @@
     align-items: center;
     height: 19px;
     padding: 0 6px;
-    border-radius: 9px;
+    border-radius: 999px;
     border: 1px solid var(--border);
     background: var(--bg);
     color: var(--text-muted);
@@ -811,19 +948,78 @@
     color: var(--diff-del);
     background: var(--diff-del-bg);
     text-decoration: line-through;
-    border-radius: 2px;
+    border-radius: 3px;
   }
 
   .after {
     color: var(--diff-add);
     background: var(--diff-add-bg);
     text-decoration: none;
-    border-radius: 2px;
+    border-radius: 3px;
   }
 
   .card.rejected .after {
     color: var(--text-muted);
     text-decoration: line-through;
+  }
+
+  .needs-review-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--bg);
+    color: var(--lint-style);
+    font-size: 11px;
+    font-weight: 600;
+    margin-right: 6px;
+  }
+
+  .before.flagged {
+    color: var(--lint-style);
+    background: var(--bg);
+    text-decoration: underline dotted;
+    border-radius: 3px;
+  }
+
+  .suggestion-picker {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .suggestion-label {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .suggestion-option {
+    height: 22px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg-output);
+    color: var(--text);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .suggestion-option:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
+
+  .suggestion-option.active {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .suggestion-option:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 
   .arrow {
@@ -890,7 +1086,7 @@
     height: 26px;
     padding: 0 7px;
     border: 1px solid var(--border);
-    border-radius: 5px;
+    border-radius: 6px;
     background: transparent;
     color: var(--text-muted);
     font: inherit;

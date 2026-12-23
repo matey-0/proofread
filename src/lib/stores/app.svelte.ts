@@ -5,6 +5,7 @@ import {
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   analyzeText,
+  basicProofread,
   cancelAnalysis,
   deletePreset as deletePresetRequest,
   exportText,
@@ -15,6 +16,7 @@ import {
   renamePreset as renamePresetRequest,
   runExplanation,
   runReadabilityAnalysis,
+  runRepetitionAnalysis,
   runStyleAnalysis,
   savePreset as savePresetRequest,
   savePresetAs as savePresetAsRequest,
@@ -30,8 +32,26 @@ import {
 } from "../analysis";
 import { resolveOutput } from "../corrections";
 import {
-  type Correction,
+  DerivedStash,
+  emptyDerivedState,
+  emptyExplanationState,
+  emptyOutput,
+  emptyReadabilityState,
+  emptyRepetitionState,
+  emptyStyleState,
+  isEmptyInput,
+  type DerivedState,
+  type ExplanationState,
+  type OutputState,
+  type ReadabilityState,
+  type RepetitionAnalysisState,
+  type RepetitionSelection,
+  type StyleAnalysisState,
+} from "../derived";
+import {
+  type BasicProofreadResult,
   type CorrectionState,
+  type LintCorrection,
   type LlmEvent,
   type LocalAnalysis,
   type Mode,
@@ -40,101 +60,33 @@ import {
   type PresetSummary,
   type Provider,
   type ReadabilityAssessment,
+  type RepetitionResult,
   type Settings,
   type Statistics,
   type StyleAnalysis,
   type Theme,
 } from "../types";
 
+export type {
+  DerivedState,
+  ExplanationState,
+  OutputState,
+  OutputStatus,
+  OutputView,
+  ReadabilityState,
+  RepetitionAnalysisState,
+  RepetitionSelection,
+  StyleAnalysisState,
+} from "../derived";
+
 const AUTO_PROOFREAD_DEBOUNCE_MS = 800;
 
-export type OutputStatus = "idle" | "streaming" | "done" | "error" | "cancelled";
 export type AnalysisTab = "corrections" | "style" | "repetition" | "statistics";
-
-export interface RepetitionSelection {
-  kind: "word" | "phrase";
-  text: string;
-  /** Surface forms (or phrase) to highlight in the output. */
-  variants: string[];
-}
-
-export interface StyleAnalysisState {
-  status: "idle" | "loading" | "done" | "error";
-  data: StyleAnalysis | null;
-  error: string | null;
-  key: string | null;
-}
-
-export interface ReadabilityState {
-  status: "idle" | "loading" | "done" | "error";
-  data: ReadabilityAssessment | null;
-  error: string | null;
-  key: string | null;
-}
 
 export interface DisplayedReadability {
   level: string;
   score: number;
   estimated: boolean;
-}
-
-export interface ExplanationState {
-  status: "idle" | "loading" | "done" | "error";
-  summary: string | null;
-  reasons: Record<string, string>;
-  error: string | null;
-}
-
-function emptyStyleState(): StyleAnalysisState {
-  return { status: "idle", data: null, error: null, key: null };
-}
-
-function emptyReadabilityState(): ReadabilityState {
-  return { status: "idle", data: null, error: null, key: null };
-}
-
-function emptyExplanationState(): ExplanationState {
-  return { status: "idle", summary: null, reasons: {}, error: null };
-}
-
-export interface OutputState {
-  status: OutputStatus;
-  text: string;
-  sourceText: string;
-  corrections: Correction[];
-  addedWords: number;
-  removedWords: number;
-  correctionStates: Record<string, CorrectionState>;
-  selectedCorrectionId: string | null;
-  runId: number | null;
-  model: string | null;
-  provider: string | null;
-  error: string | null;
-  warning: string | null;
-  retryNote: string | null;
-  firstTokenMs: number | null;
-  totalMs: number | null;
-}
-
-function emptyOutput(): OutputState {
-  return {
-    status: "idle",
-    text: "",
-    sourceText: "",
-    corrections: [],
-    addedWords: 0,
-    removedWords: 0,
-    correctionStates: {},
-    selectedCorrectionId: null,
-    runId: null,
-    model: null,
-    provider: null,
-    error: null,
-    warning: null,
-    retryNote: null,
-    firstTokenMs: null,
-    totalMs: null,
-  };
 }
 
 function errorMessage(error: unknown): string {
@@ -168,8 +120,12 @@ export class AppStore {
   selectedRepetition = $state<RepetitionSelection | null>(null);
   styleState = $state<StyleAnalysisState>(emptyStyleState());
   styleCache = $state<Record<string, StyleAnalysis>>({});
+  /** Style advice from the linters in Basic mode (never auto-applied). */
+  styleAdvice = $state<LintCorrection[]>([]);
   readabilityState = $state<ReadabilityState>(emptyReadabilityState());
   readabilityCache = $state<Record<string, ReadabilityAssessment>>({});
+  repetitionState = $state<RepetitionAnalysisState>(emptyRepetitionState());
+  repetitionCache = $state<Record<string, RepetitionResult>>({});
   explanation = $state<ExplanationState>(emptyExplanationState());
   endpointHealth = $state<"unknown" | "checking" | "ok" | "error">("unknown");
   outputNotice = $state<string | null>(null);
@@ -184,9 +140,14 @@ export class AppStore {
   private nextRunId = 1;
   private autoProofreadTimer: ReturnType<typeof setTimeout> | undefined;
   private lastProofreadText: string | null = null;
+  /** Cleared results kept by source text so an undo can bring them back. */
+  private derivedStash = new DerivedStash();
+  /** Basic-mode runs paint a provisional output before linters answer. */
+  private pendingBasicRunId: number | null = null;
   private analysisRequestId = 0;
   private styleRequestId = 0;
   private readabilityRequestId = 0;
+  private repetitionRequestId = 0;
   private explanationRequestId = 0;
   private endpointHealthRequestId = 0;
   private outputNoticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -304,6 +265,22 @@ export class AppStore {
     };
   }
 
+  /** LLM-reviewed repetition in Standard/Best, local rules while waiting or on failure. */
+  get displayedRepetition(): RepetitionResult | null {
+    const local = this.analysis?.repetition ?? null;
+    if (!local) {
+      return null;
+    }
+    const key = hashText(this.output.text);
+    const reviewed =
+      this.settings?.activeMode !== "basic" &&
+      this.repetitionState.status === "done" &&
+      this.repetitionState.key === key
+        ? this.repetitionState.data
+        : null;
+    return reviewed ?? local;
+  }
+
   async checkEndpointHealth(): Promise<void> {
     const provider = this.activeProvider;
     if (!provider || provider.baseUrl.trim().length === 0) {
@@ -352,9 +329,8 @@ export class AppStore {
     }, 1800);
   }
 
-  /** Copy the clean corrected text with accepted/rejected state applied. */
-  async copyOutput(): Promise<void> {
-    const text = this.output.status === "done" ? this.displayedText : "";
+  /** Copy the given text, surfacing the same "Copied" notice as Copy Output. */
+  async copyText(text: string): Promise<void> {
     if (text.length === 0) {
       return;
     }
@@ -365,6 +341,14 @@ export class AppStore {
     } catch (error) {
       this.error = `Couldn't copy the text: ${errorMessage(error)}`;
     }
+  }
+
+  /** Copy the clean corrected text with accepted/rejected state applied. */
+  async copyOutput(): Promise<void> {
+    if (this.output.status !== "done") {
+      return;
+    }
+    await this.copyText(this.displayedText);
   }
 
   private async readClipboard(): Promise<string | null> {
@@ -435,19 +419,74 @@ export class AppStore {
     }
   }
 
-  clearAll(): void {
-    this.cancelAutoProofread();
+  private captureDerivedState(): DerivedState {
+    return {
+      output: this.output,
+      outputView: this.outputView,
+      analysis: this.analysis,
+      originalStats: this.originalStats,
+      analysisError: this.analysisError,
+      selectedRepetition: this.selectedRepetition,
+      styleState: this.styleState,
+      styleAdvice: this.styleAdvice,
+      readabilityState: this.readabilityState,
+      repetitionState: this.repetitionState,
+      explanation: this.explanation,
+      lastProofreadText: this.lastProofreadText,
+    };
+  }
+
+  private applyDerivedState(state: DerivedState): void {
+    // Bump every request id first so an in-flight pass can't overwrite this.
+    this.analysisRequestId += 1;
+    this.styleRequestId += 1;
+    this.readabilityRequestId += 1;
+    this.repetitionRequestId += 1;
+    this.explanationRequestId += 1;
+    this.output = state.output;
+    this.outputView = state.outputView;
+    this.analysis = state.analysis;
+    this.originalStats = state.originalStats;
+    this.analysisLoading = false;
+    this.analysisError = state.analysisError;
+    this.selectedRepetition = state.selectedRepetition;
+    this.styleState = state.styleState;
+    this.styleAdvice = state.styleAdvice;
+    this.readabilityState = state.readabilityState;
+    this.repetitionState = state.repetitionState;
+    this.explanation = state.explanation;
+    this.lastProofreadText = state.lastProofreadText;
+  }
+
+  /**
+   * Empty input resets everything derived from it. Finished results are
+   * stashed first so an undo back to the proofread text can restore them;
+   * any running proofread or analysis is cancelled so a late response can't
+   * bring old results back.
+   */
+  private resetDerivedForEmptyInput(): void {
+    const basicPending =
+      this.pendingBasicRunId !== null &&
+      this.output.runId === this.pendingBasicRunId;
+    if (!basicPending) {
+      this.derivedStash.save(this.captureDerivedState());
+    }
     if (this.output.status === "streaming") {
       void stopProofread().catch(() => {});
     }
     this.cancelPendingAnalysisPasses();
-    this.resetAnalysisState();
-    this.lastProofreadText = null;
-    this.setInputText("");
-    this.output = emptyOutput();
-    this.outputView = "diff";
-    this.clearOutputNotice();
+    this.applyDerivedState(emptyDerivedState());
+    this.harperCount = 0;
+    this.valeCount = 0;
+    this.valeNotice = null;
     this.error = null;
+    this.clearOutputNotice();
+  }
+
+  clearAll(): void {
+    this.cancelAutoProofread();
+    this.inputText = "";
+    this.resetDerivedForEmptyInput();
     this.focusInputNonce += 1;
   }
 
@@ -456,10 +495,37 @@ export class AppStore {
     return reason ? reason : null;
   }
 
+  /** Apply a Basic-mode linter result: corrections plus style advice. */
+  private applyBasicResult(result: BasicProofreadResult): void {
+    const corrections = result.corrections;
+    const correctionStates: Record<string, CorrectionState> = {};
+    for (const correction of corrections) {
+      correctionStates[correction.id] = "pending";
+    }
+    this.styleAdvice = result.styleAdvice;
+    this.valeNotice = result.valeNotice ?? this.valeNotice;
+    this.output = {
+      ...this.output,
+      status: "done",
+      corrections,
+      correctionStates,
+      selectedCorrectionId: null,
+      error: null,
+      warning: result.valeNotice,
+      retryNote: null,
+      firstTokenMs: null,
+      totalMs: null,
+    };
+    this.outputView = "diff";
+    void this.refreshLocalAnalysis();
+  }
+
   setAnalysisTab(tab: AnalysisTab): void {
     this.analysisTab = tab;
     if (tab === "style") {
       void this.ensureStyleAnalysis();
+    } else if (tab === "repetition") {
+      void this.ensureRepetitionAnalysis();
     } else if (tab === "statistics") {
       void this.ensureReadabilityAnalysis();
     }
@@ -561,6 +627,7 @@ export class AppStore {
     this.analysisRequestId += 1;
     this.styleRequestId += 1;
     this.readabilityRequestId += 1;
+    this.repetitionRequestId += 1;
     this.explanationRequestId += 1;
     this.analysis = null;
     this.originalStats = null;
@@ -568,17 +635,21 @@ export class AppStore {
     this.analysisError = null;
     this.selectedRepetition = null;
     this.styleState = emptyStyleState();
+    this.styleAdvice = [];
     this.readabilityState = emptyReadabilityState();
+    this.repetitionState = emptyRepetitionState();
     this.explanation = emptyExplanationState();
   }
 
   private cancelPendingAnalysisPasses(): void {
     this.styleRequestId += 1;
     this.readabilityRequestId += 1;
+    this.repetitionRequestId += 1;
     this.explanationRequestId += 1;
     const hasPending =
       this.styleState.status === "loading" ||
       this.readabilityState.status === "loading" ||
+      this.repetitionState.status === "loading" ||
       this.explanation.status === "loading";
     if (this.styleState.status === "loading") {
       this.styleState = { ...emptyStyleState(), key: this.styleState.key };
@@ -587,6 +658,12 @@ export class AppStore {
       this.readabilityState = {
         ...emptyReadabilityState(),
         key: this.readabilityState.key,
+      };
+    }
+    if (this.repetitionState.status === "loading") {
+      this.repetitionState = {
+        ...emptyRepetitionState(),
+        key: this.repetitionState.key,
       };
     }
     if (this.explanation.status === "loading") {
@@ -630,9 +707,9 @@ export class AppStore {
     }
     if (settings.activeMode === "basic") {
       this.styleState = {
-        status: "error",
+        status: "idle",
         data: null,
-        error: "Tone analysis needs Standard or Best with a model.",
+        error: null,
         key,
       };
       return;
@@ -725,6 +802,93 @@ export class AppStore {
         key,
       };
     }
+  }
+
+  async ensureRepetitionAnalysis(): Promise<void> {
+    const output = this.output;
+    if (output.status !== "done" || this.correctionsStale) {
+      return;
+    }
+    const settings = this.settings;
+    if (!settings || settings.activeMode === "basic") {
+      this.repetitionState = emptyRepetitionState();
+      return;
+    }
+    const text = output.text;
+    if (text.trim().length === 0) {
+      return;
+    }
+    const key = hashText(text);
+    const cached = this.repetitionCache[key];
+    if (cached) {
+      if (
+        this.repetitionState.status !== "done" ||
+        this.repetitionState.key !== key
+      ) {
+        this.repetitionState = {
+          status: "done",
+          data: cached,
+          error: null,
+          key,
+        };
+      }
+      return;
+    }
+    if (
+      this.repetitionState.status === "loading" &&
+      this.repetitionState.key === key
+    ) {
+      return;
+    }
+    const requestId = ++this.repetitionRequestId;
+    this.repetitionState = {
+      status: "loading",
+      data: null,
+      error: null,
+      key,
+    };
+    try {
+      const data = await runRepetitionAnalysis(
+        text,
+        settings,
+        settings.activeMode,
+      );
+      if (requestId !== this.repetitionRequestId) {
+        return;
+      }
+      if (
+        this.output.status !== "done" ||
+        hashText(this.output.text) !== key
+      ) {
+        return;
+      }
+      this.repetitionCache = { ...this.repetitionCache, [key]: data };
+      this.repetitionState = { status: "done", data, error: null, key };
+    } catch (error) {
+      if (requestId !== this.repetitionRequestId) {
+        return;
+      }
+      this.repetitionState = {
+        status: "error",
+        data: null,
+        error: errorMessage(error),
+        key,
+      };
+    }
+  }
+
+  retryRepetitionAnalysis(): void {
+    if (this.output.status !== "done" || this.correctionsStale) {
+      return;
+    }
+    const key = hashText(this.output.text);
+    if (this.repetitionCache[key]) {
+      const next = { ...this.repetitionCache };
+      delete next[key];
+      this.repetitionCache = next;
+    }
+    this.repetitionState = emptyRepetitionState();
+    void this.ensureRepetitionAnalysis();
   }
 
   retryReadabilityAnalysis(): void {
@@ -852,24 +1016,53 @@ export class AppStore {
     this.setCorrectionState(id, "pending");
   }
 
-  acceptAll(): void {
+  /**
+   * Pick a suggestion for a correction. On a needs-review card this turns the
+   * card into an applicable fix; otherwise it swaps the card's replacement.
+   */
+  pickCorrectionSuggestion(id: string, replacement: string): void {
     if (this.correctionsStale) {
       return;
     }
-    const correctionStates: Record<string, CorrectionState> = {};
+    const corrections = this.output.corrections.map((correction) =>
+      correction.id === id
+        ? { ...correction, replacement, needsReview: false }
+        : correction,
+    );
+    this.output = { ...this.output, corrections };
+    void this.refreshLocalAnalysis();
+  }
+
+  /** Accept every visible correction; ids scopes the action to a filtered subset. */
+  acceptAll(ids?: string[]): void {
+    if (this.correctionsStale) {
+      return;
+    }
+    const target = ids ? new Set(ids) : null;
+    const correctionStates: Record<string, CorrectionState> = {
+      ...this.output.correctionStates,
+    };
     for (const correction of this.output.corrections) {
-      correctionStates[correction.id] = "accepted";
+      if (!target || target.has(correction.id)) {
+        correctionStates[correction.id] = "accepted";
+      }
     }
     this.output = { ...this.output, correctionStates };
   }
 
-  rejectAll(): void {
+  /** Reject every visible correction; ids scopes the action to a filtered subset. */
+  rejectAll(ids?: string[]): void {
     if (this.correctionsStale) {
       return;
     }
-    const correctionStates: Record<string, CorrectionState> = {};
+    const target = ids ? new Set(ids) : null;
+    const correctionStates: Record<string, CorrectionState> = {
+      ...this.output.correctionStates,
+    };
     for (const correction of this.output.corrections) {
-      correctionStates[correction.id] = "rejected";
+      if (!target || target.has(correction.id)) {
+        correctionStates[correction.id] = "rejected";
+      }
     }
     this.output = { ...this.output, correctionStates };
   }
@@ -937,7 +1130,13 @@ export class AppStore {
         this.output.runId === runIdAtStart &&
         this.output.status === "streaming"
       ) {
-        this.output = { ...this.output, status: "cancelled", retryNote: null };
+        this.output = {
+          ...this.output,
+          status: "cancelled",
+          retryNote: null,
+          chunkIndex: null,
+          chunkTotal: null,
+        };
       }
       this.error = `Couldn't save the mode: ${errorMessage(error)}`;
       return;
@@ -949,6 +1148,7 @@ export class AppStore {
     if (this.output.runId === runIdAtStart) {
       this.cancelPendingAnalysisPasses();
       this.resetAnalysisState();
+      this.derivedStash.clear();
       this.output = emptyOutput();
       this.outputView = "diff";
     }
@@ -960,8 +1160,22 @@ export class AppStore {
     }
     this.inputText = text;
     this.cancelAutoProofread();
-    this.cancelPendingAnalysisPasses();
     this.clearOutputNotice();
+    if (isEmptyInput(text)) {
+      this.resetDerivedForEmptyInput();
+      return;
+    }
+    // Undoing back to a previously proofread text restores its results, but
+    // only into an empty pane; otherwise the stale greying applies as usual.
+    if (this.output.status === "idle") {
+      const stash = this.derivedStash.take(text);
+      if (stash) {
+        this.cancelPendingAnalysisPasses();
+        this.applyDerivedState(stash);
+        return;
+      }
+    }
+    this.cancelPendingAnalysisPasses();
   }
 
   updatePreset(patch: Partial<Preset>): void {
@@ -1007,19 +1221,44 @@ export class AppStore {
     if (settings.activeMode === "basic") {
       this.resetAnalysisState();
       const basicRunId = this.nextRunId++;
-      this.output = {
+      const basicOutput = {
         ...emptyOutput(),
-        status: "done",
+        status: "done" as const,
         runId: basicRunId,
         sourceText: text,
         text,
       };
+      this.output = basicOutput;
       this.outputView = "diff";
       void this.refreshLocalAnalysis();
       if (this.analysisTab === "style") {
         void this.ensureStyleAnalysis();
+      } else if (this.analysisTab === "repetition") {
+        void this.ensureRepetitionAnalysis();
       } else if (this.analysisTab === "statistics") {
         void this.ensureReadabilityAnalysis();
+      }
+      this.pendingBasicRunId = basicRunId;
+      try {
+        const result = await basicProofread(text, preset, settings);
+        if (this.pendingBasicRunId === basicRunId) {
+          this.pendingBasicRunId = null;
+        }
+        if (this.output.runId !== basicRunId) {
+          return;
+        }
+        this.applyBasicResult(result);
+      } catch (error) {
+        if (this.pendingBasicRunId === basicRunId) {
+          this.pendingBasicRunId = null;
+        }
+        if (this.output.runId === basicRunId) {
+          this.output = {
+            ...this.output,
+            status: "error",
+            error: errorMessage(error),
+          };
+        }
       }
       return;
     }
@@ -1067,6 +1306,8 @@ export class AppStore {
           ...this.output,
           status: "cancelled",
           retryNote: null,
+          chunkIndex: null,
+          chunkTotal: null,
         };
       }
     } catch (error) {
@@ -1090,7 +1331,10 @@ export class AppStore {
     // a final done/error if the request had already finished on the backend.
     if (
       output.status === "cancelled" &&
-      (event.kind === "started" || event.kind === "snapshot" || event.kind === "retry")
+      (event.kind === "started" ||
+        event.kind === "progress" ||
+        event.kind === "snapshot" ||
+        event.kind === "retry")
     ) {
       return;
     }
@@ -1103,17 +1347,35 @@ export class AppStore {
           model: event.model ?? output.model,
         };
         break;
+      case "progress":
+        if (event.chunkIndex !== null || event.chunkTotal !== null) {
+          this.output = {
+            ...output,
+            chunkIndex: event.chunkIndex ?? output.chunkIndex,
+            chunkTotal: event.chunkTotal ?? output.chunkTotal,
+            retryNote: null,
+          };
+        }
+        break;
       case "snapshot":
         if (event.text !== null) {
-          this.output = { ...output, status: "streaming", text: event.text };
+          this.output = {
+            ...output,
+            status: "streaming",
+            text: event.text,
+            chunkIndex: event.chunkIndex ?? output.chunkIndex,
+            chunkTotal: event.chunkTotal ?? output.chunkTotal,
+          };
         }
         break;
       case "retry":
         this.output = {
           ...output,
           status: "streaming",
-          text: "",
+          text: event.text ?? "",
           retryNote: event.message ?? "Retrying with a stricter prompt…",
+          chunkIndex: event.chunkIndex ?? output.chunkIndex,
+          chunkTotal: event.chunkTotal ?? output.chunkTotal,
         };
         break;
       case "done": {
@@ -1135,6 +1397,8 @@ export class AppStore {
           error: null,
           warning: event.warning,
           retryNote: null,
+          chunkIndex: null,
+          chunkTotal: null,
           firstTokenMs: event.firstTokenMs ?? output.firstTokenMs,
           totalMs: event.totalMs ?? output.totalMs,
         };
@@ -1144,6 +1408,8 @@ export class AppStore {
         void this.requestExplanation();
         if (this.analysisTab === "style") {
           void this.ensureStyleAnalysis();
+        } else if (this.analysisTab === "repetition") {
+          void this.ensureRepetitionAnalysis();
         } else if (this.analysisTab === "statistics") {
           void this.ensureReadabilityAnalysis();
         }
@@ -1153,13 +1419,22 @@ export class AppStore {
         this.output = {
           ...output,
           status: "error",
+          text: "",
           error: event.message ?? "The model request failed.",
           retryNote: null,
+          chunkIndex: null,
+          chunkTotal: null,
         };
         void this.checkEndpointHealth();
         break;
       case "cancelled":
-        this.output = { ...output, status: "cancelled", retryNote: null };
+        this.output = {
+          ...output,
+          status: "cancelled",
+          retryNote: null,
+          chunkIndex: null,
+          chunkTotal: null,
+        };
         break;
     }
   }

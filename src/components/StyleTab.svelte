@@ -8,6 +8,7 @@
   const sentenceTotal = $derived(
     voice ? voice.activeSentences + voice.passiveSentences : 0,
   );
+  const isBasic = $derived(app.settings?.activeMode === "basic");
 
   function capitalize(label: string): string {
     return label.length > 0 ? label[0].toUpperCase() + label.slice(1) : label;
@@ -16,11 +17,15 @@
   function sentenceWord(count: number): string {
     return count === 1 ? "sentence" : "sentences";
   }
+
+  function applyAdvice(suggestion: { replacement: string }): void {
+    void app.copyText(suggestion.replacement);
+  }
 </script>
 
 <div class="tab-body">
   <article class="card">
-    <h3>Tone Analysis</h3>
+    <h3>Tone analysis</h3>
     {#if app.styleState.status === "loading"}
       <p class="muted" role="status">Analysing tone…</p>
     {:else if app.styleState.status === "done" && tone}
@@ -44,13 +49,56 @@
       </div>
     {:else if app.correctionsStale}
       <p class="muted">Re-run proofread to analyse tone.</p>
+    {:else if app.settings?.activeMode === "basic"}
+      <p class="muted">Tone analysis needs Standard or Best mode.</p>
     {:else}
-      <p class="muted">Tone analysis hasn't run yet.</p>
+      <div class="tone-start">
+        <p class="muted">Tone analysis hasn't run yet. It uses one extra model call.</p>
+        <button
+          type="button"
+          class="secondary-button"
+          onclick={() => app.retryStyleAnalysis()}
+        >
+          Analyse tone
+        </button>
+      </div>
     {/if}
   </article>
 
   <article class="card">
-    <h3>Voice Consistency</h3>
+    <h3>Linter style advice</h3>
+    {#if app.styleAdvice.length > 0}
+      <ul class="advice-list">
+        {#each app.styleAdvice as advice (advice.id)}
+          <li class="advice-item">
+            <span class="advice-explanation">{advice.explanation}</span>
+            {#if advice.suggestions.length > 0}
+              <span class="advice-suggestions">
+                {#each advice.suggestions as suggestion, index (index)}
+                  <button
+                    type="button"
+                    class="advice-suggestion"
+                    onclick={() => applyAdvice(suggestion)}
+                  >
+                    {suggestion.label}
+                  </button>
+                {/each}
+              </span>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="muted">
+        {isBasic
+          ? "The linters found no style advice."
+          : "Style advice from the linters appears here in Basic mode."}
+      </p>
+    {/if}
+  </article>
+
+  <article class="card">
+    <h3>Voice consistency</h3>
     {#if voice}
       <div class="voice-stats">
         <div class="voice-stat active">
@@ -136,13 +184,36 @@
     margin-top: 10px;
   }
 
+  .tone-start {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .secondary-button {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-output);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .secondary-button:hover {
+    border-color: var(--accent);
+  }
+
   .tone-pill {
     display: inline-flex;
     align-items: center;
     height: 22px;
     padding: 0 9px;
     border: 1px solid var(--border);
-    border-radius: 11px;
+    border-radius: 999px;
     background: var(--bg);
     color: var(--text);
     font-size: 12px;
@@ -262,9 +333,58 @@
     cursor: default;
   }
 
+  .advice-list {
+    margin: 10px 0 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .advice-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+  }
+
+  .advice-explanation {
+    flex: 1 1 auto;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text);
+  }
+
+  .advice-suggestions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .advice-suggestion {
+    height: 22px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg-output);
+    color: var(--text);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .advice-suggestion:hover {
+    border-color: var(--accent);
+  }
+
   button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
-    border-radius: 2px;
+    border-radius: 3px;
   }
 </style>

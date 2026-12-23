@@ -281,3 +281,21 @@ pub fn sse_delta(content: &str) -> String {
 pub fn sse_done() -> String {
     "data: [DONE]\n\n".to_owned()
 }
+
+/// An SSE frame carrying only a `finish_reason`.
+pub fn sse_finish(reason: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        serde_json::json!({ "choices": [{ "delta": {}, "finish_reason": reason }] })
+    )
+}
+
+/// An SSE frame carrying both a content delta and a `finish_reason`.
+pub fn sse_delta_finish(content: &str, reason: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        serde_json::json!({
+            "choices": [{ "delta": { "content": content }, "finish_reason": reason }]
+        })
+    )
+}

@@ -69,14 +69,21 @@ Triggered by Ctrl+Enter, the Proofread button, or (linters only) a 300 ms deboun
 
 1. Tokenise original and corrected text into words, whitespace and punctuation tokens. Run a word-level diff (the `similar` crate, Patience or Myers).
 2. Group adjacent changed tokens into **hunks**. Do not merge separate word changes just because only whitespace separates them (e.g. `laptpop anyways` → `laptop anyway` is two corrections). Split per word unless the combined change is one edit: one side is at most a single word/punctuation token (e.g. `I’d` → `I wouldn’t`), or a single linter diagnostic spans the multi-word change (e.g. `ryzen asi` → `Ryzen AI`).
-3. Each hunk becomes a `Correction { id, origStart, origEnd, orig, replacement, category, severity, explanation? }`.
+3. Each hunk becomes a `Correction { id, origStart, origEnd, orig, replacement, category, severity, explanation?, suggestions[], needsReview }`. `suggestions` carries the linter alternatives behind the hunk (empty for LLM-derived hunks) so a card can offer a different fix; `needsReview` marks cards the linter flagged without an applicable fix.
 4. Categorise: if the hunk overlaps a Harper/Vale diagnostic, take its category (Grammar, Spelling, Punctuation, Style); else classify by heuristic (only punctuation changed → Punctuation; case only → Capitalisation); else `Style`.
 5. Severity: Spelling/Grammar → Medium, Punctuation → Low, Style → Low; High only for Harper lints flagged as such or hunks that change meaning words in Comprehensive mode. Keep this a small lookup table in one file.
 6. Header shows `N corrections (+A/-R)`, where A and R are the added and removed word counts.
 
-**Stage D: explanation pass (Standard and Best, optional, non-blocking)**
+**Basic mode (no LLM): lint corrections**
 
-A second, short LLM call receives the list of hunks and returns JSON: a one-sentence summary of the changes (Kagi shows e.g. “A conditional construction ... are clarified.”) and an optional one-line reason per hunk. Render the corrections immediately without it and fill the text in when it arrives.
+Basic mode never calls the LLM; `build_lint_corrections` (in `diff.rs`) turns the Stage A diagnostics directly into `Correction` objects so the diff view, cards, accept/reject and Copy all behave the same as for LLM output:
+
+1. Diagnostics for spelling, grammar, punctuation and capitalisation with a concrete suggestion auto-apply its top suggestion.
+2. Style diagnostics (weak words, long sentences, etc.) are never auto-applied; they are listed in the Style tab with their suggestions.
+3. Diagnostics with no suggestion (or a spelling suggestion whose top fix is more than `MAX_SPELLING_EDIT_DISTANCE` characters from the flagged word) become cards marked **needs review** — no change to the text, message shown, still accept/rejectable. Any suggestions the linter did offer stay pickable on the card; picking one turns it into an applicable fix.
+4. Overlapping fixes keep one correction per span, preferring Harper over Vale regardless of which starts first; style advice never blocks a concrete fix. The kept corrections cover disjoint spans in document order, so rejecting all of them returns the original text byte-for-byte.
+
+**Stage D: explanation pass (Standard and Best, optional, non-blocking)** Basic mode has no explanation pass; the linter message stands in as the card reason.
 
 **Stage E: verification (Best only)**
 
@@ -90,9 +97,11 @@ See section 8. Local analysis is always computed in pure Rust. The Style tab and
 
 | Mode | Linters | LLM | Post-check | Intended model |
 | --- | --- | --- | --- | --- |
-| Basic | Harper + Vale | none | no | n/a |
+| Basic | Harper + Vale, applied as lint corrections | none | no | n/a |
 | Standard | Harper + Vale | fast model, grounding on | no | small/fast model |
 | Best | Harper + Vale | larger model, grounding on | yes (Stage E) | best installed model |
+
+Basic mode runs `basic_proofread` (Harper + Vale via `lint_text`, then `build_lint_corrections`): it never needs a configured model and works with no LLM server running. Corrections it produces follow the Stage C card/diff semantics, with style advice shown in the Style tab and unsuggested or doubtful diagnostics shown as "needs review" cards.
 
 Settings maps each mode to `{ provider, model, temperatureOverride? }`. Do not hardcode model names anywhere except the first-run defaults. First run MUST query `GET {base}/v1/models` and let the user pick from the list.
 
@@ -218,12 +227,29 @@ It runs without blocking the local statistics, which render immediately. Schema:
 
 `tone.label` MUST be one of `informal`, `neutral`, `formal`. `tone.description` MUST be one sentence explaining the tone and citing specific features from the text (words, phrasing, punctuation or sentence structure) as evidence. Active/passive percentages are computed locally (see below); the LLM only supplies the prose note.
 
-## 8. Local analysis (no LLM)
+**Repetition review pass** (Standard and Best only, on demand when the Repetition tab is opened, cached by text hash, temperature 0): sends all Medium/High repeated items with their sentences and returns strict JSON `{"items":[{"id":"string","verdict":"intentional|distracting","reason":"string"}]}`. The prompt defines intentional (serves rhetoric, rhythm, emphasis or structure, or is a necessary term with no natural substitute) and distracting (accidental, weakens clarity or could easily be varied), requires one entry per id, and must not contain sample text.
+
+## 8. Analysis
 
 **Repetition tab**
 
-- Repeated words: lowercase, strip stopwords, lemma-lite (strip common suffixes), flag words used 3+ times within the text. Severity is Low for 3–4 uses (always, regardless of text length), Medium for 5–7, High for 8+.
-- Repeated phrases: n-grams of 3–6 words, any repeated twice or more, longest-match wins (e.g. “when I was little”). Also report two-word proper names (such as a title) used twice or more, without flagging ordinary pairs like “of the”.
+Local rules (always run, Basic mode uses only these):
+
+- Repeated words: lowercase, normalise curly apostrophes (`’`, `‘`) to `'`, strip stopwords (including common contractions such as `it’s`, `I’m`, `don’t`, `she’s` and generic filler words such as `something`, `anything`, `thing`, `very`, `just`), lemma-lite (strip common suffixes), and flag words used 3+ times. Severity thresholds live in one place: Medium requires at least 5 uses **and** at least 1.0 use per 100 words; High requires at least 8 uses **and** at least 2.0 uses per 100 words; everything else is Low. Scaling by occurrences per 100 words keeps a few uses in a long text Low.
+- Proper names and titles (people, publications, places, etc.) are always Low regardless of count or rate. Detect them by consistent capitalisation away from sentence starts, ignoring sentence-initial capitals; case-insensitive grouping treats leading “The” as part of the name rather than a separate repeated word or phrase.
+- Repeated phrases: general n-grams of 3–6 words repeated twice or more, longest-match wins (e.g. “when I was little”), ordinary pairs like “of the” are not flagged. Proper names/titles of 2–6 words repeated twice or more are also reported and always Low; a leading “The” is stripped so “The Gadfly” and “Gadfly” merge into one canonical name and “The <name>” is never reported as a separate repeated phrase. A single-word proper phrase already covered by the repeated-word list is not duplicated.
+
+On-demand LLM review (Standard and Best only):
+
+- When the Repetition tab opens, send all Medium and High items (words and phrases) in one request at temperature 0, with the sentences each appears in. Low items and proper names/titles are never sent. The prompt must not include any sample text from `/samples`.
+- Request items carry `id` (`word:<term>` or `phrase:<term>`), `kind`, `term`, `count`, `severity` and `sentences`; the response must be strict JSON `{"items":[{"id":"string","verdict":"intentional|distracting","reason":"string"}]}`, one entry per supplied id. Intentional means the repetition serves rhetoric, rhythm, emphasis or structure, or is a necessary term with no natural substitute; distracting means it is accidental, weakens clarity or could easily be varied.
+- Intentional items drop one severity level (High → Medium, Medium → Low) and show an intentional tag plus the one-line reason. Distracting items keep their level and show the reason. Neither is hidden.
+- The tab badge counts only Medium/High items after adjustment.
+- The local list renders immediately and is never blocked by the review; the request is cached by text hash, cancelled when the input text changes (stale responses ignored), and any failure keeps the original local levels with a retry action.
+- One JSON parse/validation failure or missing/duplicate/unknown id rejects the whole response so no partial verdicts are applied.
+
+Other Repetition tab behaviour:
+
 - Clicking an item highlights all occurrences in the output pane.
 - A summary sentence at the top is optional; a static template is fine (“N repeated words and M repeated phrases found.”).
 
@@ -246,18 +272,19 @@ It runs without blocking the local statistics, which render immediately. Schema:
 
 ## 9. UI specification
 
-Dark theme by default, follow system theme. Layout is a two-pane split with a draggable divider and a circular collapse button on the divider.
+Dark theme by default, follow system theme. Native window decorations are disabled (`decorations: false`). Layout is a two-pane split with a draggable divider and a circular collapse button on the divider. The vertical divider runs the full height of the window. Each pane has its own header with the same background as the pane and no divider line underneath. Empty header space drags the window and double-clicking it maximises it (`data-tauri-drag-region`); buttons remain clickable. Window resizing and all keyboard shortcuts keep working, and headers wrap cleanly in a narrow window.
 
-**Top bar (left half)**
+**Left pane header**
 
+- Proofread button (and Stop while streaming).
 - Language selector (“English (UK)” with up/down chevron).
 - Icon buttons: Clear (✕, appears when text exists), Paste from clipboard, then a divider, then the Preset button (sliders icon with a star). The preset button shows a small dot or ✕ badge when a non-default preset is active.
 - Omit TTS, dictation and keyboard icons in v1.
 
-**Top bar (right half)**
+**Right pane header**
 
-- Left: the corrections summary with a pencil icon: “4 corrections (+4/−4)”.
-- Right: a segmented control **Basic | Standard | Best** with icons, the active segment highlighted.
+- Top row: the segmented control **Basic | Standard | Best**, active segment highlighted, the Settings button, and a Close button at the far right.
+- Second row, visible only when there is a result: the corrections summary with a pencil icon: “4 corrections (+4/−4)” on the left, and the **Diff | Clean** toggle on the right.
 
 **Preset popover** (anchored under the sliders button, scrollable)
 
@@ -278,7 +305,7 @@ Changes apply to the active preset immediately and mark it dirty. Re-run proofre
 
 **Right pane: output**
 
-- Shows the corrected text with the diff inline: removed text in red with strikethrough, added text in green. Toggle button: Diff / Clean.
+- Shows the corrected text with the diff inline: removed text in red with strikethrough, added text in green. The Diff / Clean toggle lives in the right pane header's second row.
 - Streaming state: plain text with a subtle cursor, then it swaps to the diff view when Stage C completes.
 - Bottom toolbar in its own row below the scrollable output (never overlapping the output text): Copy (copies the clean corrected text, with accepted/rejected state applied), and Export (save as .txt or .md). No TTS.
 - Clicking a hunk in the output selects the matching correction card, and vice versa. Each hunk shows an accept/reject popover.
@@ -289,7 +316,7 @@ Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, 
 
 - *Corrections*: summary box (info icon plus the Stage D sentence), then a toolbar with Accept all (green circle ✓), Reject all (red circle ✕), and a gear (settings: which categories to show) and a chevron (sort/filter). Then cards: category pill (Grammar / Spelling / Punctuation / Style), severity pill (Low / Medium / High), the change as `~~I'd~~ → I wouldn't`, a green ✓ button to accept and a ✕ to reject. Accepted cards dim and show an undo.
 - *Style*: Tone Analysis card (overall tone label plus description) and Voice Consistency card (Active %, Passive %, note).
-- *Repetition*: Repeated Words and Repeated Phrases lists with severity pills.
+- *Repetition*: Repeated Words and Repeated Phrases lists with severity pills; reviewed items also show an intentional/distracting tag and reason. The tab badge counts only Medium/High items after adjustment.
 - *Statistics*: cards as in section 8. Reading level and Complexity Score show the LLM assessment with a subtle loading indicator, or the local formula tagged “estimate” in Basic mode and on failure (with a retry on failure).
 
 **Footer/status bar**: Harper count, Vale count, active model, last latency (ms to first token and total), endpoint health dot.
@@ -301,7 +328,9 @@ Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, 
 - Each `Correction` has a state: `pending`, `accepted`, `rejected`.
 - The displayed output is computed as: original text with every `accepted` hunk replaced and every `pending` hunk replaced as well (matching Kagi, where the output shows the full corrected text), while `rejected` hunks keep the original. Reject all yields the original text; Accept all is the default.
 - Because all hunks reference offsets in the *original* text, never mutate offsets; rebuild the output string from the ordered hunk list on each state change. Add property tests: any combination of states yields valid text, and all-rejected equals the original.
-- Editing the input invalidates the corrections (grey them out, show “Text changed: re-run”) rather than trying to remap.
+- Editing the input invalidates the corrections (grey them out, show “Text changed: re-run”) rather than trying to remap. This stale behaviour applies to ordinary edits that leave some text in the input.
+- When the input is emptied — via the Clear button, select-all and Delete, or cut (whitespace-only counts as empty) — everything derived from it is reset: the output (corrections and their states, latency, warnings/errors), all analysis results and tab badges, repetition highlights, lint counts and notices, and error banners; the right pane returns to its empty state. Any running proofread or analysis is cancelled, and a late response is ignored so old results cannot reappear.
+- The reset keeps a small per-text stash of finished results. If an undo (or any edit) brings the input back to exactly the text a cleared run was produced from while the right pane is empty, that snapshot is restored in full — output, correction states, analysis, repetition highlights and latency. Restoring only fills an empty pane; otherwise the usual stale greying applies. Requests that were still in flight when the input was emptied are not restored (they show as idle so the user can retry), and switching modes drops the stash. Covered by `src/lib/derived.test.ts` (`pnpm test:unit`).
 
 ## 11. LLM client requirements
 
@@ -332,8 +361,9 @@ local-proofread/
          diff.rs, analysis/{repetition.rs,stats.rs,readability.rs,voice.rs}}
   src/
     lib/{stores, api.ts, types.ts}
-    components/{TopBar, PresetPopover, InputPane, OutputPane, DiffView,
-                CorrectionsTab, StyleTab, RepetitionTab, StatsTab, StatusBar}.svelte
+    components/{LeftHeader, RightHeader, PresetPopover, InputPane, OutputPane,
+                DiffView, CorrectionsTab, StyleTab, RepetitionTab, StatsTab,
+                StatusBar}.svelte
   tests/  fixtures/
 ```
 

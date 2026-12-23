@@ -21,6 +21,8 @@
     { slot: "best", label: "Best" },
   ];
 
+  let dialogEl = $state<HTMLDivElement | undefined>();
+  let previouslyFocused: HTMLElement | null = null;
   let nextKey = 0;
   const initial = app.settings;
 
@@ -122,10 +124,37 @@
   }
 
   onMount(() => {
+    previouslyFocused = document.activeElement as HTMLElement | null;
+    dialogEl?.focus();
     for (const provider of providers) {
       void loadModels(provider);
     }
+    return () => {
+      previouslyFocused?.focus();
+    };
   });
+
+  function trapTab(event: KeyboardEvent): void {
+    if (!dialogEl) {
+      return;
+    }
+    const focusable = dialogEl.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), select, input, textarea, [tabindex]:not([tabindex="-1"])',
+    );
+    if (focusable.length === 0) {
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey && (active === first || active === dialogEl)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
 
   const modeRows = $derived(
     modeSlots.map((entry) => ({
@@ -253,8 +282,8 @@
         saveError = `Add a base URL for “${id}”.`;
         return;
       }
-      if (!baseUrl.startsWith("http://")) {
-        saveError = `The base URL for “${id}” must start with http://.`;
+      if (!/^https?:\/\//.test(baseUrl)) {
+        saveError = `The base URL for “${id}” must start with http:// or https://.`;
         return;
       }
     }
@@ -297,10 +326,19 @@
     }
   }
 
+  function usesPlainHttp(url: string): boolean {
+    return /^http:\/\//i.test(url.trim()) &&
+      !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(url.trim());
+  }
+
   function onKeydown(event: KeyboardEvent): void {
     if (event.key === "Escape") {
       event.preventDefault();
       app.closeSettings();
+      return;
+    }
+    if (event.key === "Tab") {
+      trapTab(event);
     }
   }
 </script>
@@ -308,11 +346,36 @@
 <svelte:window onkeydown={onKeydown} />
 
 <div class="backdrop" role="presentation">
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+  <div
+    class="dialog"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="settings-title"
+    tabindex="-1"
+    bind:this={dialogEl}
+  >
     <header class="dialog-header">
       <h2 id="settings-title">Settings</h2>
-      <button type="button" class="close" onclick={() => app.closeSettings()} aria-label="Close settings">
-        ✕
+      <button
+        type="button"
+        class="close"
+        onclick={() => app.closeSettings()}
+        aria-label="Close settings"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          width="16"
+          height="16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.75"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M6 6l12 12" />
+          <path d="M18 6L6 18" />
+        </svg>
       </button>
     </header>
 
@@ -368,6 +431,11 @@
                 onblur={() => refreshForCurrentProvider(provider)}
               />
             </label>
+            {#if usesPlainHttp(provider.baseUrl)}
+              <p class="field-note span-note">
+                Plain HTTP sends your text to that host unencrypted. Prefer https:// or a localhost address.
+              </p>
+            {/if}
             <button
               type="button"
               class="ghost remove"
@@ -428,7 +496,13 @@
               </div>
             </label>
             {#if row.state?.status === "error"}
-              <p class="field-note error-note">Couldn't load models: {row.state.error}</p>
+              <div class="field-note error-note">
+                <span>Couldn't load models. Check the base URL and try refreshing.</span>
+                <details class="error-details">
+                  <summary>Details</summary>
+                  <span>{row.state.error}</span>
+                </details>
+              </div>
             {:else if row.state?.status === "ready" && row.state.models.length === 0}
               <p class="field-note">The server returned no models.</p>
             {:else if !row.provider}
@@ -436,6 +510,20 @@
             {/if}
           </div>
         {/each}
+      </section>
+
+      <section class="section">
+        <h3>Keyboard shortcuts</h3>
+        <div class="shortcuts">
+          <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Enter</kbd><span>Proofread</span></div>
+          <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd><span>Paste and proofread</span></div>
+          <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd><span>Copy corrected text</span></div>
+          <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>,</kbd><span>Open settings</span></div>
+          <div class="shortcut"><kbd>Alt</kbd>+<kbd>1</kbd><span>Basic mode</span></div>
+          <div class="shortcut"><kbd>Alt</kbd>+<kbd>2</kbd><span>Standard mode</span></div>
+          <div class="shortcut"><kbd>Alt</kbd>+<kbd>3</kbd><span>Best mode</span></div>
+          <div class="shortcut"><kbd>Esc</kbd><span>Close popovers and dialogs</span></div>
+        </div>
       </section>
 
       <section class="section">
@@ -491,6 +579,10 @@
     box-shadow: 0 18px 48px rgba(0, 0, 0, 0.4);
   }
 
+  .dialog:focus {
+    outline: none;
+  }
+
   .dialog-header,
   .dialog-footer {
     display: flex;
@@ -535,8 +627,6 @@
     font-size: 13px;
     font-weight: 600;
     color: var(--text-muted);
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
   }
 
   .provider {
@@ -612,8 +702,52 @@
     color: var(--text-muted);
   }
 
+  .field-note.span-note {
+    grid-column: 1 / -1;
+  }
+
   .error-note {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
     color: var(--danger);
+  }
+
+  .error-details summary {
+    cursor: pointer;
+    color: var(--text-muted);
+  }
+
+  .error-details span {
+    white-space: pre-wrap;
+    color: var(--text-muted);
+  }
+
+  .shortcuts {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 6px 16px;
+  }
+
+  .shortcut {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  kbd {
+    display: inline-block;
+    padding: 1px 5px;
+    border: 1px solid var(--border);
+    border-bottom-width: 2px;
+    border-radius: 3px;
+    background: var(--bg-raised);
+    color: var(--text);
+    font: inherit;
+    font-size: 11px;
+    line-height: 1.4;
   }
 
   .save-error {
@@ -660,7 +794,7 @@
     border-radius: 6px;
     border: 1px solid var(--accent);
     background: var(--accent);
-    color: #0b1220;
+    color: var(--on-accent);
     font: inherit;
     font-size: 13px;
     font-weight: 600;
@@ -698,12 +832,16 @@
   }
 
   .close {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
     border: none;
     background: none;
     color: var(--text-muted);
-    font-size: 15px;
+    border-radius: 6px;
     cursor: pointer;
-    padding: 2px 4px;
+    padding: 0;
   }
 
   .close:hover {

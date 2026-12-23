@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { normalizeWord } from "$lib/analysis";
+  import { hashText, normalizeWord } from "$lib/analysis";
   import { app } from "$lib/stores/app.svelte";
   import type {
     Occurrence,
     RepeatedPhrase,
     RepeatedWord,
     RepetitionSeverity,
+    RepetitionVerdict,
   } from "$lib/types";
 
   const SEVERITY_LABELS: Record<RepetitionSeverity, string> = {
@@ -14,10 +15,30 @@
     high: "High",
   };
 
-  const repetition = $derived(app.analysis?.repetition ?? null);
+  const VERDICT_LABELS: Record<RepetitionVerdict, string> = {
+    intentional: "Intentional",
+    distracting: "Distracting",
+  };
+
+  const repetition = $derived(app.displayedRepetition);
   const words = $derived<RepeatedWord[]>(repetition?.words ?? []);
   const phrases = $derived<RepeatedPhrase[]>(repetition?.phrases ?? []);
   const total = $derived(words.length + phrases.length);
+  const reviewKey = $derived(
+    app.output.status === "done" ? hashText(app.output.text) : null,
+  );
+  const reviewing = $derived(
+    app.settings?.activeMode !== "basic" &&
+      app.repetitionState.status === "loading" &&
+      app.repetitionState.key === reviewKey,
+  );
+  const reviewError = $derived(
+    app.settings?.activeMode !== "basic" &&
+      app.repetitionState.status === "error" &&
+      app.repetitionState.key === reviewKey
+      ? app.repetitionState.error
+      : null,
+  );
 
   const summary = $derived.by(() => {
     if (!repetition) {
@@ -93,12 +114,27 @@
     {/if}
   {:else}
     <p class="summary" aria-live="polite">{summary}</p>
+    {#if reviewing}
+      <p class="muted" role="status">Reviewing repetition with the model…</p>
+    {:else if reviewError}
+      <div class="error-line" role="alert">
+        <span>{reviewError}</span>
+        <button
+          type="button"
+          class="link-button"
+          disabled={app.correctionsStale}
+          onclick={() => app.retryRepetitionAnalysis()}
+        >
+          Retry
+        </button>
+      </div>
+    {/if}
     {#if total > 0}
       <p class="hint">Select an item to highlight its occurrences in the output.</p>
     {/if}
 
     <section class="list-section" aria-label="Repeated words">
-      <h3>Repeated Words</h3>
+      <h3>Repeated words</h3>
       {#if words.length === 0}
         <p class="empty">None found.</p>
       {:else}
@@ -111,10 +147,24 @@
               title={`${item.count} occurrences`}
               onclick={() => selectWord(item)}
             >
-              <span class="rep-text">{displayText(item.word, item.occurrences)}</span>
+              <span class="rep-main">
+                <span class="rep-text">{displayText(item.word, item.occurrences)}</span>
+                {#if item.reason}
+                  <span class="rep-reason">{item.reason}</span>
+                {/if}
+              </span>
               <span class="rep-meta">
+                {#if item.verdict}
+                  <span
+                    class="pill verdict-{item.verdict}"
+                    title={`${VERDICT_LABELS[item.verdict]} repetition`}
+                  >{VERDICT_LABELS[item.verdict]}</span>
+                {/if}
                 <span class="rep-count">×{item.count}</span>
-                <span class="pill sev-{item.severity}">{SEVERITY_LABELS[item.severity]}</span>
+                <span
+                  class="pill sev-{item.severity}"
+                  title={`${SEVERITY_LABELS[item.severity]} repetition severity`}
+                >{SEVERITY_LABELS[item.severity]}</span>
               </span>
             </button>
           {/each}
@@ -123,7 +173,7 @@
     </section>
 
     <section class="list-section" aria-label="Repeated phrases">
-      <h3>Repeated Phrases</h3>
+      <h3>Repeated phrases</h3>
       {#if phrases.length === 0}
         <p class="empty">None found.</p>
       {:else}
@@ -136,16 +186,35 @@
               title={`${item.count} occurrences`}
               onclick={() => selectPhrase(item)}
             >
-              <span class="rep-text">{displayText(item.phrase, item.occurrences)}</span>
+              <span class="rep-main">
+                <span class="rep-text">{displayText(item.phrase, item.occurrences)}</span>
+                {#if item.reason}
+                  <span class="rep-reason">{item.reason}</span>
+                {/if}
+              </span>
               <span class="rep-meta">
+                {#if item.verdict}
+                  <span
+                    class="pill verdict-{item.verdict}"
+                    title={`${VERDICT_LABELS[item.verdict]} repetition`}
+                  >{VERDICT_LABELS[item.verdict]}</span>
+                {/if}
                 <span class="rep-count">×{item.count}</span>
-                <span class="pill sev-{item.severity}">{SEVERITY_LABELS[item.severity]}</span>
+                <span
+                  class="pill sev-{item.severity}"
+                  title={`${SEVERITY_LABELS[item.severity]} repetition severity`}
+                >{SEVERITY_LABELS[item.severity]}</span>
               </span>
             </button>
           {/each}
         </div>
       {/if}
     </section>
+    {#if total > 0}
+      <p class="hint">
+        Severity depends on how often an item repeats: Low, Medium or High.
+      </p>
+    {/if}
   {/if}
 </div>
 
@@ -216,7 +285,6 @@
     width: 100%;
     padding: 8px 10px;
     border: 1px solid var(--border);
-    border-left: 3px solid transparent;
     border-radius: 6px;
     background: var(--bg-output);
     color: var(--text);
@@ -230,8 +298,14 @@
 
   .rep-item.selected {
     border-color: var(--accent);
-    border-left-color: var(--accent);
     background: var(--selection);
+  }
+
+  .rep-main {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
   }
 
   .rep-text {
@@ -240,6 +314,13 @@
     line-height: 1.45;
     text-align: left;
     overflow-wrap: anywhere;
+  }
+
+  .rep-reason {
+    font-size: 12px;
+    line-height: 1.4;
+    text-align: left;
+    color: var(--text-muted);
   }
 
   .rep-meta {
@@ -260,7 +341,7 @@
     align-items: center;
     height: 19px;
     padding: 0 6px;
-    border-radius: 9px;
+    border-radius: 999px;
     border: 1px solid var(--border);
     background: var(--bg);
     color: var(--text-muted);
@@ -275,6 +356,14 @@
 
   .pill.sev-high {
     color: var(--diff-del);
+  }
+
+  .pill.verdict-intentional {
+    color: var(--diff-add);
+  }
+
+  .pill.verdict-distracting {
+    color: var(--lint-grammar);
   }
 
   .error-line {
@@ -304,6 +393,6 @@
   button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
-    border-radius: 4px;
+    border-radius: 3px;
   }
 </style>

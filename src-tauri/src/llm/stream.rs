@@ -90,6 +90,13 @@ impl SseParser {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatChunk {
     Delta(String),
+    /// A delta that also carried a `finish_reason` in the same SSE event.
+    DeltaWithFinish {
+        content: String,
+        finish_reason: String,
+    },
+    /// A `finish_reason` with no content delta.
+    Finish(String),
     Done,
     Error(String),
     Ignore,
@@ -109,6 +116,8 @@ struct StreamChoice {
     delta: Option<StreamMessage>,
     #[serde(default)]
     message: Option<StreamMessage>,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,14 +160,24 @@ pub fn parse_chat_chunk(data: &str) -> Result<ChatChunk, String> {
     let Some(choice) = response.choices.into_iter().next() else {
         return Ok(ChatChunk::Ignore);
     };
+    let finish_reason = choice
+        .finish_reason
+        .map(|reason| reason.trim().to_owned())
+        .filter(|reason| !reason.is_empty());
     let content = choice
         .delta
         .and_then(|delta| delta.content)
-        .or_else(|| choice.message.and_then(|message| message.content));
+        .or_else(|| choice.message.and_then(|message| message.content))
+        .filter(|content| !content.is_empty());
 
-    Ok(match content {
-        Some(content) if !content.is_empty() => ChatChunk::Delta(content),
-        _ => ChatChunk::Ignore,
+    Ok(match (content, finish_reason) {
+        (Some(content), Some(finish_reason)) => ChatChunk::DeltaWithFinish {
+            content,
+            finish_reason,
+        },
+        (Some(content), None) => ChatChunk::Delta(content),
+        (None, Some(finish_reason)) => ChatChunk::Finish(finish_reason),
+        (None, None) => ChatChunk::Ignore,
     })
 }
 
@@ -392,8 +411,25 @@ mod tests {
             ChatChunk::Delta("Hi".to_owned())
         );
         assert_eq!(
-            parse_chat_chunk(r#"{"choices":[{"delta":{"role":"assistant"}}]}"#).unwrap(),
+            parse_chat_chunk(
+                r#"{"choices":[{"delta":{"role":"assistant"},"finish_reason":null}]}"#
+            )
+            .unwrap(),
             ChatChunk::Ignore
+        );
+        assert_eq!(
+            parse_chat_chunk(r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#).unwrap(),
+            ChatChunk::Finish("length".to_owned())
+        );
+        assert_eq!(
+            parse_chat_chunk(
+                r#"{"choices":[{"delta":{"content":"cut"},"finish_reason":"length"}]}"#
+            )
+            .unwrap(),
+            ChatChunk::DeltaWithFinish {
+                content: "cut".to_owned(),
+                finish_reason: "length".to_owned(),
+            }
         );
         assert_eq!(parse_chat_chunk("[DONE]").unwrap(), ChatChunk::Done);
         assert_eq!(

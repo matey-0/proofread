@@ -28,55 +28,86 @@
         return `Endpoint health unknown${suffix} — click to recheck`;
     }
   });
+  const healthLabel = $derived.by(() => {
+    if (app.settings?.activeMode === "basic") {
+      return "Unused";
+    }
+    if (!app.activeProvider) {
+      return "None";
+    }
+    switch (app.endpointHealth) {
+      case "ok":
+        return "Up";
+      case "checking":
+        return "Checking…";
+      case "error":
+        return "Down";
+      default:
+        return "Unknown";
+    }
+  });
 </script>
 
 <footer class="status-bar" aria-label="Status">
-  <span class="item">
-    <span class="label">Harper</span>
-    <span class="count">{app.harperCount}</span>
-  </span>
-  <span class="item">
-    <span class="label">Vale</span>
-    <span class="count">{app.valeCount}</span>
-  </span>
-  <span class="item">
-    <span class="label">Model</span>
-    <span class="value">{modelLabel}</span>
-  </span>
-  {#if app.output.status === "done" && app.output.firstTokenMs !== null && app.output.totalMs !== null}
+  <div class="status-group">
     <span class="item">
-      <span class="label">Latency</span>
-      <span class="count">{app.output.firstTokenMs} ms first · {app.output.totalMs} ms total</span>
+      <span class="label">Harper</span>
+      <span class="count">{app.harperCount}</span>
     </span>
-  {/if}
-  <button
-    type="button"
-    class="item health-item"
-    onclick={() => void app.checkEndpointHealth()}
-    title={healthTitle}
-  >
-    <span class="label">Endpoint</span>
-    <span
-      class="health-dot {app.endpointHealth}"
-      role="img"
-      aria-label={healthTitle}
-    ></span>
-  </button>
+    <span class="item">
+      <span class="label">Vale</span>
+      <span class="count">{app.valeCount}</span>
+    </span>
+    <span class="item">
+      <span class="label">Model</span>
+      <span class="value">{modelLabel}</span>
+    </span>
+    {#if app.output.status === "done" && app.output.firstTokenMs !== null && app.output.totalMs !== null}
+      <span class="item">
+        <span class="label">Latency</span>
+        <span class="count">{app.output.firstTokenMs} ms first · {app.output.totalMs} ms total</span>
+      </span>
+    {/if}
+  </div>
+  <div class="status-group status-end">
+    <button
+      type="button"
+      class="item health-item"
+      onclick={() => void app.checkEndpointHealth()}
+      title={healthTitle}
+    >
+      <span class="label">Endpoint</span>
+      <span class="health-dot {app.endpointHealth}" aria-hidden="true"></span>
+      <span class="health-label" role="status">{healthLabel}</span>
+    </button>
+  </div>
 </footer>
 
 <style>
   .status-bar {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     align-items: center;
-    gap: 18px;
+    column-gap: 16px;
     height: 28px;
     padding: 0 16px;
     border-top: 1px solid var(--border);
     background: var(--bg);
     color: var(--text-muted);
     font-size: 12px;
-    flex-shrink: 0;
     overflow: hidden;
+  }
+
+  .status-group {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .status-end {
+    justify-content: flex-end;
   }
 
   .item {
@@ -99,13 +130,17 @@
   }
 
   .health-item {
-    margin-left: auto;
+    align-items: center;
     border: none;
     padding: 0;
     background: transparent;
     color: inherit;
     font: inherit;
     cursor: pointer;
+  }
+
+  .health-label {
+    color: var(--text-muted);
   }
 
   .health-item:hover .label {

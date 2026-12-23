@@ -3,8 +3,10 @@
 //! Each preset field maps to one sentence. `tests` below hold full prompt
 //! snapshots; changing any prompt text requires updating those snapshots.
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::analysis::repetition::RepetitionReviewItem;
 use crate::analysis::voice::VoiceStats;
 use crate::diff::Correction;
 use crate::lint::{Category, Diagnostic};
@@ -228,6 +230,69 @@ pub fn readability_response_schema() -> Value {
                 "minimum": 0,
                 "maximum": 100,
                 "description": "Complexity score from 0 to 100."
+            }
+        }
+    })
+}
+
+/// System prompt for the on-demand Repetition tab review pass.
+pub const REPETITION_SYSTEM_PROMPT: &str = "\
+You are a repetition analyst reviewing repeated words and phrases flagged by a rule-based checker.
+You receive JSON listing each repeated item with its id, kind, term, count, severity and the sentences where it appears.
+Decide for each item whether the repetition is intentional or distracting.
+Intentional means the repetition serves rhetoric, rhythm, emphasis or structure, or is a necessary term with no natural substitute.
+Distracting means the repetition is accidental, weakens clarity or could easily be varied.
+Return ONLY a JSON object with this exact shape:
+{\"items\":[{\"id\":\"string\",\"verdict\":\"intentional|distracting\",\"reason\":\"string\"}]}
+verdict must be exactly intentional or distracting.
+reason is one concise sentence explaining the verdict.
+Include exactly one entry for every id supplied by the user, using the exact id strings.
+Do not rewrite the text. Do not add markdown fences or commentary.";
+
+pub fn build_repetition_system_prompt() -> String {
+    REPETITION_SYSTEM_PROMPT.to_owned()
+}
+
+/// User message for the Repetition pass: JSON listing the repeated items and
+/// the sentences each appears in.
+pub fn build_repetition_user_message(items: &[RepetitionReviewItem]) -> String {
+    #[derive(Serialize)]
+    struct ReviewRequest<'a> {
+        items: &'a [RepetitionReviewItem],
+    }
+    serde_json::to_string(&ReviewRequest { items })
+        .unwrap_or_else(|_| "{\"items\":[]}".to_owned())
+}
+
+/// JSON schema for the Repetition review `response_format`.
+pub fn repetition_response_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "verdict", "reason"],
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "description": "The exact item id supplied by the user."
+                        },
+                        "verdict": {
+                            "type": "string",
+                            "enum": ["intentional", "distracting"],
+                            "description": "Whether the repetition is intentional or distracting."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "One concise sentence explaining the verdict."
+                        }
+                    }
+                }
             }
         }
     })
@@ -883,6 +948,8 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 category: Category::Grammar,
                 severity: CorrectionSeverity::Medium,
                 explanation: None,
+                suggestions: Vec::new(),
+                needs_review: false,
             },
             Correction {
                 id: "c2".to_owned(),
@@ -893,6 +960,8 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 category: Category::Punctuation,
                 severity: CorrectionSeverity::Low,
                 explanation: None,
+                suggestions: Vec::new(),
+                needs_review: false,
             },
         ];
         let expected = "\
@@ -905,6 +974,94 @@ Hunks to explain:
             build_explanation_user_message(&[]),
             "Hunks to explain:\n(none)\n"
         );
+    }
+
+    #[test]
+    fn repetition_prompt_snapshot_defines_verdicts_and_criteria() {
+        let prompt = build_repetition_system_prompt();
+        let expected = "\
+You are a repetition analyst reviewing repeated words and phrases flagged by a rule-based checker.
+You receive JSON listing each repeated item with its id, kind, term, count, severity and the sentences where it appears.
+Decide for each item whether the repetition is intentional or distracting.
+Intentional means the repetition serves rhetoric, rhythm, emphasis or structure, or is a necessary term with no natural substitute.
+Distracting means the repetition is accidental, weakens clarity or could easily be varied.
+Return ONLY a JSON object with this exact shape:
+{\"items\":[{\"id\":\"string\",\"verdict\":\"intentional|distracting\",\"reason\":\"string\"}]}
+verdict must be exactly intentional or distracting.
+reason is one concise sentence explaining the verdict.
+Include exactly one entry for every id supplied by the user, using the exact id strings.
+Do not rewrite the text. Do not add markdown fences or commentary.";
+        assert_eq!(prompt, expected);
+    }
+
+    #[test]
+    fn repetition_prompt_contains_no_sample_text() {
+        let prompt = build_repetition_system_prompt();
+        for sample_text in [
+            "My dog is called Pip",
+            "Rain fell all day",
+            "Bees are busy insects",
+            "riverrun",
+            "Lolita",
+            "The Gadfly",
+            "When I was a child",
+            "when I was little",
+            "The Spoon Murders",
+        ] {
+            assert!(!prompt.contains(sample_text), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn repetition_user_message_is_json_with_items_and_sentences() {
+        let items = vec![
+            RepetitionReviewItem {
+                id: "word:echo".to_owned(),
+                kind: "word".to_owned(),
+                term: "echo".to_owned(),
+                count: 8,
+                severity: crate::analysis::repetition::RepetitionSeverity::High,
+                sentences: vec!["Echo one.".to_owned(), "Echo two.".to_owned()],
+            },
+            RepetitionReviewItem {
+                id: "phrase:quiet river".to_owned(),
+                kind: "phrase".to_owned(),
+                term: "quiet river".to_owned(),
+                count: 6,
+                severity: crate::analysis::repetition::RepetitionSeverity::Medium,
+                sentences: vec!["The quiet river runs.".to_owned()],
+            },
+        ];
+        let message = build_repetition_user_message(&items);
+        let expected = concat!(
+            "{\"items\":[",
+            "{\"id\":\"word:echo\",\"kind\":\"word\",\"term\":\"echo\",\"count\":8,\"severity\":\"high\",\"sentences\":[\"Echo one.\",\"Echo two.\"]},",
+            "{\"id\":\"phrase:quiet river\",\"kind\":\"phrase\",\"term\":\"quiet river\",\"count\":6,\"severity\":\"medium\",\"sentences\":[\"The quiet river runs.\"]}",
+            "]}"
+        );
+        assert_eq!(message, expected);
+        assert_eq!(
+            build_repetition_user_message(&[]),
+            "{\"items\":[]}"
+        );
+    }
+
+    #[test]
+    fn repetition_schema_is_closed_and_requires_every_item_field() {
+        let schema = repetition_response_schema();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["required"], json!(["items"]));
+        let item = &schema["properties"]["items"]["items"];
+        assert_eq!(item["type"], "object");
+        assert_eq!(item["additionalProperties"], false);
+        assert_eq!(item["required"], json!(["id", "verdict", "reason"]));
+        assert_eq!(
+            item["properties"]["verdict"]["enum"],
+            json!(["intentional", "distracting"])
+        );
+        assert_eq!(item["properties"]["id"]["type"], "string");
+        assert_eq!(item["properties"]["reason"]["type"], "string");
     }
 
     #[test]

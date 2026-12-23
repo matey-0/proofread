@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -116,30 +117,46 @@ fn should_merge(previous: &str, next: &str, quote_balance: i32) -> bool {
     quote_balance != 0
 }
 
+/// Split text into sentence byte ranges using unicode-segmentation's UAX #29
+/// sentence boundaries, then merge boundary exceptions (abbreviations, decimals,
+/// ellipses and open quoted speech).
+pub(crate) fn sentence_spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut open_quotes = 0i32;
+    let mut offset = 0;
+
+    for segment in text.split_sentence_bounds() {
+        let segment_start = offset;
+        let segment_end = segment_start + segment.len();
+        offset = segment_end;
+        if segment.trim().is_empty() {
+            continue;
+        }
+        let trimmed_start = segment_start + segment.len() - segment.trim_start().len();
+        let trimmed_end = segment_start + segment.trim_end().len();
+        let next = &text[trimmed_start..trimmed_end];
+        if let Some(last) = spans.last_mut() {
+            let previous = &text[last.start..last.end];
+            if should_merge(previous, next, open_quotes) {
+                let merged_start = last.start;
+                *last = merged_start..trimmed_end;
+                open_quotes = apply_quotes(open_quotes, next);
+                continue;
+            }
+        }
+        open_quotes = apply_quotes(0, next);
+        spans.push(trimmed_start..trimmed_end);
+    }
+    spans
+}
+
 /// Split text into sentences using unicode-segmentation's UAX #29 sentence
 /// boundaries, then merge boundary exceptions (abbreviations, decimals,
 /// ellipses and open quoted speech).
 pub fn split_sentences(text: &str) -> Vec<String> {
-    let mut sentences: Vec<String> = Vec::new();
-    let mut open_quotes = 0i32;
-    for segment in text.split_sentence_bounds() {
-        let segment = segment.trim();
-        if segment.is_empty() {
-            continue;
-        }
-        if let Some(last) = sentences.last_mut()
-            && should_merge(last, segment, open_quotes)
-        {
-            last.push(' ');
-            last.push_str(segment);
-            open_quotes = apply_quotes(open_quotes, segment);
-            continue;
-        }
-        open_quotes = apply_quotes(0, segment);
-        sentences.push(segment.to_owned());
-    }
-    sentences
+    sentence_spans(text)
         .into_iter()
+        .map(|range| text[range].trim().to_owned())
         .filter(|sentence| sentence.chars().any(char::is_alphanumeric))
         .collect()
 }

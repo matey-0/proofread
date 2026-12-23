@@ -46,6 +46,20 @@ impl ChunkedText {
         debug_assert_eq!(corrected.len(), self.chunks.len());
         self.join_so_far(corrected, "")
     }
+
+    /// UTF-16 ranges of each chunk's text in the original input, matching the
+    /// offsets used by diagnostics and the UI. Leading and separator
+    /// whitespace are excluded.
+    pub fn chunk_utf16_ranges(&self) -> Vec<(usize, usize)> {
+        let mut cursor = self.leading.encode_utf16().count();
+        let mut ranges = Vec::with_capacity(self.chunks.len());
+        for chunk in &self.chunks {
+            let length = chunk.text.encode_utf16().count();
+            ranges.push((cursor, cursor + length));
+            cursor += length + chunk.separator_after.encode_utf16().count();
+        }
+        ranges
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -139,10 +153,7 @@ fn newline_count(ws: &str) -> usize {
 
 fn ends_sentence(text: &str) -> bool {
     let trimmed = text.trim_end_matches(|ch: char| {
-        matches!(
-            ch,
-            '"' | '\'' | '”' | '’' | ')' | ']' | '}' | '»' | '*'
-        )
+        matches!(ch, '"' | '\'' | '”' | '’' | ')' | ']' | '}' | '»' | '*')
     });
     trimmed.ends_with(['.', '!', '?', '…'])
 }
@@ -281,27 +292,41 @@ mod tests {
             paragraph(250, "c"),
             paragraph(250, "d"),
         ];
-        let separators = ["\r\n\r\n  ", "\n\n\n", "\n \n"];
-        let mut text = String::from("lead\n");
+        let separators = ["\r\n\r\n  ", "\n\n\n", "\n \n", "\r\n  "];
+        let mut text = String::from("  \r\n");
         for (index, paragraph) in paragraphs.iter().enumerate() {
             text.push_str(paragraph);
             if let Some(separator) = separators.get(index) {
                 text.push_str(separator);
             }
         }
-        text.push_str("tail  ");
 
         let chunked = split_text_with_target(&text, 600);
-        assert_eq!(chunked.leading, "lead\n");
+        assert_eq!(chunked.leading, "  \r\n");
         // 250 + 250 = 500 fits; adding the third would be 750.
         assert_eq!(chunked.chunks.len(), 2);
         assert_eq!(chunked.chunks[0].text.split_whitespace().count(), 500);
         assert_eq!(chunked.chunks[1].text.split_whitespace().count(), 500);
         assert_eq!(chunked.chunks[0].separator_after, "\n\n\n");
-        assert_eq!(chunked.chunks[1].separator_after, "tail  ");
+        assert_eq!(chunked.chunks[1].separator_after, "\r\n  ");
         assert!(chunked.chunks[0].text.starts_with("astart "));
         assert!(chunked.chunks[1].text.starts_with("cstart "));
         assert_eq!(reconstitute(&chunked), text);
+    }
+
+    #[test]
+    fn chunk_utf16_ranges_match_original_text() {
+        let text = "  😀 one\n\ntwo\n";
+        let chunked = split_text_with_target(text, 2);
+        assert_eq!(chunked.chunks.len(), 2);
+        assert_eq!(chunked.chunk_utf16_ranges(), vec![(2, 8), (10, 13)]);
+        let units: Vec<u16> = text.encode_utf16().collect();
+        for (index, (start, end)) in chunked.chunk_utf16_ranges().into_iter().enumerate() {
+            assert_eq!(
+                String::from_utf16(&units[start..end]).unwrap(),
+                chunked.chunks[index].text
+            );
+        }
     }
 
     #[test]
@@ -337,9 +362,18 @@ mod tests {
         assert!(chunked.chunks.len() > 2);
         assert_eq!(reconstitute(&chunked), text);
         for chunk in &chunked.chunks[..chunked.chunks.len() - 1] {
-            assert!(chunk.text.split_whitespace().count() <= 50, "{}", chunk.text);
+            assert!(
+                chunk.text.split_whitespace().count() <= 50,
+                "{}",
+                chunk.text
+            );
         }
-        assert!(chunked.chunks.iter().all(|chunk| !chunk.text.contains('\n')));
+        assert!(
+            chunked
+                .chunks
+                .iter()
+                .all(|chunk| !chunk.text.contains('\n'))
+        );
 
         let no_sentence_punctuation = std::iter::repeat_n("word", 130)
             .collect::<Vec<_>>()
@@ -347,16 +381,22 @@ mod tests {
         let words_only = split_text_with_target(&no_sentence_punctuation, 50);
         assert_eq!(words_only.chunks.len(), 3);
         assert_eq!(reconstitute(&words_only), no_sentence_punctuation);
-        assert!(words_only.chunks.iter().all(|chunk| chunk.text.split_whitespace().count() <= 50));
+        assert!(
+            words_only
+                .chunks
+                .iter()
+                .all(|chunk| chunk.text.split_whitespace().count() <= 50)
+        );
     }
 
     #[test]
     fn single_huge_word_stays_in_one_chunk() {
         let word = "x".repeat(2000);
         let text = format!("{word}\n\nnext");
-        let chunked = split_text_with_target(&text, 10);
+        let chunked = split_text_with_target(&text, 1);
         assert_eq!(chunked.chunks.len(), 2);
         assert_eq!(chunked.chunks[0].text, word);
+        assert_eq!(chunked.chunks[0].separator_after, "\n\n");
         assert_eq!(chunked.chunks[1].text, "next");
         assert_eq!(reconstitute(&chunked), text);
     }

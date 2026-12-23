@@ -120,7 +120,7 @@
       marginRight: "6px",
       backgroundColor: "var(--bg)",
       color: "var(--text)",
-      borderRadius: "4px",
+      borderRadius: "5px",
       cursor: "pointer",
       whiteSpace: "normal",
       textAlign: "left",
@@ -247,8 +247,11 @@
         return;
       }
       console.error("Lint failed", error);
-      const message = error instanceof Error ? error.message : String(error);
-      app.setLintResult(0, 0, `Linters couldn't run: ${message}`);
+      app.setLintResult(
+        0,
+        0,
+        "Linters couldn't run. Check the settings and try again.",
+      );
     }
   }
 

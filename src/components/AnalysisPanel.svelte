@@ -19,9 +19,19 @@
   let stripEl: HTMLDivElement | undefined = $state();
   let overflowWrapEl: HTMLDivElement | undefined = $state();
 
+  const repetitionReviewCount = $derived(
+    (app.displayedRepetition?.words.filter(
+      (item) => item.severity !== "low",
+    ).length ?? 0) +
+      (app.displayedRepetition?.phrases.filter(
+        (item) => item.severity !== "low",
+      ).length ?? 0),
+  );
+
   // Badges summarise what each tab holds: corrections to review, available
   // style cards (voice consistency plus the on-demand tone analysis),
-  // repeated words/phrases and the four primary statistics cards.
+  // Medium/High repeated items after any LLM review and the four primary
+  // statistics cards.
   const tabs = $derived<TabInfo[]>([
     {
       id: "corrections",
@@ -32,16 +42,16 @@
     {
       id: "style",
       label: "Style",
-      count: (app.analysis ? 1 : 0) + (app.styleState.status === "done" ? 1 : 0),
+      count:
+        (app.analysis ? 1 : 0) +
+        (app.styleState.status === "done" ? 1 : 0) +
+        app.styleAdvice.length,
       title: "Style",
     },
     {
       id: "repetition",
       label: "Repetition",
-      count: app.analysis
-        ? app.analysis.repetition.words.length +
-          app.analysis.repetition.phrases.length
-        : 0,
+      count: repetitionReviewCount,
       title: "Repetition",
     },
     {
@@ -152,7 +162,7 @@
                 height="14"
                 fill="none"
                 stroke="currentColor"
-                stroke-width="1.6"
+                stroke-width="1.75"
                 stroke-linecap="round"
                 stroke-linejoin="round"
                 aria-hidden="true"
@@ -193,7 +203,7 @@
             height="14"
             fill="none"
             stroke="currentColor"
-            stroke-width="1.6"
+            stroke-width="1.75"
             stroke-linecap="round"
             stroke-linejoin="round"
             class={collapsed ? "chevron collapsed" : "chevron"}
@@ -290,7 +300,7 @@
     min-width: 18px;
     height: 16px;
     padding: 0 5px;
-    border-radius: 8px;
+    border-radius: 999px;
     background: var(--bg);
     color: var(--text-muted);
     font-size: 11px;
@@ -315,7 +325,7 @@
     width: 26px;
     height: 26px;
     border: none;
-    border-radius: 5px;
+    border-radius: 6px;
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
@@ -363,7 +373,7 @@
     height: 28px;
     padding: 0 8px;
     border: none;
-    border-radius: 4px;
+    border-radius: 5px;
     background: transparent;
     color: var(--text-muted);
     font: inherit;
@@ -389,6 +399,6 @@
   button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
-    border-radius: 4px;
+    border-radius: 3px;
   }
 </style>

@@ -9,8 +9,11 @@ colors:
   border: "#2c2e33"
   text: "#e8e8ea"
   text-muted: "#8b8f98"
-  text-faint: "#63676f"
+  text-faint: "#858a94"
   accent: "#6ea8fe"
+  on-accent: "#0b1220"
+  on-accent-light: "#ffffff"
+  backdrop: "rgba(0, 0, 0, 0.55)"
   danger: "#f08a8a"
   diff-add: "#7fd99b"
   diff-add-bg: "rgba(127, 217, 155, 0.14)"
@@ -38,6 +41,26 @@ typography:
     fontSize: "12px"
     fontWeight: 600
     lineHeight: 1.4
+  caption:
+    fontSize: "11px"
+    fontWeight: 400
+    lineHeight: 1.4
+  subheading:
+    fontSize: "14px"
+    fontWeight: 400
+    lineHeight: 1.5
+  title:
+    fontSize: "16px"
+    fontWeight: 600
+    lineHeight: 1.3
+  stat:
+    fontSize: "20px"
+    fontWeight: 600
+    lineHeight: 1.2
+  voice:
+    fontSize: "22px"
+    fontWeight: 600
+    lineHeight: 1.15
 rounded:
   xs: "3px"
   sm: "5px"
@@ -124,7 +147,7 @@ The typography is the operating system's own UI face — no bundled or display f
 A near-neutral charcoal desk with one clear blue signal and semantic tints reserved for corrections and linting.
 
 ### Primary
-- **Ink Blue** (#6ea8fe dark / #2563eb light): the only accent. Fills the Proofread button (with fixed dark ink text #0b1220), links, active tab underline, selected segments and cards, focus outlines, sliders and meters, the text caret, and the "checking" endpoint dot.
+- **Ink Blue** (#6ea8fe dark / #2563eb light): the only accent. Fills the Proofread button, links, active tab underline, selected segments and cards, focus outlines, sliders and meters, the text caret, and the "checking" endpoint dot. Ink Blue carries `--on-accent` text: #0b1220 on dark, #ffffff on light.
 
 ### Neutral
 - **Desk Charcoal** (#17181a): application canvas and input pane background (`--bg`, `--bg-input`).
@@ -133,7 +156,7 @@ A near-neutral charcoal desk with one clear blue signal and semantic tints reser
 - **Hairline** (#2c2e33): every 1px border and divider (`--border`).
 - **Paper Ink** (#e8e8ea): primary text (`--text`).
 - **Muted Ink** (#8b8f98): secondary labels, status bar, helper copy (`--text-muted`).
-- **Faint Ink** (#63676f): placeholders, quiet metadata, low-emphasis counts (`--text-faint`).
+- **Faint Ink** (#858a94 dark / #656a72 light): placeholders, quiet metadata, low-emphasis counts (`--text-faint`).
 
 Light theme overrides (same semantic token names under `:root[data-theme="light"]`):
 
@@ -146,8 +169,9 @@ Light theme overrides (same semantic token names under `:root[data-theme="light"
 | `--border` | #2c2e33 | #d9d9dd |
 | `--text` | #e8e8ea | #1c1d20 |
 | `--text-muted` | #8b8f98 | #646872 |
-| `--text-faint` | #63676f | #9a9ea7 |
+| `--text-faint` | #858a94 | #656a72 |
 | `--accent` | #6ea8fe | #2563eb |
+| `--on-accent` | #0b1220 | #ffffff |
 | `--selection` | rgba(110, 168, 254, 0.26) | rgba(37, 99, 235, 0.2) |
 | `--danger` | #f08a8a | #b42318 |
 | `--diff-add` | #7fd99b | #15803d |
@@ -155,14 +179,14 @@ Light theme overrides (same semantic token names under `:root[data-theme="light"
 | `--diff-del` | #f08a8a | #b42318 |
 | `--diff-del-bg` | rgba(240, 138, 138, 0.14) | rgba(180, 35, 24, 0.1) |
 | `--lint-spelling` | #e06c75 | #c0392b |
-| `--lint-grammar` | #e5a85c | #b26a00 |
+| `--lint-grammar` | #e5a85c | #8a5100 |
 | `--lint-punctuation` | #61afef | #2563eb |
 | `--lint-style` | #56b6c2 | #0f7b7b |
 
 ### Semantic
 - **Correction Green** (#7fd99b dark / #15803d light; `--diff-add-bg` tint): additions in the diff, accept controls, "ok" endpoint dot.
 - **Correction Red** (#f08a8a / #b42318; `--diff-del-bg` tint): deletions, reject controls, errors, danger borders.
-- **Lint categories:** spelling #e06c75 / #c0392b, grammar #e5a85c / #b26a00, punctuation #61afef / #2563eb, style #56b6c2 / #0f7b7b — category dots, pills, wavy underlines in the editor, and lint severity accents.
+- **Lint categories:** spelling #e06c75 / #c0392b, grammar #e5a85c / #8a5100, punctuation #61afef / #2563eb, style #56b6c2 / #0f7b7b — category dots, pills, wavy underlines in the editor, and lint severity accents.
 
 ### Named Rules
 **The Single Ink Rule.** Ink Blue is the only non-semantic color in the interface; every other surface stays in the neutral family. Never introduce a second accent hue.
@@ -179,7 +203,7 @@ The OS-native face is deliberate: the app is a desktop instrument that belongs o
 - **Editor / Output** (weight 400, 19px, line-height 1.6): the manuscript in the input editor and the corrected text; padded 28px 32px.
 - **Dialog Title / Stat Value** (weight 600, 16px dialog title, 19–20px stat values): Settings dialog title is the largest chrome heading; analysis stat figures use tabular-nums.
 - **UI / Control** (weight 400–600, 13px): buttons, inputs, selects, menu rows; analysis tabs are 12px/600.
-- **Label** (weight 600, 12–13px; settings section headings are uppercase with 0.06em letter-spacing): status bar 12px, pills/counters 11px, helper copy 11–12px muted.
+- **Label** (weight 600, 12–13px; settings section headings are 13px/600 muted, sentence case): status bar 12px, pills/counters 11px, helper copy 11–12px muted.
 
 ## Layout
 
@@ -209,23 +233,23 @@ Borders are always 1px hairlines, emphasized by color shift (`--border` → `--t
 
 ## Components
 
-**Buttons.** Compact and quiet at 30px height. Primary (Proofread): Ink Blue fill and border, dark ink text #0b1220, 13px/600, 6px radius, 0 14px padding; hover brightness 1.08, disabled opacity 0.45. Stop: raised fill, hairline border, `--danger` text; hover border turns danger. Ghost/secondary: transparent fill with 1px hairline border, 12–13px text, 5–6px radius; hover border-color turns Ink Blue. Icon buttons: 26–30px squares, transparent fill, muted icon, 6px radius; hover turns text color, raised fill, hairline border; disabled opacity 0.4; the Presets button carries a 6px Ink Blue dot badge when the preset is non-default or dirty. Link buttons: accent text, no border, underline on hover. Focus: `2px solid var(--accent)` outline with 1px offset (2px on text links).
+**Buttons.** Compact and quiet at 30px height. Primary (Proofread): Ink Blue fill and border, on-accent ink text (#0b1220 dark, #ffffff light), 13px/600, 6px radius, 0 14px padding; hover brightness 1.08, disabled opacity 0.45. Stop: raised fill, hairline border, `--danger` text; hover border turns danger. Ghost/secondary: transparent fill with 1px hairline border, 12–13px text, 5–6px radius; hover border-color turns Ink Blue. Icon buttons: 26–30px squares, transparent fill, muted icon, 6px radius; hover turns text color, raised fill, hairline border; disabled opacity 0.4; the Presets button carries a 6px Ink Blue dot badge when the preset is non-default or dirty. Link buttons: accent text, no border, underline on hover. Focus: `2px solid var(--accent)` outline with 1px offset (2px on text links).
 
-**Inputs & Selects.** 30px tall, 1px hairline border, 5–6px radius, `--bg-input` fill, 13px text; 12px muted labels above. Focus draws an inset 2px Ink Blue outline (`outline-offset: -1px`). The header language select is borderless and transparent with a muted double-chevron, gaining a raised well and border on hover. The context textarea has 68px min-height, 13px/1.4 text, vertical resize, and an 11px tabular counter that turns `--danger` at the 500-character limit.
+**Inputs & Selects.** 30px tall, 1px hairline border, 5–6px radius, `--bg-input` fill, 13px text; 12px muted labels above. Focus draws an inset 2px Ink Blue outline (`outline-offset: -1px`). The header language select is borderless and transparent with a muted single chevron, gaining a raised well and border on hover. The context textarea has 68px min-height, 13px/1.4 text, vertical resize, and an 11px tabular counter that turns `--danger` at the 500-character limit.
 
 **Segmented Controls.** Rounded wells (raised fill, 1px border, 7px radius, 2px padding) holding 5px-radius segments; the active segment receives the selection tint and full text color, inactive segments stay muted and lighten on hover. Used for mode (Basic / Standard / Best, 26px segments), the Diff / Clean view toggle (24px), and the stats source toggle.
 
 **Tabs (Analysis Panel).** 33px-tall text tabs, 12px/600, muted; active tab is full text color with a 2px Ink Blue bottom border. Counts are 16px-tall rounded capsules on `--bg` with 11px tabular numerals. Overflow menus are 6px-radius raised floating menus with 28px rows.
 
-**Cards (Corrections).** Output-surface fill, 1px hairline border, 6px radius, 3px transparent left state stripe, 10px 10px 10px 12px padding, 8px stack gap. Hover shifts the border to `--text-faint`; selected gets the Ink Blue border and selection tint; accepted sets a green left stripe and dims the body to 55% opacity; rejected sets a red stripe and strikes the suggestion. Before/after spans use diff tokens (red strikethrough on `--diff-del-bg`, green insertion on `--diff-add-bg`). Category pills are 19px tall (11px text, 9px radius, `--bg` fill, category color). State buttons are 26px circular hairline buttons with ✓ (green) and ✕ (red), filled with their tint when active; Undo is a 26px ghost button. Bulk toolbar uses the same 28px ghost button style.
+**Cards (Corrections).** Output-surface fill, 1px hairline border, 6px radius, 3px transparent left state stripe, 10px 10px 10px 12px padding, 8px stack gap. Hover shifts the border to `--text-faint`; selected gets the Ink Blue border and selection tint; accepted sets a green left stripe, a green state label and dims the body to 55% opacity; rejected sets a red left stripe and strikes the suggestion. Before/after spans use diff tokens (red strikethrough on `--diff-del-bg`, green insertion on `--diff-add-bg`). Category pills are 19px tall (11px text, 9px radius, `--bg` fill, category color). State buttons are 26px circular hairline buttons with SVG check/cross icons (green/red), filled with their tint when active; Undo is a 26px ghost button. Bulk actions are scoped to the corrections visible under the active category/state filters and read `Accept shown (N)` / `Reject shown (N)` when a filter narrows the list.
 
-**Popovers & Menus.** Raised fill, 1px hairline border, 6–10px radius, 3–14px padding, floating shadow per Elevation, anchored 4–8px from the trigger. Rows are 26–28px tall with 12px text and 4–5px radius; hover is the `--bg` fill (or the selection tint inside header popovers). Checkboxes use `accent-color: var(--accent)`. Toggle rows use the 34×20px switch described in Shapes.
+**Popovers & Menus.** Raised fill, 1px hairline border, 6px radius for menus (10px for large popovers), 3–14px padding, floating shadow per Elevation, anchored 4–8px from the trigger. The preset popover traps Tab within itself while open. Rows are 26–28px tall with 12px text and 4–5px radius; hover is the `--bg` fill (or the selection tint inside header popovers). Checkboxes use `accent-color: var(--accent)`. Toggle rows use the 34×20px switch described in Shapes.
 
-**Dialog (Settings).** `min(680px, 100%)` modal over a 55% black backdrop, output-surface fill, 10px radius, 1px hairline border, floating dialog shadow. Header and footer pad 14px 18px with a 16px/600 title; body pads 16px 18px with a 20px section gap; section headings are 13px/600 muted uppercase with 0.06em tracking. Provider cards sit in raised wells with 7px radius and 10px padding. Errors render as a danger-bordered 6px-radius block with `white-space: pre-wrap`.
+**Dialog (Settings).** `min(680px, 100%)` modal over a 55% black backdrop, output-surface fill, 10px radius, 1px hairline border, floating dialog shadow. Header and footer pad 14px 18px with a 16px/600 title; body pads 16px 18px with a 20px section gap; section headings are 13px/600 muted, sentence case. The dialog takes focus on open (`tabindex="-1"`), traps Tab, and returns focus to its opener on close. Provider cards sit in raised wells with 7px radius and 10px padding. Provider load errors render as a muted sentence with the raw error behind a Details disclosure; the primary action button uses `--on-accent`.
 
 **Diff View.** Inline word-level hunks within 19px/1.6 output text. Hunks are 3px-radius clickable spans: hover raised fill, selected selection tint plus 1px accent ring, focus-visible 2px accent ring. Removed text is `--diff-del` with strikethrough and `--diff-del-bg`; added text is `--diff-add` on `--diff-add-bg`. A contextual action popover (6px radius, raised fill, floating shadow) offers accept (green), reject (red), and Undo (muted). Streaming cursor is a 2px × 1.1em Ink Blue bar blinking 1s `steps(2, start)`, disabled under reduced motion. A `<mark>` highlight uses the selection tint with a 1.5px inset Ink Blue underline.
 
-**Status Bar.** 28px tall, 12px muted text, 1px top border, two-column grid: label/value pairs on the left (Harper count, Vale count, model, latency with tabular numerals), endpoint health on the right as an 8px dot — faint unknown, green ok, yellow (lint-grammar) checking, red error — clickable to recheck with a 2px accent focus outline.
+**Status Bar.** 28px tall, 12px muted text, 1px top border, two-column grid: label/value pairs on the left (Harper count, Vale count, model, latency with tabular numerals), endpoint health on the right as an 8px dot with a text state label (Up / Checking… / Down / Unknown / Unused) — green ok, yellow (lint-grammar) checking, red error — clickable to recheck with a 2px accent focus outline.
 
 **Meters & Histogram (Analysis).** 5px-tall 3px-radius meters on `--bg` with an Ink Blue fill; histogram bars stand on a 68px track with a hairline baseline, Ink Blue at 85% opacity and 3px top radius. Stat cards use output-surface fill, 1px hairline, 6px radius, 10px 12px padding; values are 20px/600 tabular numerals on the floor of the output pane.
 

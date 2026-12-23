@@ -37,7 +37,10 @@ export function resolveOutput(
       continue;
     }
     output += original.slice(cursor, start);
-    if (correctionState(states, correction.id) === "rejected") {
+    if (
+      correction.needsReview ||
+      correctionState(states, correction.id) === "rejected"
+    ) {
       output += original.slice(start, end);
     } else {
       output += correction.replacement;

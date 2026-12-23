@@ -24,6 +24,7 @@ pub enum LlmError {
     Unreachable(String),
     ModelNotFound(String),
     EmptyOutput,
+    Truncated,
     Malformed(String),
     Server(String),
     Timeout(u64),
@@ -37,6 +38,10 @@ impl fmt::Display for LlmError {
             LlmError::Unreachable(message) => write!(f, "{message}"),
             LlmError::ModelNotFound(message) => write!(f, "Model not found: {message}"),
             LlmError::EmptyOutput => write!(f, "The model returned no text."),
+            LlmError::Truncated => write!(
+                f,
+                "The model's reply was cut off because it reached the output token limit (finish_reason: length). Nothing was applied."
+            ),
             LlmError::Malformed(message) => write!(
                 f,
                 "The server sent a reply that couldn't be read: {message}"
@@ -182,21 +187,51 @@ fn send_bearer(request: reqwest::RequestBuilder, provider: &Provider) -> reqwest
     }
 }
 
+/// Read an entire response body, applying the configured timeout to each idle
+/// read rather than to the whole body.
+async fn read_body_idle(
+    response: reqwest::Response,
+    timeout: Duration,
+    base_url: &str,
+    cancel: Option<&CancellationToken>,
+) -> Result<String, LlmError> {
+    let seconds = timeout.as_secs();
+    let mut response = response;
+    let mut bytes = Vec::new();
+    loop {
+        let read = if let Some(cancel) = cancel {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                result = tokio::time::timeout(timeout, response.chunk()) => result,
+            }
+        } else {
+            tokio::time::timeout(timeout, response.chunk()).await
+        };
+        let chunk = read
+            .map_err(|_| LlmError::Timeout(seconds))?
+            .map_err(|error| map_read_error(error, base_url))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| LlmError::Malformed(format!("the response was not valid UTF-8: {error}")))
+}
+
 /// Fetch the model ids from `GET {base}/v1/models`, preserving server order.
 pub async fn list_models(provider: &Provider, timeout: Duration) -> Result<Vec<String>, LlmError> {
     let url = models_endpoint(&provider.base_url)?;
     let client = build_client(timeout)?;
-    let request = send_bearer(client.get(&url), provider).timeout(timeout);
+    let request = send_bearer(client.get(&url), provider);
+    let seconds = timeout.as_secs();
 
-    let response = request
-        .send()
+    let response = tokio::time::timeout(timeout, request.send())
         .await
+        .map_err(|_| LlmError::Timeout(seconds))?
         .map_err(|error| map_send_error(error, &provider.base_url))?;
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| map_send_error(error, &provider.base_url))?;
+    let body = read_body_idle(response, timeout, &provider.base_url, None).await?;
     if !status.is_success() {
         return Err(status_error(status, &body, false));
     }
@@ -401,9 +436,8 @@ where
         ));
     }
     let url = chat_endpoint(&provider.base_url)?;
-    let seconds = timeout.as_secs();
 
-    let future = stream_chat_inner(
+    stream_chat_inner(
         provider,
         model,
         &url,
@@ -414,11 +448,8 @@ where
         cancel,
         response_format,
         on_snapshot,
-    );
-    match tokio::time::timeout(timeout, future).await {
-        Ok(result) => result,
-        Err(_) => Err(LlmError::Timeout(seconds)),
-    }
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -454,19 +485,19 @@ where
     let request = send_bearer(client.post(url).json(&body), provider);
 
     let started = Instant::now();
+    let seconds = timeout.as_secs();
     let sent = tokio::select! {
         _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-        result = request.send() => result,
+        result = tokio::time::timeout(timeout, request.send()) => result,
     };
-    let mut response = sent.map_err(|error| map_send_error(error, &provider.base_url))?;
+    let mut response = match sent {
+        Ok(result) => result.map_err(|error| map_send_error(error, &provider.base_url))?,
+        Err(_) => return Err(LlmError::Timeout(seconds)),
+    };
 
     let status = response.status();
     if !status.is_success() {
-        let body = tokio::select! {
-            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            result = response.text() => result,
-        }
-        .map_err(|error| map_send_error(error, &provider.base_url))?;
+        let body = read_body_idle(response, timeout, &provider.base_url, Some(cancel)).await?;
         return Err(status_error(status, &body, true));
     }
 
@@ -480,6 +511,13 @@ where
                    raw: &mut String,
                    first_token_ms: &mut Option<u32>|
      -> Result<bool, LlmError> {
+        let finish = |reason: &str| -> Result<bool, LlmError> {
+            if reason.trim().eq_ignore_ascii_case("length") {
+                Err(LlmError::Truncated)
+            } else {
+                Ok(false)
+            }
+        };
         match parse_chat_chunk(data).map_err(LlmError::Malformed)? {
             ChatChunk::Delta(delta) => {
                 raw.push_str(&delta);
@@ -488,6 +526,17 @@ where
                 }
                 Ok(false)
             }
+            ChatChunk::DeltaWithFinish {
+                content,
+                finish_reason,
+            } => {
+                raw.push_str(&content);
+                if first_token_ms.is_none() {
+                    *first_token_ms = Some(elapsed_ms(started));
+                }
+                finish(&finish_reason)
+            }
+            ChatChunk::Finish(reason) => finish(&reason),
             ChatChunk::Done => Ok(true),
             ChatChunk::Error(message) => Err(LlmError::Server(message)),
             ChatChunk::Ignore => Ok(false),
@@ -497,9 +546,12 @@ where
     while !done {
         let chunk = tokio::select! {
             _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            result = response.chunk() => result,
-        }
-        .map_err(|error| map_read_error(error, &provider.base_url))?;
+            result = tokio::time::timeout(timeout, response.chunk()) => result,
+        };
+        let chunk = match chunk {
+            Ok(result) => result.map_err(|error| map_read_error(error, &provider.base_url))?,
+            Err(_) => return Err(LlmError::Timeout(seconds)),
+        };
         let Some(bytes) = chunk else {
             break;
         };
@@ -614,7 +666,9 @@ mod tests {
         assert!(redirect.to_string().contains("redirected"), "{redirect}");
     }
 
-    use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+    use crate::llm::mock_server::{
+        MockResponse, MockServer, sse_delta, sse_delta_finish, sse_done, sse_finish,
+    };
     use std::sync::Arc;
     use std::sync::mpsc;
 
@@ -936,6 +990,101 @@ mod tests {
         cancel.cancel();
         let result = tauri::async_runtime::block_on(task).unwrap();
         assert_eq!(result.unwrap_err(), LlmError::Cancelled);
+    }
+
+    #[test]
+    fn finish_reason_length_is_an_error_not_a_partial_reply() {
+        let server = MockServer::start(|_| MockResponse::Sse {
+            chunks: vec![sse_delta("Partial "), sse_finish("length"), sse_done()],
+            delay_ms: 0,
+        });
+        let provider = provider_with(server.url(), None);
+        let mut snapshots = Vec::new();
+        let error = tauri::async_runtime::block_on(stream_chat(
+            &provider,
+            "any",
+            "sys",
+            "user",
+            0.1,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            |snapshot| snapshots.push(snapshot.to_owned()),
+        ))
+        .unwrap_err();
+        assert_eq!(error, LlmError::Truncated);
+        assert!(
+            error.to_string().contains("finish_reason: length"),
+            "{error}"
+        );
+        drop(server);
+
+        let server = MockServer::start(|_| MockResponse::Sse {
+            chunks: vec![sse_delta_finish("cut off", "length"), sse_done()],
+            delay_ms: 0,
+        });
+        let provider = provider_with(server.url(), None);
+        let error = tauri::async_runtime::block_on(stream_chat(
+            &provider,
+            "any",
+            "sys",
+            "user",
+            0.1,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            |_| {},
+        ))
+        .unwrap_err();
+        assert_eq!(error, LlmError::Truncated);
+    }
+
+    #[test]
+    fn streaming_timeout_is_idle_not_total() {
+        // Four gaps of ~120 ms exceed the 250 ms timeout in total, but no
+        // single idle gap does, so the stream must succeed.
+        let server = MockServer::start(|_| MockResponse::Sse {
+            chunks: vec![
+                sse_delta("a"),
+                sse_delta("b"),
+                sse_delta("c"),
+                sse_delta("d"),
+                sse_done(),
+            ],
+            delay_ms: 120,
+        });
+        let provider = provider_with(server.url(), None);
+        let outcome = tauri::async_runtime::block_on(stream_chat(
+            &provider,
+            "model",
+            "sys",
+            "user",
+            0.1,
+            Duration::from_millis(250),
+            &CancellationToken::new(),
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(outcome.cleanup.text, "abcd");
+        assert!(outcome.total_ms >= 450, "{}", outcome.total_ms);
+        drop(server);
+
+        // A single idle gap longer than the timeout still fails.
+        let server = MockServer::start(|_| MockResponse::Sse {
+            chunks: vec![sse_delta("a"), sse_delta("b")],
+            delay_ms: 400,
+        });
+        let provider = provider_with(server.url(), None);
+        let error = tauri::async_runtime::block_on(stream_chat(
+            &provider,
+            "model",
+            "sys",
+            "user",
+            0.1,
+            Duration::from_millis(120),
+            &CancellationToken::new(),
+            |_| {},
+        ))
+        .unwrap_err();
+        assert!(matches!(error, LlmError::Timeout(_)), "{error}");
     }
 
     #[test]

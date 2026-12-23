@@ -30,9 +30,11 @@ pub fn run() {
             commands::cancel_analysis,
             commands::run_style_analysis,
             commands::run_readability_analysis,
+            commands::run_repetition_analysis,
             commands::run_explanation,
             commands::start_proofread,
             commands::stop_proofread,
+            commands::basic_proofread,
             commands::write_export_file,
         ])
         .run(tauri::generate_context!())

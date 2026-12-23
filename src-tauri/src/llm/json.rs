@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use ts_rs::TS;
 
+use crate::analysis::repetition::{RepetitionReviewVerdict, RepetitionVerdict};
+
 use super::stream::{strip_fences, strip_think_blocks};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -247,6 +249,65 @@ pub fn parse_style(raw: &str) -> Result<StyleAnalysis, String> {
     })
 }
 
+pub fn parse_repetition_review(raw: &str) -> Result<Vec<RepetitionReviewVerdict>, String> {
+    let object = extract_object(raw)?;
+    let items = match object.get("items") {
+        Some(Value::Array(items)) => items,
+        None | Some(Value::Null) => {
+            return Err("the repetition review JSON is missing \"items\"".to_owned());
+        }
+        Some(_) => {
+            return Err("the repetition review JSON field \"items\" must be an array".to_owned());
+        }
+    };
+
+    let mut verdicts = Vec::with_capacity(items.len());
+    let mut seen = HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let item = item.as_object().ok_or_else(|| {
+            format!(
+                "the repetition review item {} must be an object",
+                index + 1
+            )
+        })?;
+        let id = string_field(item, &["id"]).ok_or_else(|| {
+            format!(
+                "the repetition review item {} is missing a non-empty \"id\"",
+                index + 1
+            )
+        })?;
+        let raw_verdict = string_field(item, &["verdict"])
+            .ok_or_else(|| format!("the repetition review item “{id}” is missing \"verdict\""))?;
+        let verdict = match raw_verdict
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "intentional" => RepetitionVerdict::Intentional,
+            "distracting" => RepetitionVerdict::Distracting,
+            _ => {
+                return Err(format!(
+                    "the repetition review item “{id}” verdict must be intentional or distracting"
+                ));
+            }
+        };
+        let reason = string_field(item, &["reason"])
+            .ok_or_else(|| format!("the repetition review item “{id}” is missing a non-empty \"reason\""))?;
+        if !seen.insert(id.clone()) {
+            return Err(format!(
+                "the repetition review contains duplicate id “{id}”"
+            ));
+        }
+        verdicts.push(RepetitionReviewVerdict {
+            id,
+            verdict,
+            reason,
+        });
+    }
+    Ok(verdicts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +431,71 @@ mod tests {
         assert!(parse_readability(r#"{"level":"high","score":-1}"#).is_err());
         assert!(parse_readability(r#"{"level":"high","score":"lots"}"#).is_err());
         assert!(parse_readability(r#"{"level":"primary","score":20}"#).is_err());
+    }
+
+    #[test]
+    fn parses_repetition_review_verdicts_and_reasons() {
+        let raw = r#"{"items":[{"id":"word:echo","verdict":"Intentional","reason":"Builds rhythm."},{"id":"phrase:quiet river","verdict":"distracting.","reason":"Could be varied."}]}"#;
+        let parsed = parse_repetition_review(raw).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                RepetitionReviewVerdict {
+                    id: "word:echo".to_owned(),
+                    verdict: RepetitionVerdict::Intentional,
+                    reason: "Builds rhythm.".to_owned(),
+                },
+                RepetitionReviewVerdict {
+                    id: "phrase:quiet river".to_owned(),
+                    verdict: RepetitionVerdict::Distracting,
+                    reason: "Could be varied.".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn repetition_review_is_extracted_from_fences_and_preamble() {
+        let raw = "Here you go:\n```json\n{\"items\":[{\"id\":\"word:cat\",\"verdict\":\"distracting\",\"reason\":\"Unvaried.\"}]}\n```\nDone.";
+        let parsed = parse_repetition_review(raw).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "word:cat");
+    }
+
+    #[test]
+    fn malformed_or_incomplete_repetition_reviews_are_errors() {
+        assert!(parse_repetition_review("").is_err());
+        assert!(parse_repetition_review("not json").is_err());
+        assert!(parse_repetition_review(r#"{}"#).is_err());
+        assert!(parse_repetition_review(r#"{"items":{}}"#).is_err());
+        assert!(parse_repetition_review(r#"{"items":[{"id":"word:x"}]}"#).is_err());
+        assert!(
+            parse_repetition_review(
+                r#"{"items":[{"id":"word:x","verdict":"maybe","reason":"No."}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_repetition_review(
+                r#"{"items":[{"id":"word:x","verdict":"intentional","reason":"  "}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_repetition_review(
+                r#"{"items":[{"id":"","verdict":"intentional","reason":"Ok."}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_repetition_review(
+                r#"{"items":[
+                    {"id":"word:x","verdict":"intentional","reason":"Ok."},
+                    {"id":"word:x","verdict":"distracting","reason":"No."}
+                ]}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

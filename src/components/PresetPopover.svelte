@@ -61,7 +61,7 @@
       label: "C2 – Mastery",
       tick: "C2 – Mastery",
       description:
-        "full range of vocabulary including idioms, nuanced expressions and sophisticated structures",
+        "Full range of vocabulary, including idioms, nuanced expressions and sophisticated structures",
     },
   ];
 
@@ -101,7 +101,34 @@
   let action = $state<PickerAction>(null);
   let nameInput = $state("");
   let nameField = $state<HTMLInputElement | undefined>();
-  let contextValue = $state("");
+  let popoverEl = $state<HTMLDivElement | undefined>();
+
+  $effect(() => {
+    // Move focus into the popover when it opens.
+    const first = popoverEl?.querySelector<HTMLElement>("select");
+    first?.focus();
+  });
+
+  function trapTab(event: KeyboardEvent): void {
+    if (event.key !== "Tab" || !popoverEl) {
+      return;
+    }
+    const focusable = popoverEl.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), select, input, textarea, [tabindex]:not([tabindex="-1"])',
+    );
+    if (focusable.length === 0) {
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
 
   const activeSlug = $derived(app.settings?.activePreset ?? "default-uk");
   const presetOptions = $derived.by((): PresetSummary[] => {
@@ -121,7 +148,8 @@
     return index < 0 ? readingLevels.length - 1 : index;
   });
   const currentReading = $derived(readingLevels[readingIndex] ?? readingLevels[6]);
-  const contextLength = $derived(app.preset?.context.length ?? 0);
+  const contextValue = $derived(app.preset?.context ?? "");
+  const contextLength = $derived(contextValue.length);
 
   $effect(() => {
     if ((action === "saveAs" || action === "rename") && nameField) {
@@ -130,16 +158,8 @@
     }
   });
 
-  $effect(() => {
-    const next = app.preset?.context ?? "";
-    if (next !== contextValue) {
-      contextValue = next;
-    }
-  });
-
   function updateContext(event: Event): void {
     const value = (event.currentTarget as HTMLTextAreaElement).value.slice(0, 500);
-    contextValue = value;
     app.updatePreset({ context: value });
   }
 
@@ -187,7 +207,15 @@
   }
 </script>
 
-<div class="popover" role="dialog" aria-label="Preset settings">
+<div
+  class="popover"
+  role="dialog"
+  aria-modal="true"
+  aria-label="Preset settings"
+  tabindex="-1"
+  bind:this={popoverEl}
+  onkeydown={trapTab}
+>
   <div class="preset-picker">
     <label class="select-wrap">
       <span class="sr-only">Preset</span>
@@ -442,7 +470,7 @@
       rows="3"
       maxlength="500"
       placeholder="Add rules or context for the proofreader"
-      bind:value={contextValue}
+      value={contextValue}
       oninput={updateContext}
     ></textarea>
     <span class={contextLength >= 500 ? "counter at-limit" : "counter"}>
@@ -450,7 +478,9 @@
     </span>
   </section>
 
-  <section class="group toggles">
+  <details class="group linter-options">
+    <summary class="group-summary">Linter options</summary>
+    <div class="toggles">
     <label class="toggle-row">
       <span>Use Harper</span>
       <input
@@ -478,7 +508,7 @@
       <span class="switch" aria-hidden="true"></span>
     </label>
     <label class="toggle-row">
-      <span>Ground LLM with linter results</span>
+      <span>Use linter results to guide the rewrite</span>
       <input
         type="checkbox"
         role="switch"
@@ -490,7 +520,8 @@
       />
       <span class="switch" aria-hidden="true"></span>
     </label>
-  </section>
+    </div>
+  </details>
 </div>
 
 <style>
@@ -572,7 +603,7 @@
     height: 28px;
     padding: 0 9px;
     border: 1px solid var(--border);
-    border-radius: 5px;
+    border-radius: 6px;
     background: transparent;
     color: var(--text);
     font: inherit;
@@ -606,7 +637,7 @@
     gap: 6px;
     padding: 8px;
     border: 1px solid var(--border);
-    border-radius: 7px;
+    border-radius: 6px;
     background: var(--bg-raised);
     font-size: 12px;
   }
@@ -724,7 +755,7 @@
 
   .reading-slider input[type="range"]::-webkit-slider-runnable-track {
     height: 4px;
-    border-radius: 2px;
+    border-radius: 3px;
     background: linear-gradient(
       to right,
       var(--accent) 0 var(--progress),
@@ -744,13 +775,13 @@
 
   .reading-slider input[type="range"]::-moz-range-track {
     height: 4px;
-    border-radius: 2px;
+    border-radius: 3px;
     background: var(--border);
   }
 
   .reading-slider input[type="range"]::-moz-range-progress {
     height: 4px;
-    border-radius: 2px;
+    border-radius: 3px;
     background: var(--accent);
   }
 
@@ -774,7 +805,7 @@
     left: var(--pos);
     width: 2px;
     height: 6px;
-    border-radius: 1px;
+    border-radius: 3px;
     background: var(--border);
     transform: translateX(-50%);
   }
@@ -886,9 +917,9 @@
     line-height: 1.4;
   }
 
-  textarea:focus,
-  .inline-form input:focus,
-  .select-wrap select:focus {
+  textarea:focus-visible,
+  .inline-form input:focus-visible,
+  .select-wrap select:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -1px;
   }
@@ -905,10 +936,19 @@
     color: var(--danger);
   }
 
-  .toggles {
+  .linter-options > summary {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    cursor: pointer;
+    list-style-position: inside;
+  }
+
+  .linter-options .toggles {
+    display: flex;
+    flex-direction: column;
     gap: 2px;
-    padding-top: 10px;
-    border-top: 1px solid var(--border);
+    padding-top: 8px;
   }
 
   .toggle-row {
