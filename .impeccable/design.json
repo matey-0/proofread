@@ -1,0 +1,464 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-22T00:00:00.000Z",
+  "title": "Design System: Local Proofread",
+  "extensions": {
+    "colorMeta": {
+      "canvas": {
+        "role": "neutral",
+        "displayName": "Desk Charcoal",
+        "canonical": "#17181a",
+        "tonalRamp": [
+          "#202123",
+          "#35373b",
+          "#505359",
+          "#6a6e77",
+          "#888d95",
+          "#a9acb2",
+          "#ccced1",
+          "#ecedee"
+        ]
+      },
+      "surface-input": {
+        "role": "neutral",
+        "displayName": "Input Charcoal",
+        "canonical": "#17181a",
+        "tonalRamp": [
+          "#202123",
+          "#35373b",
+          "#505359",
+          "#6a6e77",
+          "#888d95",
+          "#a9acb2",
+          "#ccced1",
+          "#ecedee"
+        ]
+      },
+      "surface-output": {
+        "role": "neutral",
+        "displayName": "Output Slate",
+        "canonical": "#1b1c1f",
+        "tonalRamp": [
+          "#1f2023",
+          "#35373b",
+          "#4f5259",
+          "#696c78",
+          "#878b96",
+          "#a8abb2",
+          "#cccdd1",
+          "#ecedee"
+        ]
+      },
+      "surface-raised": {
+        "role": "neutral",
+        "displayName": "Raised Slate",
+        "canonical": "#202226",
+        "tonalRamp": [
+          "#1f2023",
+          "#34373c",
+          "#4e525b",
+          "#676d79",
+          "#868c98",
+          "#a7abb4",
+          "#cbcdd2",
+          "#ecedee"
+        ]
+      },
+      "border": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "#2c2e33",
+        "tonalRamp": [
+          "#1f2023",
+          "#35373b",
+          "#4f525a",
+          "#686d78",
+          "#878b97",
+          "#a8abb3",
+          "#cccdd1",
+          "#ecedee"
+        ]
+      },
+      "text": {
+        "role": "neutral",
+        "displayName": "Paper Ink",
+        "canonical": "#e8e8ea",
+        "tonalRamp": [
+          "#202022",
+          "#36363a",
+          "#515158",
+          "#6b6b75",
+          "#8a8a94",
+          "#aaaab1",
+          "#cdcdd0",
+          "#ededee"
+        ]
+      },
+      "text-muted": {
+        "role": "neutral",
+        "displayName": "Muted Ink",
+        "canonical": "#8b8f98",
+        "tonalRamp": [
+          "#202123",
+          "#35373b",
+          "#505259",
+          "#6a6e77",
+          "#888c95",
+          "#a9acb2",
+          "#ccced1",
+          "#ecedee"
+        ]
+      },
+      "text-faint": {
+        "role": "neutral",
+        "displayName": "Faint Ink",
+        "canonical": "#63676f",
+        "tonalRamp": [
+          "#202123",
+          "#35373b",
+          "#505358",
+          "#6a6e76",
+          "#898d95",
+          "#a9acb2",
+          "#ccced1",
+          "#ecedee"
+        ]
+      },
+      "accent": {
+        "role": "primary",
+        "displayName": "Ink Blue",
+        "canonical": "#6ea8fe",
+        "tonalRamp": [
+          "#081c3a",
+          "#0b2f65",
+          "#0a469e",
+          "#065cda",
+          "#257af9",
+          "#66a0f4",
+          "#a9c7f5",
+          "#e1ebfa"
+        ]
+      },
+      "danger": {
+        "role": "semantic",
+        "displayName": "Correction Red",
+        "canonical": "#f08a8a",
+        "tonalRamp": [
+          "#350e0e",
+          "#5b1515",
+          "#8e1a1a",
+          "#c31d1d",
+          "#e23c3c",
+          "#e57676",
+          "#ecb1b1",
+          "#f7e3e3"
+        ]
+      },
+      "diff-add": {
+        "role": "semantic",
+        "displayName": "Correction Green",
+        "canonical": "#7fd99b",
+        "tonalRamp": [
+          "#142f1c",
+          "#1f512f",
+          "#2c7d45",
+          "#36ab5a",
+          "#54c979",
+          "#86d49f",
+          "#bae3c7",
+          "#e6f4eb"
+        ]
+      },
+      "diff-add-bg": {
+        "role": "semantic",
+        "displayName": "Correction Green Tint",
+        "canonical": "rgba(127, 217, 155, 0.14)",
+        "tonalRamp": [
+          "#142f1c",
+          "#1f512f",
+          "#2c7d45",
+          "#36ab5a",
+          "#54c979",
+          "#86d49f",
+          "#bae3c7",
+          "#e6f4eb"
+        ]
+      },
+      "diff-del": {
+        "role": "semantic",
+        "displayName": "Correction Red Text",
+        "canonical": "#f08a8a",
+        "tonalRamp": [
+          "#350e0e",
+          "#5b1515",
+          "#8e1a1a",
+          "#c31d1d",
+          "#e23c3c",
+          "#e57676",
+          "#ecb1b1",
+          "#f7e3e3"
+        ]
+      },
+      "diff-del-bg": {
+        "role": "semantic",
+        "displayName": "Correction Red Tint",
+        "canonical": "rgba(240, 138, 138, 0.14)",
+        "tonalRamp": [
+          "#350e0e",
+          "#5b1515",
+          "#8e1a1a",
+          "#c31d1d",
+          "#e23c3c",
+          "#e57676",
+          "#ecb1b1",
+          "#f7e3e3"
+        ]
+      },
+      "lint-spelling": {
+        "role": "semantic",
+        "displayName": "Lint Spelling",
+        "canonical": "#e06c75",
+        "tonalRamp": [
+          "#311113",
+          "#561a1f",
+          "#85232b",
+          "#b62a35",
+          "#d54953",
+          "#dc7f86",
+          "#e8b5b9",
+          "#f5e5e6"
+        ]
+      },
+      "lint-grammar": {
+        "role": "semantic",
+        "displayName": "Lint Grammar",
+        "canonical": "#e5a85c",
+        "tonalRamp": [
+          "#33230f",
+          "#593c17",
+          "#8a5a1e",
+          "#be7922",
+          "#dd9741",
+          "#e2b379",
+          "#ead2b3",
+          "#f6eee4"
+        ]
+      },
+      "lint-punctuation": {
+        "role": "semantic",
+        "displayName": "Lint Punctuation",
+        "canonical": "#61afef",
+        "tonalRamp": [
+          "#0d2336",
+          "#133c5d",
+          "#175a91",
+          "#1879c8",
+          "#3797e7",
+          "#73b3e8",
+          "#afd2ee",
+          "#e3eef8"
+        ]
+      },
+      "lint-style": {
+        "role": "semantic",
+        "displayName": "Lint Style",
+        "canonical": "#56b6c2",
+        "tonalRamp": [
+          "#152a2d",
+          "#23494e",
+          "#316f77",
+          "#3e98a3",
+          "#5cb6c1",
+          "#8cc8cf",
+          "#bcdde1",
+          "#e7f2f3"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "editor": {
+        "displayName": "Editor / Output",
+        "purpose": "The manuscript in the input editor and corrected output at 19px/1.6."
+      },
+      "body": {
+        "displayName": "Base Body",
+        "purpose": "Root 16px/1.5 text size inherited by the application."
+      },
+      "ui": {
+        "displayName": "Control & UI",
+        "purpose": "Buttons, inputs, selects, menu rows and tabs at 13px."
+      },
+      "label": {
+        "displayName": "Labels",
+        "purpose": "Section labels, pills, counters and small button text at 12px/600."
+      }
+    },
+    "shadows": [
+      {
+        "name": "menu",
+        "value": "0 4px 14px rgba(0, 0, 0, 0.28)",
+        "purpose": "Dropdown menus, filter/sort popovers, WPM popover, hunk action popover."
+      },
+      {
+        "name": "export-menu",
+        "value": "0 6px 18px rgba(0, 0, 0, 0.3)",
+        "purpose": "Export menu anchored in the output toolbar."
+      },
+      {
+        "name": "floating-popover",
+        "value": "0 12px 32px rgba(0, 0, 0, 0.35)",
+        "purpose": "The Preset popover."
+      },
+      {
+        "name": "modal-dialog",
+        "value": "0 18px 48px rgba(0, 0, 0, 0.4)",
+        "purpose": "Settings dialog over a rgba(0, 0, 0, 0.55) backdrop."
+      },
+      {
+        "name": "tooltip",
+        "value": "0 4px 16px rgba(0, 0, 0, 0.25)",
+        "purpose": "CodeMirror lint tooltips."
+      }
+    ],
+    "motion": [
+      {
+        "name": "state-transition",
+        "value": "120ms ease",
+        "purpose": "Toggle switch background/thumb slide, analysis chevron rotation."
+      },
+      {
+        "name": "caret-blink",
+        "value": "blink 1s steps(2, start) infinite",
+        "purpose": "Streaming text caret in the output pane."
+      },
+      {
+        "name": "reduced-motion",
+        "value": "prefers-reduced-motion: reduce",
+        "purpose": "Disables the caret blink and state transitions while keeping all state visible."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "dialog-collapse",
+        "value": "620px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The single Ink Blue action (Proofread) at 30px height with fixed dark ink text.",
+      "html": "<button class=\"ds-btn-primary\" type=\"button\">Proofread</button>",
+      "css": ".ds-btn-primary { height: 30px; padding: 0 14px; border: 1px solid var(--accent, #6ea8fe); border-radius: 6px; background: var(--accent, #6ea8fe); color: #0b1220; font: 600 13px/1 system-ui, -apple-system, \"Segoe UI\", Roboto, \"Noto Sans\", sans-serif; white-space: nowrap; cursor: pointer; } .ds-btn-primary:hover:not(:disabled) { filter: brightness(1.08); } .ds-btn-primary:active:not(:disabled) { filter: brightness(0.95); } .ds-btn-primary:focus-visible { outline: 2px solid var(--accent, #6ea8fe); outline-offset: 1px; } .ds-btn-primary:disabled { opacity: 0.45; cursor: default; }"
+    },
+    {
+      "name": "Icon Button",
+      "kind": "button",
+      "refersTo": "button-icon",
+      "description": "30px square ghost control with a muted line icon; gains a raised well and hairline border on hover.",
+      "html": "<button class=\"ds-btn-icon\" type=\"button\" aria-label=\"Presets\"><svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 8h7\"/><path d=\"M14 8h3\"/><circle cx=\"12\" cy=\"8\" r=\"2\"/><path d=\"M3 14h10\"/><path d=\"M17 14h4\"/><circle cx=\"14\" cy=\"14\" r=\"2\"/><path d=\"M3 20h5\"/><path d=\"M12 20h9\"/><circle cx=\"10\" cy=\"20\" r=\"2\"/></svg></button>",
+      "css": ".ds-btn-icon { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--text-muted, #8b8f98); cursor: pointer; } .ds-btn-icon:hover:not(:disabled) { color: var(--text, #e8e8ea); background: var(--bg-raised, #202226); border-color: var(--border, #2c2e33); } .ds-btn-icon:active:not(:disabled) { background: var(--bg-raised, #202226); } .ds-btn-icon:focus-visible { outline: 2px solid var(--accent, #6ea8fe); outline-offset: 1px; } .ds-btn-icon:disabled { opacity: 0.4; cursor: default; }"
+    },
+    {
+      "name": "Ghost Button",
+      "kind": "button",
+      "refersTo": "button-ghost",
+      "description": "Hairline-bordered transparent secondary button; border turns Ink Blue on hover.",
+      "html": "<button class=\"ds-btn-ghost\" type=\"button\">Refresh models</button>",
+      "css": ".ds-btn-ghost { height: 30px; padding: 0 10px; border: 1px solid var(--border, #2c2e33); border-radius: 6px; background: transparent; color: var(--text, #e8e8ea); font: 400 12px/1 system-ui, -apple-system, \"Segoe UI\", Roboto, \"Noto Sans\", sans-serif; cursor: pointer; } .ds-btn-ghost:hover:not(:disabled) { border-color: var(--accent, #6ea8fe); } .ds-btn-ghost:active:not(:disabled) { background: var(--selection, rgba(110, 168, 254, 0.26)); } .ds-btn-ghost:focus-visible { outline: 2px solid var(--accent, #6ea8fe); outline-offset: 1px; } .ds-btn-ghost:disabled { opacity: 0.45; cursor: default; }"
+    },
+    {
+      "name": "Text Input",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "30px field with an inset Ink Blue focus outline and 12px muted label above.",
+      "html": "<label class=\"ds-field\"><span class=\"ds-field-label\">Model</span><input class=\"ds-input\" type=\"text\" placeholder=\"qwen2.5-14b-instruct\" /></label>",
+      "css": ".ds-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; } .ds-field-label { font: 400 12px/1.4 system-ui, -apple-system, \"Segoe UI\", Roboto, \"Noto Sans\", sans-serif; color: var(--text-muted, #8b8f98); } .ds-input { box-sizing: border-box; width: 100%; height: 30px; padding: 0 8px; border: 1px solid var(--border, #2c2e33); border-radius: 5px; background: var(--bg-input, #17181a); color: var(--text, #e8e8ea); font: 400 13px/1.5 system-ui, -apple-system, \"Segoe UI\", Roboto, \"Noto Sans\", sans-serif; } .ds-input::placeholder { color: var(--text-faint, #63676f); } .ds-input:hover:not(:disabled) { border-color: var(--text-faint, #63676f); } .ds-input:focus { outline: 2px solid var(--accent, #6ea8fe); outline-offset: -1px; } .ds-input:disabled { opacity: 0.45; cursor: default; }"
+    },
+    {
+      "name": "Segmented Control",
+      "kind": "chip",
+      "refersTo": "segmented-control",
+      "description": "Raised 7px-radius well holding 26px segments; the active segment takes the selection tint.",
+      "html": "<div class=\"ds-segmented\" role=\"group\" aria-label=\"Mode\"><button class=\"ds-segment\" type=\"button\" aria-pressed=\"false\">Basic</button><button class=\"ds-segment ds-segment-active\" type=\"button\" aria-pressed=\"true\">Standard</button><button class=\"ds-segment\" type=\"button\" aria-pressed=\"false\">Best</button></div>",
+      "css": ".ds-segmented { display: inline-flex; padding: 2px; border: 1px solid var(--border, #2c2e33); border-radius: 7px; background: var(--bg-raised, #202226); } .ds-segment { height: 26px; padding: 0 12px; border: none; border-radius: 5px; background: transparent; color: var(--text-muted, #8b8f98); font: 400 13px/1 system-ui, -apple-system, \"Segoe UI\", Roboto, \"Noto Sans\", sans-serif; white-space: nowrap; cursor: pointer; } .ds-segment:hover { color: var(--text, #e8e8ea); } .ds-segment:active { background: var(--bg, #17181a); } .ds-segment:focus-visible { outline: 2px solid var(--accent, #6ea8fe); outline-offset: 1px; } .ds-segment-active { background: var(--selection, rgba(110, 168, 254, 0.26)); color: var(--text, #e8e8ea); } .ds-segment-active:hover { color: var(--text, #e8e8ea); }"
+    },
+    {
+      "name": "Correction Card",
+      "kind": "card",
+      "refersTo": "card-correction",
+      "description": "Output-surface correction entry with category pill, before/after diff spans, and circular accept/reject controls.",
+      "html": "<div class=\"ds-correction-card\"><div class=\"ds-correction-body\"><div class=\"ds-correction-meta\"><span class=\"ds-pill ds-pill-grammar\">Grammar</span><span class=\"ds-severity\">Severity: medium</span></div><p class=\"ds-change\"><span class=\"ds-before\">it's</span><span class=\"ds-arrow\">→</span><span class=\"ds-after\">its</span></p><span class=\"ds-reason\">Possessive form needs no apostrophe.</span></div><div class=\"ds-card-actions\"><button class=\"ds-state-btn ds-state-accept ds-state-active\" type=\"button\" aria-label=\"Accept correction\">✓</button><button class=\"ds-state-btn ds-state-reject\" type=\"button\" aria-label=\"Reject correction\">✕</button></div></div>",
+      "css": ".ds-correction-card { display: flex; align-items: flex-start; gap: 10px; padding: 10px 10px 10px 12px; border: 1px solid var(--border, #2c2e33); border-left: 3px solid var(--accent, #6ea8fe); border-radius: 6px; background: var(--bg-output, #1b1c1f); font-family: system-ui, -apple-system, \"Segoe UI\", Roboto, \"Noto Sans\", sans-serif; } .ds-correction-card:hover { border-color: var(--text-faint, #63676f); } .ds-correction-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; } .ds-correction-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; } .ds-pill { display: inline-flex; align-items: center; height: 19px; padding: 0 6px; border: 1px solid var(--border, #2c2e33); border-radius: 9px; background: var(--bg, #17181a); font-size: 11px; line-height: 1; } .ds-pill-grammar { color: var(--lint-grammar, #e5a85c); } .ds-severity { font-size: 11px; color: var(--text-muted, #8b8f98); } .ds-change { margin: 0; font-size: 14px; line-height: 1.45; color: var(--text, #e8e8ea); } .ds-before { color: var(--diff-del, #f08a8a); background: var(--diff-del-bg, rgba(240, 138, 138, 0.14)); border-radius: 2px; text-decoration: line-through; } .ds-after { color: var(--diff-add, #7fd99b); background: var(--diff-add-bg, rgba(127, 217, 155, 0.14)); border-radius: 2px; } .ds-arrow { margin: 0 5px; color: var(--text-muted, #8b8f98); } .ds-reason { font-size: 12px; line-height: 1.45; color: var(--text-muted, #8b8f98); } .ds-card-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; } .ds-state-btn { display: grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 1px solid var(--border, #2c2e33); border-radius: 50%; background: transparent; font: inherit; font-size: 13px; line-height: 1; cursor: pointer; } .ds-state-accept { color: var(--diff-add, #7fd99b); } .ds-state-reject { color: var(--diff-del, #f08a8a); } .ds-state-btn:hover { background: var(--bg, #17181a); } .ds-state-accept.ds-state-active { border-color: var(--diff-add, #7fd99b); background: var(--diff-add-bg, rgba(127, 217, 155, 0.14)); } .ds-state-reject.ds-state-active { border-color: var(--diff-del, #f08a8a); background: var(--diff-del-bg, rgba(240, 138, 138, 0.14)); } .ds-state-btn:active { opacity: 0.85; } .ds-state-btn:focus-visible { outline: 2px solid var(--accent, #6ea8fe); outline-offset: 1px; }"
+    },
+    {
+      "name": "Popover Menu",
+      "kind": "card",
+      "refersTo": "popover",
+      "description": "Raised floating menu with 26px rows, check marks, and the standard menu shadow.",
+      "html": "<div class=\"ds-popover\" role=\"menu\"><button class=\"ds-menu-item ds-menu-item-active\" type=\"button\" role=\"menuitem\"><span class=\"ds-check\">✓</span>Document order</button><button class=\"ds-menu-item\" type=\"button\" role=\"menuitem\"><span class=\"ds-check\"></span>Category</button><button class=\"ds-menu-item\" type=\"button\" role=\"menuitem\"><span class=\"ds-check\"></span>Severity</button></div>",
+      "css": ".ds-popover { display: inline-flex; flex-direction: column; min-width: 190px; padding: 6px; border: 1px solid var(--border, #2c2e33); border-radius: 6px; background: var(--bg-raised, #202226); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28); font-family: system-ui, -apple-system, \"Segoe UI\", Roboto, \"Noto Sans\", sans-serif; } .ds-menu-item { display: flex; align-items: center; gap: 6px; width: 100%; height: 26px; padding: 0 6px; border: none; border-radius: 4px; background: transparent; color: var(--text, #e8e8ea); font: inherit; font-size: 12px; text-align: left; cursor: pointer; } .ds-menu-item:hover, .ds-menu-item-active { background: var(--bg, #17181a); } .ds-menu-item:active { background: var(--selection, rgba(110, 168, 254, 0.26)); } .ds-menu-item:focus-visible { outline: 2px solid var(--accent, #6ea8fe); outline-offset: 1px; } .ds-check { width: 12px; font-size: 11px; color: var(--accent, #6ea8fe); }"
+    },
+    {
+      "name": "Settings Dialog",
+      "kind": "card",
+      "refersTo": "dialog",
+      "description": "Modal surface with hairline-separated header/footer, uppercase section labels, and theme options.",
+      "html": "<div class=\"ds-dialog\" role=\"dialog\" aria-label=\"Settings\"><div class=\"ds-dialog-header\"><h2 class=\"ds-dialog-title\">Settings</h2><button class=\"ds-dialog-close\" type=\"button\" aria-label=\"Close\">✕</button></div><div class=\"ds-dialog-body\"><span class=\"ds-section-title\">Appearance</span><div class=\"ds-theme-options\"><button class=\"ds-theme-option\" type=\"button\">System</button><button class=\"ds-theme-option ds-theme-option-active\" type=\"button\">Dark</button><button class=\"ds-theme-option\" type=\"button\">Light</button></div></div><div class=\"ds-dialog-footer\"><button class=\"ds-dialog-primary\" type=\"button\">Save</button></div></div>",
+      "css": ".ds-dialog { width: min(680px, 100%); display: flex; flex-direction: column; border: 1px solid var(--border, #2c2e33); border-radius: 10px; background: var(--bg-output, #1b1c1f); color: var(--text, #e8e8ea); box-shadow: 0 18px 48px rgba(0, 0, 0, 0.4); font-family: system-ui, -apple-system, \"Segoe UI\", Roboto, \"Noto Sans\", sans-serif; } .ds-dialog-header, .ds-dialog-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; } .ds-dialog-header { border-bottom: 1px solid var(--border, #2c2e33); } .ds-dialog-footer { border-top: 1px solid var(--border, #2c2e33); justify-content: flex-end; } .ds-dialog-title { margin: 0; font-size: 16px; font-weight: 600; } .ds-dialog-close { padding: 2px 4px; border: none; background: none; color: var(--text-muted, #8b8f98); font-size: 15px; cursor: pointer; } .ds-dialog-close:hover { color: var(--text, #e8e8ea); } .ds-dialog-close:active { color: var(--text, #e8e8ea); } .ds-dialog-close:focus-visible { outline: 2px solid var(--accent, #6ea8fe); outline-offset: 1px; } .ds-dialog-body { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; } .ds-section-title { font-size: 13px; font-weight: 600; color: var(--text-muted, #8b8f98); text-transform: uppercase; letter-spacing: 0.06em; } .ds-theme-options { display: flex; gap: 6px; } .ds-theme-option { height: 30px; padding: 0 12px; border: 1px solid var(--border, #2c2e33); border-radius: 6px; background: transparent; color: var(--text-muted, #8b8f98); font: inherit; font-size: 13px; cursor: pointer; } .ds-theme-option:hover { color: var(--text, #e8e8ea); border-color: var(--text-faint, #63676f); } .ds-theme-option:active { background: var(--bg-raised, #202226); } .ds-theme-option:focus-visible { outline: 2px solid var(--accent, #6ea8fe); outline-offset: 1px; } .ds-theme-option-active { color: var(--text, #e8e8ea); border-color: var(--accent, #6ea8fe); background: var(--selection, rgba(110, 168, 254, 0.26)); } .ds-theme-option-active:hover { color: var(--text, #e8e8ea); border-color: var(--accent, #6ea8fe); } .ds-dialog-primary { height: 30px; padding: 0 16px; border: 1px solid var(--accent, #6ea8fe); border-radius: 6px; background: var(--accent, #6ea8fe); color: #0b1220; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; } .ds-dialog-primary:hover { filter: brightness(1.08); } .ds-dialog-primary:active { filter: brightness(0.95); } .ds-dialog-primary:focus-visible { outline: 2px solid var(--accent, #6ea8fe); outline-offset: 1px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Editor's Desk",
+    "overview": "Local Proofread is a quiet, precise, unhurried writing desk. The manuscript sits on the left (the input editor), the proofreader's marks and the corrected copy sit on the right (diff view, analysis panel), and the furniture — headers, tabs, the status bar — stays flat and recedes. The tools exist to be used repeatedly in flow; the text on the desk is always the largest and most legible thing on screen.\n\nThe visual language is flat with hairline borders and tonal steps, no shadows on anything that stays on the desk, and a single chromatic signal: Ink Blue marks where the user can act, where selection lives, and where focus is. Everything else stays in the charcoal/slate family (dark theme) or neutral paper greys (light theme). Both themes are equal citizens built from the same semantic token names and switched by the system preference; neither is an afterthought.\n\nThe typography is the operating system's own UI face — no bundled or display fonts — with hierarchy carried by size, weight, color role and spacing. Chrome runs 11–13px; the writing itself runs at 19px/1.6. Explicit anti-references: SaaS dashboard chrome (KPI tiles, gradients, marketing headers), AI-chat styling (bubbles, sparkles, typing dots), and dense pro-IDE chrome (icon sprawl, overloaded toolbars).",
+    "keyCharacteristics": [
+      "Flat, hairline-separated surfaces: shadows only on floating overlays, never on in-flow content.",
+      "One accent hue (Ink Blue) plus semantic colors used only for diffs, lint categories, and errors.",
+      "System font stack only; 19px/1.6 writing surface against 11–13px toolbar chrome.",
+      "Dark and light themes as equal citizens driven by semantic tokens; 4px spacing rhythm; 6px radius workhorse.",
+      "Purposeful, minimal motion: 120ms ease state transitions and a single blinking streaming caret, both reduced under `prefers-reduced-motion`."
+    ],
+    "rules": [
+      {
+        "name": "The Single Ink Rule",
+        "body": "Ink Blue is the only non-semantic color in the interface; every other surface stays in the neutral family. Never introduce a second accent hue.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tint-Not-Fill Rule",
+        "body": "Selection and semantic states are low-alpha tints (0.10–0.26 alpha) laid over neutral surfaces, paired with a 1px accent-colored border or inset underline. Never flood a large panel with saturated color.",
+        "section": "colors"
+      },
+      {
+        "name": "The One-Step-Off-The-Desk Rule",
+        "body": "If an element stays in the flow and cannot be dismissed or covered, it gets no shadow — depth is a border and a tonal step. Only overlays step off the desk.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do use Ink Blue (#6ea8fe dark / #2563eb light) only for primary action, focus, selection, links, and active states — the Single Ink Rule.",
+      "Do separate in-flow surfaces with 1px hairline borders and the tonal steps #17181a → #1b1c1f → #202226 (dark) and #f4f4f5 → #fafafa → #ececee (light).",
+      "Do keep writing surfaces at 19px/1.6 with 28px 32px padding, and chrome at 11–13px with 30px-tall controls.",
+      "Do default to the 6px radius and reserve 10px for dialogs and large popovers; use the system font stack with tabular numerals for counts and latency.",
+      "Do pair every diff and lint color with a second cue — strikethrough for deletions, a 3px left state stripe plus opacity for card state, a 2px accent underline for active tabs — so meaning never rests on hue alone.",
+      "Do express theming through the semantic tokens (`--bg`, `--bg-input`, `--bg-output`, `--bg-raised`, `--border`, `--text*`, `--accent`, `--selection`, `--danger`, `--diff-*`, `--lint-*`); keep both themes in sync and let the system preference pick.",
+      "Do honor `prefers-reduced-motion` by disabling the caret blink and state transitions."
+    ],
+    "donts": [
+      "Don't add shadows to cards, panes, headers, tabs, or anything that stays in the flow — only overlays float.",
+      "Don't introduce a second accent hue, gradients, glows, glass/blur backdrops, or decorative illustrations. (The one gradient — the range-slider track fill, `linear-gradient(to right, var(--accent) 0 var(--progress), var(--border) var(--progress) 100%)` — is functional state, not decoration.)",
+      "Don't drift toward SaaS dashboard chrome (KPI tiles, marketing headers), AI-chat styling (bubbles, sparkles, typing dots), or dense pro-IDE toolbars.",
+      "Don't use serif, display, or branded typefaces anywhere in the app chrome or writing surfaces.",
+      "Don't flood large surfaces with saturated color; keep `--selection` and the diff/lint tints as 0.10–0.26 alpha layers.",
+      "Don't use radii above 10px except pills and circles (50%).",
+      "Don't use borders thicker than 1px except the active-tab 2px underline, card state 3px left stripe, and 2px focus outline."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "1487aeed5509fc819fb78c93605a2097090503a4ad009da5ca492dc812e7c7e6"
+  }
+}
