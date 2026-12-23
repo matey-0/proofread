@@ -1,6 +1,18 @@
-# Local Proofread
+# Proofread
 
-A local-first Linux desktop proofreader: deterministic linters (Harper, Vale), a local OpenAI-compatible LLM, and pure-code analytics in one native window. `SPEC.md` is the design source of truth.
+This is a local-first, Linux desktop proofreader. Designed to essentially be a clone of Kagi Proofread (via Kagi Translate), because I ran out of fair-use AI tokens. Proofread uses deterministic linters (Harper & Vale), plus local OpenAI-compatible LLMs for more complex changes. LLMs are completely optional, but "Standard" and "Best" proofreading modes will not work without them. I have only tested Gemma 4 26b personally, but other models should work well enough. 
+
+## Installation
+
+On Arch Linux, you can simply run `./install.sh`
+
+For other distros, build the AppImage with:
+
+```fish
+pnpm bundle:appimage
+```
+
+The AppImage is written to `src-tauri/target/release/bundle/appimage/`.
 
 ## Development
 
@@ -30,27 +42,6 @@ cargo test --manifest-path src-tauri/Cargo.toml --test readability_samples -- --
 Config is plain JSON under `~/.config/local-proofread/` (`settings.json`, `presets/<slug>.json`). Missing files are created with defaults on load; malformed files are reported and left untouched.
 
 Test fixtures live in `samples/`.
-
-## Shortcuts
-
-- Ctrl+Enter — proofread
-- Ctrl+Shift+V — paste from clipboard and proofread
-- Ctrl+Shift+C — copy the clean corrected text
-- Alt+1 / Alt+2 / Alt+3 — Basic / Standard / Best mode
-- Ctrl+, — settings
-- Esc — close an open popover or dialog
-
-## Packaging
-
-Build the AppImage with:
-
-```fish
-pnpm bundle:appimage
-```
-
-The AppImage is written to `src-tauri/target/release/bundle/appimage/`.
-
-For Arch Linux, place a release source tarball next to `PKGBUILD` (the archive command is at the top of the file) and run `makepkg`. The package installs the binary, `packaging/local-proofread.desktop` and the app icons.
 
 ## Dependencies
 
