@@ -1,8 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Local Proofread
-Comment=Local-first desktop proofreader
-Exec=local-proofread
-Icon=local-proofread
-Terminal=false
-Categories=Office;TextTools;Utility;
