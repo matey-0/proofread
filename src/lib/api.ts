@@ -9,6 +9,7 @@ import type {
   Preset,
   PresetSummary,
   Provider,
+  ReadabilityAssessment,
   Settings,
   StyleAnalysis,
 } from "./types";
@@ -92,6 +93,18 @@ export function runStyleAnalysis(
   return invoke<StyleAnalysis>("run_style_analysis", {
     text,
     preset,
+    settings,
+    mode,
+  });
+}
+
+export function runReadabilityAnalysis(
+  text: string,
+  settings: Settings,
+  mode: Mode,
+): Promise<ReadabilityAssessment> {
+  return invoke<ReadabilityAssessment>("run_readability_analysis", {
+    text,
     settings,
     mode,
   });

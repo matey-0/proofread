@@ -14,6 +14,7 @@ import {
   loadPreset as loadPresetRequest,
   renamePreset as renamePresetRequest,
   runExplanation,
+  runReadabilityAnalysis,
   runStyleAnalysis,
   savePreset as savePresetRequest,
   savePresetAs as savePresetAsRequest,
@@ -21,7 +22,12 @@ import {
   startProofread,
   stopProofread,
 } from "../api";
-import { clampReadingWpm, DEFAULT_READING_WPM, hashText } from "../analysis";
+import {
+  clampReadingWpm,
+  DEFAULT_READING_WPM,
+  hashText,
+  readabilityLevelLabel,
+} from "../analysis";
 import { resolveOutput } from "../corrections";
 import {
   type Correction,
@@ -33,6 +39,7 @@ import {
   type Preset,
   type PresetSummary,
   type Provider,
+  type ReadabilityAssessment,
   type Settings,
   type Statistics,
   type StyleAnalysis,
@@ -58,6 +65,19 @@ export interface StyleAnalysisState {
   key: string | null;
 }
 
+export interface ReadabilityState {
+  status: "idle" | "loading" | "done" | "error";
+  data: ReadabilityAssessment | null;
+  error: string | null;
+  key: string | null;
+}
+
+export interface DisplayedReadability {
+  level: string;
+  score: number;
+  estimated: boolean;
+}
+
 export interface ExplanationState {
   status: "idle" | "loading" | "done" | "error";
   summary: string | null;
@@ -66,6 +86,10 @@ export interface ExplanationState {
 }
 
 function emptyStyleState(): StyleAnalysisState {
+  return { status: "idle", data: null, error: null, key: null };
+}
+
+function emptyReadabilityState(): ReadabilityState {
   return { status: "idle", data: null, error: null, key: null };
 }
 
@@ -144,6 +168,8 @@ export class AppStore {
   selectedRepetition = $state<RepetitionSelection | null>(null);
   styleState = $state<StyleAnalysisState>(emptyStyleState());
   styleCache = $state<Record<string, StyleAnalysis>>({});
+  readabilityState = $state<ReadabilityState>(emptyReadabilityState());
+  readabilityCache = $state<Record<string, ReadabilityAssessment>>({});
   explanation = $state<ExplanationState>(emptyExplanationState());
   endpointHealth = $state<"unknown" | "checking" | "ok" | "error">("unknown");
   outputNotice = $state<string | null>(null);
@@ -160,6 +186,7 @@ export class AppStore {
   private lastProofreadText: string | null = null;
   private analysisRequestId = 0;
   private styleRequestId = 0;
+  private readabilityRequestId = 0;
   private explanationRequestId = 0;
   private endpointHealthRequestId = 0;
   private outputNoticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -240,6 +267,41 @@ export class AppStore {
       return this.originalStats;
     }
     return this.analysis.statistics;
+  }
+
+  private get statsText(): string {
+    const output = this.output;
+    if (this.statsUseOriginal && output.sourceText.length > 0) {
+      return output.sourceText;
+    }
+    return output.text;
+  }
+
+  /** LLM readability in Standard/Best; local formula labelled estimate otherwise. */
+  get displayedReadability(): DisplayedReadability | null {
+    const stats = this.displayedStatistics;
+    if (!stats) {
+      return null;
+    }
+    const key = hashText(this.statsText);
+    const assessment =
+      this.settings?.activeMode !== "basic" &&
+      this.readabilityState.status === "done" &&
+      this.readabilityState.key === key
+        ? this.readabilityState.data
+        : null;
+    if (assessment) {
+      return {
+        level: readabilityLevelLabel(assessment.level),
+        score: assessment.score,
+        estimated: false,
+      };
+    }
+    return {
+      level: stats.readabilityLabel,
+      score: stats.complexityScore,
+      estimated: true,
+    };
   }
 
   async checkEndpointHealth(): Promise<void> {
@@ -398,6 +460,8 @@ export class AppStore {
     this.analysisTab = tab;
     if (tab === "style") {
       void this.ensureStyleAnalysis();
+    } else if (tab === "statistics") {
+      void this.ensureReadabilityAnalysis();
     }
   }
 
@@ -421,7 +485,13 @@ export class AppStore {
   }
 
   setStatsUseOriginal(useOriginal: boolean): void {
+    if (this.statsUseOriginal === useOriginal) {
+      return;
+    }
     this.statsUseOriginal = useOriginal;
+    if (this.analysisTab === "statistics") {
+      void this.ensureReadabilityAnalysis();
+    }
   }
 
   setAnalysisWpm(wpm: number): void {
@@ -490,6 +560,7 @@ export class AppStore {
   private resetAnalysisState(): void {
     this.analysisRequestId += 1;
     this.styleRequestId += 1;
+    this.readabilityRequestId += 1;
     this.explanationRequestId += 1;
     this.analysis = null;
     this.originalStats = null;
@@ -497,17 +568,26 @@ export class AppStore {
     this.analysisError = null;
     this.selectedRepetition = null;
     this.styleState = emptyStyleState();
+    this.readabilityState = emptyReadabilityState();
     this.explanation = emptyExplanationState();
   }
 
   private cancelPendingAnalysisPasses(): void {
     this.styleRequestId += 1;
+    this.readabilityRequestId += 1;
     this.explanationRequestId += 1;
     const hasPending =
       this.styleState.status === "loading" ||
+      this.readabilityState.status === "loading" ||
       this.explanation.status === "loading";
     if (this.styleState.status === "loading") {
       this.styleState = { ...emptyStyleState(), key: this.styleState.key };
+    }
+    if (this.readabilityState.status === "loading") {
+      this.readabilityState = {
+        ...emptyReadabilityState(),
+        key: this.readabilityState.key,
+      };
     }
     if (this.explanation.status === "loading") {
       this.explanation = emptyExplanationState();
@@ -588,6 +668,77 @@ export class AppStore {
         key,
       };
     }
+  }
+
+  async ensureReadabilityAnalysis(): Promise<void> {
+    const output = this.output;
+    if (output.status !== "done" || this.correctionsStale) {
+      return;
+    }
+    const settings = this.settings;
+    if (!settings || settings.activeMode === "basic") {
+      this.readabilityState = emptyReadabilityState();
+      return;
+    }
+    const text = this.statsText;
+    if (text.trim().length === 0) {
+      return;
+    }
+    const key = hashText(text);
+    const cached = this.readabilityCache[key];
+    if (cached) {
+      if (this.readabilityState.status !== "done" || this.readabilityState.key !== key) {
+        this.readabilityState = { status: "done", data: cached, error: null, key };
+      }
+      return;
+    }
+    if (this.readabilityState.status === "loading" && this.readabilityState.key === key) {
+      return;
+    }
+    const requestId = ++this.readabilityRequestId;
+    this.readabilityState = { status: "loading", data: null, error: null, key };
+    try {
+      const data = await runReadabilityAnalysis(
+        text,
+        settings,
+        settings.activeMode,
+      );
+      if (requestId !== this.readabilityRequestId) {
+        return;
+      }
+      if (
+        this.output.status !== "done" ||
+        hashText(this.statsText) !== key
+      ) {
+        return;
+      }
+      this.readabilityCache = { ...this.readabilityCache, [key]: data };
+      this.readabilityState = { status: "done", data, error: null, key };
+    } catch (error) {
+      if (requestId !== this.readabilityRequestId) {
+        return;
+      }
+      this.readabilityState = {
+        status: "error",
+        data: null,
+        error: errorMessage(error),
+        key,
+      };
+    }
+  }
+
+  retryReadabilityAnalysis(): void {
+    if (this.output.status !== "done" || this.correctionsStale) {
+      return;
+    }
+    const key = hashText(this.statsText);
+    if (this.readabilityCache[key]) {
+      const next = { ...this.readabilityCache };
+      delete next[key];
+      this.readabilityCache = next;
+    }
+    this.readabilityState = emptyReadabilityState();
+    void this.ensureReadabilityAnalysis();
   }
 
   retryStyleAnalysis(): void {
@@ -867,6 +1018,8 @@ export class AppStore {
       void this.refreshLocalAnalysis();
       if (this.analysisTab === "style") {
         void this.ensureStyleAnalysis();
+      } else if (this.analysisTab === "statistics") {
+        void this.ensureReadabilityAnalysis();
       }
       return;
     }
@@ -991,6 +1144,8 @@ export class AppStore {
         void this.requestExplanation();
         if (this.analysisTab === "style") {
           void this.ensureStyleAnalysis();
+        } else if (this.analysisTab === "statistics") {
+          void this.ensureReadabilityAnalysis();
         }
         break;
       }

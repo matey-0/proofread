@@ -53,6 +53,15 @@ export type PresetSummary = { slug: string, name: string, };
 
 export type Provider = { id: string, baseUrl: string, bearerToken: string | null, };
 
+/**
+ * LLM-assessed reading level and complexity score (0-100).
+ */
+export type ReadabilityAssessment = { 
+/**
+ * One of `elementary`, `middle`, `high`, `college` or `graduate`.
+ */
+level: string, score: number, };
+
 export type ReadingLevel = "std" | "a1" | "a2" | "b1" | "b2" | "c1" | "c2";
 
 export type RepeatedPhrase = { phrase: string, count: number, occurrences: Array<Occurrence>, severity: RepetitionSeverity, };

@@ -15,6 +15,13 @@
   let wpmWrapEl: HTMLDivElement | undefined = $state();
 
   const stats = $derived(app.displayedStatistics);
+  const readability = $derived(
+    app.displayedReadability ?? {
+      level: stats?.readabilityLabel ?? "",
+      score: stats?.complexityScore ?? 0,
+      estimated: true,
+    },
+  );
   const buckets = $derived(
     stats
       ? [
@@ -211,13 +218,21 @@
     </div>
 
     <article class="card">
-      <h3 class="card-title">Readability</h3>
+      <div class="card-head">
+        <h3 class="card-title">Readability</h3>
+        {#if app.readabilityState.status === "loading" && app.settings?.activeMode !== "basic"}
+          <span class="assessment-status" role="status">Assessing…</span>
+        {/if}
+      </div>
       <div class="metric-grid">
         <div class="metric">
           <span class="metric-label">Flesch–Kincaid grade</span>
           <span class="metric-value">{formatDecimal(stats.fleschKincaidGrade, 1)}</span>
-          <span class="metric-sub">
-            <span class="readability-pill">{stats.readabilityLabel}</span>
+          <span class="metric-sub readability-row">
+            <span class="readability-pill">{readability.level}</span>
+            {#if readability.estimated}
+              <span class="estimate-tag">estimate</span>
+            {/if}
           </span>
         </div>
         <div class="metric">
@@ -226,19 +241,40 @@
           <span class="metric-sub">out of 100</span>
         </div>
         <div class="metric">
-          <span class="metric-label">Complexity score</span>
+          <div class="metric-head">
+            <span class="metric-label">Complexity score</span>
+            {#if readability.estimated}
+              <span class="estimate-tag">estimate</span>
+            {/if}
+          </div>
           <span class="metric-value">
-            {stats.complexityScore}<span class="metric-unit">/100</span>
+            {readability.score}<span class="metric-unit">/100</span>
           </span>
           <div
             class="meter"
             role="img"
-            aria-label={`Complexity score ${stats.complexityScore} out of 100`}
+            aria-label={`Complexity score ${readability.score} out of 100`}
           >
-            <span class="meter-fill" style:width={`${stats.complexityScore}%`}></span>
+            <span class="meter-fill" style:width={`${readability.score}%`}></span>
           </div>
         </div>
       </div>
+      {#if app.readabilityState.status === "error" && app.settings?.activeMode !== "basic"}
+        <div class="error-line readability-error" role="alert">
+          <span>
+            {app.readabilityState.error ?? "Readability assessment failed"}; showing
+            estimate.
+          </span>
+          <button
+            type="button"
+            class="link-button"
+            disabled={app.correctionsStale}
+            onclick={() => app.retryReadabilityAnalysis()}
+          >
+            Retry
+          </button>
+        </div>
+      {/if}
     </article>
 
     <article class="card">
@@ -432,6 +468,18 @@
     color: var(--text);
   }
 
+  .card-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .assessment-status {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
   .metric-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
@@ -448,6 +496,13 @@
     flex-direction: column;
     gap: 3px;
     min-width: 0;
+  }
+
+  .metric-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
   }
 
   .metric-label {
@@ -479,6 +534,13 @@
     color: var(--text-muted);
   }
 
+  .readability-row {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
   .readability-pill {
     display: inline-flex;
     align-items: center;
@@ -489,6 +551,11 @@
     background: var(--bg);
     color: var(--text-muted);
     font-size: 11px;
+  }
+
+  .estimate-tag {
+    font-size: 11px;
+    color: var(--text-faint);
   }
 
   .meter {
@@ -671,8 +738,17 @@
     cursor: pointer;
   }
 
-  .link-button:hover {
+  .link-button:hover:not(:disabled) {
     text-decoration: underline;
+  }
+
+  .link-button:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .readability-error {
+    margin-top: 10px;
   }
 
   button:focus-visible {

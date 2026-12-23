@@ -189,6 +189,50 @@ pub fn build_user_message(text: &str) -> String {
     format!("<text>\n{text}\n</text>")
 }
 
+/// System prompt for the on-demand Statistics tab readability assessment.
+/// The prompt defines the score bands and asks the model to weigh vocabulary,
+/// allusion, syntax and reader demands rather than sentence length alone.
+pub const READABILITY_SYSTEM_PROMPT: &str = "\
+You are a readability analyst. Assess the reading level and complexity of the text.
+Return ONLY a JSON object with this exact shape:
+{\"level\":\"elementary|middle|high|college|graduate\",\"score\":0}
+level must be exactly one of: elementary, middle, high, college, graduate.
+score must be an integer from 0 to 100. Choose the level that matches the score band:
+- elementary: 0-29
+- middle: 30-44
+- high: 45-59
+- college: 60-79
+- graduate: 80-100
+Judge vocabulary, allusion, syntax and the demands on the reader, not just sentence length.
+Use the whole scale so texts within a band are ordered by their demands.
+Do not rewrite the text. Do not add markdown fences or commentary.";
+
+pub fn build_readability_system_prompt() -> String {
+    READABILITY_SYSTEM_PROMPT.to_owned()
+}
+
+/// JSON schema for the readability assessment `response_format`.
+pub fn readability_response_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["level", "score"],
+        "properties": {
+            "level": {
+                "type": "string",
+                "enum": ["elementary", "middle", "high", "college", "graduate"],
+                "description": "The reading level matching the score band."
+            },
+            "score": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "Complexity score from 0 to 100."
+            }
+        }
+    })
+}
+
 /// System prompt for the on-demand Style tab tone analysis.
 pub fn build_style_system_prompt(preset: &Preset) -> String {
     format!(
@@ -730,6 +774,57 @@ User rules (highest priority, follow exactly): Use Oxford commas
         assert_eq!(temperature_for(&preset), 0.5);
         preset.temperature = Some(0.8);
         assert_eq!(temperature_for(&preset), 0.8);
+    }
+
+    #[test]
+    fn readability_prompt_snapshot_defines_bands_and_criteria() {
+        let prompt = build_readability_system_prompt();
+        let expected = "\
+You are a readability analyst. Assess the reading level and complexity of the text.
+Return ONLY a JSON object with this exact shape:
+{\"level\":\"elementary|middle|high|college|graduate\",\"score\":0}
+level must be exactly one of: elementary, middle, high, college, graduate.
+score must be an integer from 0 to 100. Choose the level that matches the score band:
+- elementary: 0-29
+- middle: 30-44
+- high: 45-59
+- college: 60-79
+- graduate: 80-100
+Judge vocabulary, allusion, syntax and the demands on the reader, not just sentence length.
+Use the whole scale so texts within a band are ordered by their demands.
+Do not rewrite the text. Do not add markdown fences or commentary.";
+        assert_eq!(prompt, expected);
+    }
+
+    #[test]
+    fn readability_prompt_contains_no_sample_text() {
+        let prompt = build_readability_system_prompt();
+        for sample_text in [
+            "My dog is called Pip",
+            "Rain fell all day",
+            "Bees are busy insects",
+            "riverrun",
+            "Lolita",
+            "The Gadfly",
+            "When I was a child",
+        ] {
+            assert!(!prompt.contains(sample_text), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn readability_schema_matches_allowed_levels_and_score_range() {
+        let schema = readability_response_schema();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["required"], json!(["level", "score"]));
+        assert_eq!(
+            schema["properties"]["level"]["enum"],
+            json!(["elementary", "middle", "high", "college", "graduate"])
+        );
+        assert_eq!(schema["properties"]["score"]["type"], "integer");
+        assert_eq!(schema["properties"]["score"]["minimum"], 0);
+        assert_eq!(schema["properties"]["score"]["maximum"], 100);
     }
 
     #[test]

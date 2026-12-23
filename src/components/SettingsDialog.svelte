@@ -406,6 +406,7 @@
               <div class="model-picker">
                 <select
                   value={modes[row.slot].model}
+                  title={modes[row.slot].model}
                   onchange={(event) =>
                     (modes[row.slot].model = (event.currentTarget as HTMLSelectElement).value)}
                 >
@@ -540,8 +541,8 @@
 
   .provider {
     display: grid;
-    grid-template-columns: 1fr 1.4fr 1.2fr auto;
-    gap: 8px;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1.5fr) auto;
+    gap: 0.75rem;
     align-items: end;
     padding: 10px;
     border: 1px solid var(--border);
@@ -555,6 +556,12 @@
     gap: 4px;
     font-size: 12px;
     color: var(--text-muted);
+    min-width: 0;
+  }
+
+  input {
+    box-sizing: border-box;
+    width: 100%;
     min-width: 0;
   }
 

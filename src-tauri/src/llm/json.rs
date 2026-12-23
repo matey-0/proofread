@@ -45,6 +45,16 @@ pub struct StyleAnalysis {
     pub voice_note: String,
 }
 
+/// LLM-assessed reading level and complexity score (0-100).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct ReadabilityAssessment {
+    /// One of `elementary`, `middle`, `high`, `college` or `graduate`.
+    pub level: String,
+    pub score: u8,
+}
+
 /// Return the exclusive end byte offset of the brace-delimited object that
 /// starts at `start`, respecting strings and escapes.
 fn matching_brace(text: &str, start: usize) -> Option<usize> {
@@ -158,6 +168,54 @@ pub fn parse_explanation(raw: &str) -> Result<ExplanationResult, String> {
     }
 
     Ok(ExplanationResult { summary, reasons })
+}
+
+fn readability_level(value: &str) -> Option<&'static str> {
+    let normalized = value
+        .trim()
+        .trim_end_matches('.')
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', '-'], " ");
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    match collapsed.as_str() {
+        "elementary" | "elementary school" => Some("elementary"),
+        "middle" | "middle school" => Some("middle"),
+        "high" | "high school" => Some("high"),
+        "college" | "college level" => Some("college"),
+        "graduate" | "graduate level" | "graduate school" => Some("graduate"),
+        _ => None,
+    }
+}
+
+pub fn parse_readability(raw: &str) -> Result<ReadabilityAssessment, String> {
+    let object = extract_object(raw)?;
+    let raw_level = string_field(&object, &["level"])
+        .ok_or_else(|| "the readability JSON is missing \"level\"".to_owned())?;
+    let level = readability_level(&raw_level).ok_or_else(|| {
+        "the readability JSON level must be elementary, middle, high, college or graduate"
+            .to_owned()
+    })?;
+
+    let score = match object.get("score") {
+        Some(Value::Number(number)) => number.as_f64(),
+        Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+        None | Some(Value::Null) => {
+            return Err("the readability JSON is missing \"score\"".to_owned());
+        }
+        Some(_) => {
+            return Err("the readability JSON field \"score\" must be a number".to_owned());
+        }
+    }
+    .ok_or_else(|| "the readability JSON field \"score\" must be a number".to_owned())?;
+    if !score.is_finite() || !(0.0..=100.0).contains(&score) {
+        return Err("the readability JSON score must be between 0 and 100".to_owned());
+    }
+
+    Ok(ReadabilityAssessment {
+        level: level.to_owned(),
+        score: score.round() as u8,
+    })
 }
 
 pub fn parse_style(raw: &str) -> Result<StyleAnalysis, String> {
@@ -277,6 +335,41 @@ mod tests {
                 voice_note: "Mostly active.".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn parses_readability_level_and_score() {
+        assert_eq!(
+            parse_readability(r#"{"level":"college","score":72}"#).unwrap(),
+            ReadabilityAssessment {
+                level: "college".to_owned(),
+                score: 72,
+            }
+        );
+        assert_eq!(
+            parse_readability(r#"{"level":"High School.","score":"55"}"#)
+                .unwrap()
+                .level,
+            "high"
+        );
+        assert_eq!(
+            parse_readability(r#"{"level":"middle_school","score":35.4}"#)
+                .unwrap()
+                .score,
+            35
+        );
+    }
+
+    #[test]
+    fn readability_rejects_missing_out_of_range_or_unknown_fields() {
+        assert!(parse_readability("").is_err());
+        assert!(parse_readability("not json").is_err());
+        assert!(parse_readability(r#"{"level":"elementary"}"#).is_err());
+        assert!(parse_readability(r#"{"score":20}"#).is_err());
+        assert!(parse_readability(r#"{"level":"high","score":101}"#).is_err());
+        assert!(parse_readability(r#"{"level":"high","score":-1}"#).is_err());
+        assert!(parse_readability(r#"{"level":"high","score":"lots"}"#).is_err());
+        assert!(parse_readability(r#"{"level":"primary","score":20}"#).is_err());
     }
 
     #[test]

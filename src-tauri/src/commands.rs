@@ -10,7 +10,7 @@ use crate::analysis::LocalAnalysis;
 use crate::diff::{self, Correction, DiffResult};
 use crate::lint::LintResult;
 use crate::llm::client::{self, CancellationToken, StreamOutcome};
-use crate::llm::json::{self, ExplanationResult, StyleAnalysis};
+use crate::llm::json::{self, ExplanationResult, ReadabilityAssessment, StyleAnalysis};
 use crate::llm::prompts;
 use crate::llm::stream::retry_reason;
 use crate::presets::{self, Preset, PresetSummary};
@@ -173,6 +173,7 @@ impl LlmRuns {
 pub enum AnalysisKind {
     Style,
     Explanation,
+    Readability,
 }
 
 struct ActiveAnalysis {
@@ -180,13 +181,14 @@ struct ActiveAnalysis {
     cancel: CancellationToken,
 }
 
-/// Tracks the independent in-flight Style and explanation passes so a new
-/// request, a text change or a new proofread can cancel them.
+/// Tracks the independent in-flight Style, explanation and readability passes
+/// so a new request, a text change or a new proofread can cancel them.
 #[derive(Default)]
 pub struct AnalysisRuns {
     next_id: AtomicU64,
     style: Mutex<Option<ActiveAnalysis>>,
     explanation: Mutex<Option<ActiveAnalysis>>,
+    readability: Mutex<Option<ActiveAnalysis>>,
 }
 
 impl AnalysisRuns {
@@ -194,6 +196,7 @@ impl AnalysisRuns {
         match kind {
             AnalysisKind::Style => &self.style,
             AnalysisKind::Explanation => &self.explanation,
+            AnalysisKind::Readability => &self.readability,
         }
     }
 
@@ -233,6 +236,7 @@ impl AnalysisRuns {
     pub fn cancel_all(&self) {
         self.cancel_kind(AnalysisKind::Style);
         self.cancel_kind(AnalysisKind::Explanation);
+        self.cancel_kind(AnalysisKind::Readability);
     }
 }
 
@@ -403,7 +407,7 @@ pub fn analyze_text(text: String, wpm: Option<u32>) -> LocalAnalysis {
     crate::analysis::analyze(&text, wpm)
 }
 
-/// Cancel any in-flight Style or explanation LLM request.
+/// Cancel any in-flight Style, explanation or readability LLM request.
 #[tauri::command]
 pub fn cancel_analysis(state: State<'_, AnalysisRuns>) {
     state.cancel_all();
@@ -462,6 +466,58 @@ async fn run_style_analysis_inner(
     .map_err(|error| error.to_string())?;
     json::parse_style(&outcome.cleanup.text)
         .map_err(|error| format!("Couldn't read the style analysis: {error}"))
+}
+
+/// Run the on-demand Statistics tab readability assessment. Returns a reading
+/// level and complexity score (0-100) from the LLM at temperature 0. In Basic
+/// mode and on failure the UI keeps the local formula and labels it an estimate.
+#[tauri::command]
+pub async fn run_readability_analysis(
+    state: State<'_, AnalysisRuns>,
+    text: String,
+    settings: Settings,
+    mode: Mode,
+) -> Result<ReadabilityAssessment, String> {
+    state.cancel_kind(AnalysisKind::Readability);
+    if text.trim().is_empty() {
+        return Err("Add some text to analyse first.".to_owned());
+    }
+    let (provider, model) = mode_target(&settings, mode)?;
+    let cancel = CancellationToken::new();
+    let id = state.begin(AnalysisKind::Readability, cancel.clone());
+    let result = run_readability_analysis_inner(&provider, &model, &text, &settings, &cancel).await;
+    state.clear(AnalysisKind::Readability, id);
+    result
+}
+
+const READABILITY_TEMPERATURE: f64 = 0.0;
+
+async fn run_readability_analysis_inner(
+    provider: &Provider,
+    model: &str,
+    text: &str,
+    settings: &Settings,
+    cancel: &CancellationToken,
+) -> Result<ReadabilityAssessment, String> {
+    let system_prompt = prompts::build_readability_system_prompt();
+    let user_message = prompts::build_user_message(text);
+    let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
+    let outcome = client::stream_json_chat(
+        provider,
+        model,
+        &system_prompt,
+        &user_message,
+        READABILITY_TEMPERATURE,
+        timeout,
+        cancel,
+        "readability",
+        &prompts::readability_response_schema(),
+        |_| {},
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    json::parse_readability(&outcome.cleanup.text)
+        .map_err(|error| format!("Couldn't read the readability assessment: {error}"))
 }
 
 /// Run the non-blocking Stage D explanation pass for the given correction
@@ -719,8 +775,10 @@ mod tests {
         let runs = AnalysisRuns::default();
         let style = CancellationToken::new();
         let explanation = CancellationToken::new();
+        let readability = CancellationToken::new();
         let style_id = runs.begin(AnalysisKind::Style, style.clone());
         let _explanation_id = runs.begin(AnalysisKind::Explanation, explanation.clone());
+        let _readability_id = runs.begin(AnalysisKind::Readability, readability.clone());
 
         // A new Style request replaces the previous Style token only.
         let new_style = CancellationToken::new();
@@ -743,9 +801,12 @@ mod tests {
         runs.begin(AnalysisKind::Style, current_style.clone());
         let current_explanation = CancellationToken::new();
         runs.begin(AnalysisKind::Explanation, current_explanation.clone());
+        let current_readability = CancellationToken::new();
+        runs.begin(AnalysisKind::Readability, current_readability.clone());
         runs.cancel_all();
         assert!(current_style.is_cancelled());
         assert!(current_explanation.is_cancelled());
+        assert!(current_readability.is_cancelled());
     }
 
     #[test]
@@ -776,5 +837,53 @@ mod tests {
         settings.modes.standard.model.clear();
         let empty = mode_target(&settings, Mode::Standard).unwrap_err();
         assert!(empty.contains("No model"), "{empty}");
+    }
+
+    #[test]
+    fn readability_analysis_calls_model_at_temperature_zero_and_parses_json() {
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        let server = MockServer::start(|request| {
+            assert_eq!(request.path, "/v1/chat/completions");
+            let body = request.json();
+            assert_eq!(body["temperature"], 0.0);
+            assert_eq!(
+                body["response_format"]["json_schema"]["name"],
+                "readability"
+            );
+            assert_eq!(
+                body["messages"][1]["content"],
+                "<text>\nPlain text.\n</text>"
+            );
+            MockResponse::Sse {
+                chunks: vec![
+                    sse_delta(r#"{"level":"elementary","score":22}"#),
+                    sse_done(),
+                ],
+                delay_ms: 0,
+            }
+        });
+        let provider = Provider {
+            id: "test".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let settings = Settings::default();
+        let result = tauri::async_runtime::block_on(run_readability_analysis_inner(
+            &provider,
+            "model",
+            "Plain text.",
+            &settings,
+            &CancellationToken::new(),
+        ))
+        .unwrap();
+        assert_eq!(
+            result,
+            ReadabilityAssessment {
+                level: "elementary".to_owned(),
+                score: 22,
+            }
+        );
+        assert_eq!(server.requests().len(), 1);
     }
 }

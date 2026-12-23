@@ -19,6 +19,12 @@ pnpm test:rust
 pnpm build
 ```
 
+Opt-in readability evaluation against the configured model (tuning set and held-out samples are printed separately):
+
+```fish
+cargo test --manifest-path src-tauri/Cargo.toml --test readability_samples -- --ignored --nocapture
+```
+
 `pnpm test:rust` runs the Rust tests and regenerates `src/lib/types.ts` via ts-rs. Do not edit that file by hand.
 
 Config is plain JSON under `~/.config/local-proofread/` (`settings.json`, `presets/<slug>.json`). Missing files are created with defaults on load; malformed files are reported and left untouched.

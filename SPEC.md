@@ -41,7 +41,7 @@ Rust core
  ├─ llm::client       OpenAI-compatible /v1/chat/completions, SSE streaming
  ├─ llm::prompts      system/user prompt builders, JSON schemas
  ├─ diff              word-level diff + hunk grouping + offset mapping
- ├─ analysis          repetition, statistics, readability (pure Rust)
+ ├─ analysis          repetition, statistics, readability estimate (pure Rust)
  ├─ presets           load/save JSON in ~/.config/local-proofread/
  └─ settings          endpoints, mode→model mapping, theme
 ```
@@ -82,9 +82,9 @@ A second, short LLM call receives the list of hunks and returns JSON: a one-sent
 
 Re-run Harper and Vale on the corrected text. Flag any new diagnostic that the original did not have (for example Oxford comma lost, US spelling introduced) as a warning chip on the corresponding correction.
 
-**Analysis (separate, local, runs after every successful proofread and on demand)**
+**Analysis (separate, runs after every successful proofread and on demand)**
 
-See section 8. The Style tab is the only part that uses the LLM.
+See section 8. Local analysis is always computed in pure Rust. The Style tab and the Statistics readability assessment are the only parts that use the LLM, on demand.
 
 ## 5. Modes
 
@@ -197,6 +197,16 @@ Fragments:
 { "summary": "string", "reasons": [{ "hunkId": "string", "reason": "string" }] }
 ```
 
+**Readability assessment pass** (Standard and Best only, on demand when the Statistics tab is opened, cached by text hash, temperature 0):
+
+It runs without blocking the local statistics, which render immediately. Schema:
+
+```json
+{ "level": "elementary|middle|high|college|graduate", "score": 0 }
+```
+
+`level` MUST be one of `elementary`, `middle`, `high`, `college`, `graduate`; `score` MUST be an integer from 0 to 100. The prompt defines the bands: elementary 0–29, middle 30–44, high 45–59, college 60–79, graduate 80–100. It MUST instruct the model to judge vocabulary, allusion, syntax and the demands on the reader, not just sentence length, and MUST NOT include any sample text (no example passages). In Basic mode and when the pass fails, keep the local formula result and label it “estimate”.
+
 **Style analysis pass** (on demand when the Style tab is opened, cached per text hash):
 
 ```json
@@ -220,7 +230,10 @@ Fragments:
 **Statistics tab** (all values computed from the *corrected* text, toggleable to original)
 
 - Cards: Words, Characters (abbreviate as 1.1k), Sentences, Read time (default 238 wpm, configurable via the gear icon).
-- Readability: Flesch–Kincaid grade and Flesch reading ease mapped to a label (Elementary, Middle school, High school, College, Graduate) and a 0–100 **Complexity Score** (document the formula in code; a weighted blend of average sentence length, average syllables per word and rare-word ratio is fine). Grade bands: Elementary < 6, Middle school 6–<9 (grades 6–8), High school 9–<13 (grades 9–12), College 13–<17, Graduate 17+; decimal grades stay in their band (8.9 Middle school, 9.0 High school).
+- Readability: Flesch–Kincaid grade and Flesch reading ease computed locally.
+- Reading level (Elementary, Middle school, High school, College, Graduate) and a 0–100 **Complexity Score**: in Standard and Best modes these come from the on-demand LLM readability pass in section 7, requested when the Statistics tab is opened and cached by text hash. In Basic mode and on failure, use the local formula and label the reading level and score **estimate**:
+  - Local reading level from Flesch–Kincaid grade: Elementary < 6, Middle school 6–<9 (grades 6–8), High school 9–<13 (grades 9–12), College 13–<17, Graduate 17+. Decimal grades stay in their band (8.9 Middle school, 9.0 High school).
+  - Local Complexity Score: `100 * (0.45 * clamp(avg_sentence_words / 30) + 0.35 * clamp(avg_syllables_per_word / 3) + 0.20 * clamp(rare_word_ratio / 0.25))`, where rare words have three or more syllables and each component is clamped to 0..1. Document the formula in code.
 - Sentence analysis: average words per sentence; histogram of Short (1–10), Medium (11–20), Long (21+) with the legend text shown under it.
 - Vocabulary diversity: unique words ÷ total words, as a percentage.
 - Average characters per word, with and without spaces.
@@ -277,7 +290,7 @@ Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, 
 - *Corrections*: summary box (info icon plus the Stage D sentence), then a toolbar with Accept all (green circle ✓), Reject all (red circle ✕), and a gear (settings: which categories to show) and a chevron (sort/filter). Then cards: category pill (Grammar / Spelling / Punctuation / Style), severity pill (Low / Medium / High), the change as `~~I'd~~ → I wouldn't`, a green ✓ button to accept and a ✕ to reject. Accepted cards dim and show an undo.
 - *Style*: Tone Analysis card (overall tone label plus description) and Voice Consistency card (Active %, Passive %, note).
 - *Repetition*: Repeated Words and Repeated Phrases lists with severity pills.
-- *Statistics*: cards as in section 8.
+- *Statistics*: cards as in section 8. Reading level and Complexity Score show the LLM assessment with a subtle loading indicator, or the local formula tagged “estimate” in Basic mode and on failure (with a retry on failure).
 
 **Footer/status bar**: Harper count, Vale count, active model, last latency (ms to first token and total), endpoint health dot.
 
@@ -347,7 +360,7 @@ Work in this order; after each, run the tests and make the app launch before con
 3. **LLM**: provider settings, model list fetch, streaming client, prompt builder with snapshot tests, Standard and Best modes producing the output text.
 4. **Diff and corrections**: tokeniser, hunk grouping, categories and severities, output diff view, correction cards, accept/reject with the state model and property tests.
 5. **Preset popover**: full Kagi-style popover with all fields, preset save/load, Light/Standard/Comprehensive behaviour verified against fixtures.
-6. **Analysis tabs**: Repetition, Statistics, local voice stats, then the LLM-based Style and explanation passes.
+6. **Analysis tabs**: Repetition, Statistics, local voice stats, then the LLM-based readability, Style and explanation passes.
 7. **Polish**: shortcuts, clipboard paste button (Wayland: use the Tauri clipboard plugin; do not shell out to wl-paste unless needed), export, error states, empty states, theme, packaging (AppImage and a PKGBUILD).
 
 ## 16. Acceptance criteria
@@ -359,6 +372,7 @@ Use the following sample paragraph as a fixture (the Kagi screenshot text). With
 - Basic mode works with no LLM server running.
 - Killing the LLM server mid-stream yields a clear error and leaves the input intact.
 - Statistics for the fixture are close to Kagi’s: about 191 words, 7 sentences, about 27 words per sentence, 3 long / 2 medium / 2 short sentences, average characters per word about 4.6.
+- Opening the Statistics tab in Standard or Best requests the LLM readability JSON at temperature 0 without blocking the other statistics; Basic mode and failed assessments keep the formula result labelled “estimate”.
 - Linter underlines appear within 200 ms of a 10,000-character paste.
 - UTF-16 offset tests pass with emoji, accented letters and curly quotes/dashes (the fixture uses ’ and —).
 

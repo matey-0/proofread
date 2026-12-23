@@ -12,6 +12,23 @@ export function hashText(text: string): string {
   return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
+export function readabilityLevelLabel(level: string): string {
+  switch (level.trim().toLowerCase()) {
+    case "elementary":
+      return "Elementary";
+    case "middle":
+      return "Middle school";
+    case "high":
+      return "High school";
+    case "college":
+      return "College";
+    case "graduate":
+      return "Graduate";
+    default:
+      return level;
+  }
+}
+
 export function clampReadingWpm(value: number): number {
   if (!Number.isFinite(value)) {
     return DEFAULT_READING_WPM;

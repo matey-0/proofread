@@ -29,6 +29,7 @@ pub fn run() {
             commands::analyze_text,
             commands::cancel_analysis,
             commands::run_style_analysis,
+            commands::run_readability_analysis,
             commands::run_explanation,
             commands::start_proofread,
             commands::stop_proofread,
