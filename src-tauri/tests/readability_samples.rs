@@ -9,10 +9,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use local_proofread_lib::llm::client::{self, CancellationToken};
-use local_proofread_lib::llm::json::{self, ReadabilityAssessment};
-use local_proofread_lib::llm::prompts;
-use local_proofread_lib::settings::{self, Mode, Provider, Settings};
+use proofread_lib::llm::client::{self, CancellationToken};
+use proofread_lib::llm::json::{self, ReadabilityAssessment};
+use proofread_lib::llm::prompts;
+use proofread_lib::settings::{self, Mode, Provider, Settings};
 
 struct Expected {
     level: String,
@@ -77,7 +77,7 @@ fn configured_target(settings: &Settings) -> Result<(Provider, String, Mode), St
         }
     }
     Err(
-        "no Standard or Best model is configured; set one in ~/.config/local-proofread/settings.json"
+        "no Standard or Best model is configured; set one in ~/.config/proofread/settings.json"
             .to_owned(),
     )
 }

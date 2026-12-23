@@ -61,7 +61,7 @@ samples/readability/lolita.txt
 *.tgz
 *.pkg.tar.zst
 *.pkg.tar.xz
-src/local-proofread-*/
+src/proofread-*/
 
 # Node native build leftovers (tauri deps)
 *.node

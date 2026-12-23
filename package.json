@@ -1,5 +1,5 @@
 {
-  "name": "local-proofread",
+  "name": "proofread",
   "version": "0.2.0",
   "description": "Local-first desktop proofreader",
   "type": "module",

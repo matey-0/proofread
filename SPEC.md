@@ -42,7 +42,7 @@ Rust core
  ├─ llm::prompts      system/user prompt builders, JSON schemas
  ├─ diff              word-level diff + hunk grouping + offset mapping
  ├─ analysis          repetition, statistics, readability estimate (pure Rust)
- ├─ presets           load/save JSON in ~/.config/local-proofread/
+ ├─ presets           load/save JSON in ~/.config/proofread/
  └─ settings          endpoints, mode→model mapping, theme
 ```
 
@@ -109,7 +109,7 @@ Settings maps each mode to `{ provider, model, temperatureOverride? }`. Do not h
 
 ## 6. Presets and data model
 
-Files live in `~/.config/local-proofread/`:
+Files live in `~/.config/proofread/`:
 
 ```
 settings.json
@@ -350,7 +350,7 @@ Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, 
 ## 13. Project layout
 
 ```
-local-proofread/
+proofread/
   AGENTS.md
   README.md
   flake.nix                 (optional dev shell: rust, node, pnpm, vale)
@@ -375,8 +375,8 @@ Shared TypeScript types MUST be generated from Rust (`ts-rs` or `specta`) to avo
 # Arch packages
 sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl librsvg rustup nodejs pnpm vale
 rustup default stable
-pnpm create tauri-app local-proofread   # Svelte + TypeScript
-cd local-proofread; pnpm install; pnpm tauri dev
+pnpm create tauri-app proofread   # Svelte + TypeScript
+cd proofread; pnpm install; pnpm tauri dev
 ```
 
 If `vale` is not in the official repos on this machine, install it from the AUR or the release binary. Do not require it for the app to start.

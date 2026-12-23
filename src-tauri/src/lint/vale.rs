@@ -130,7 +130,7 @@ impl TempInputFile {
         for _ in 0..16 {
             let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = temp_dir.join(format!(
-                "local-proofread-vale-{}-{sequence}.md",
+                "proofread-vale-{}-{sequence}.md",
                 std::process::id()
             ));
 

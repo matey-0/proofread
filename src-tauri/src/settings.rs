@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-pub const APP_DIR_NAME: &str = "local-proofread";
+pub const APP_DIR_NAME: &str = "proofread";
 pub const SETTINGS_FILE: &str = "settings.json";
 
 /// Default provider id shipped on first run.
@@ -130,8 +130,8 @@ pub fn resolve_config_dir(
     }
 }
 
-/// Config root on this machine: `$XDG_CONFIG_HOME/local-proofread` or
-/// `$HOME/.config/local-proofread`.
+/// Config root on this machine: `$XDG_CONFIG_HOME/proofread` or
+/// `$HOME/.config/proofread`.
 pub fn config_dir() -> Result<PathBuf, String> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
     let home = std::env::var_os("HOME");
@@ -266,15 +266,15 @@ mod tests {
     fn config_dir_prefers_xdg_then_home() {
         assert_eq!(
             resolve_config_dir(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u"))).unwrap(),
-            PathBuf::from("/xdg/local-proofread")
+            PathBuf::from("/xdg/proofread")
         );
         assert_eq!(
             resolve_config_dir(None, Some(OsStr::new("/home/u"))).unwrap(),
-            PathBuf::from("/home/u/.config/local-proofread")
+            PathBuf::from("/home/u/.config/proofread")
         );
         assert_eq!(
             resolve_config_dir(Some(OsStr::new("")), Some(OsStr::new("/home/u"))).unwrap(),
-            PathBuf::from("/home/u/.config/local-proofread")
+            PathBuf::from("/home/u/.config/proofread")
         );
         assert!(resolve_config_dir(None, None).is_err());
     }

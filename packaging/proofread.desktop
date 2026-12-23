@@ -2,7 +2,7 @@
 Type=Application
 Name=Local Proofread
 Comment=Local-first desktop proofreader
-Exec=local-proofread
-Icon=local-proofread
+Exec=proofread
+Icon=proofread
 Terminal=false
 Categories=Office;TextTools;Utility;

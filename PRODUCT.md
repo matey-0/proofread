@@ -39,7 +39,7 @@ Confirmed (from SPEC.md and the implemented codebase):
 - LLM rewrite stage via user-configured OpenAI-compatible endpoint; Basic (no LLM) / Standard / Best modes; Standard/Best add the explanation pass; Best adds a post-check verification pass.
 - Controls: language (en-GB/US/CA/AU), formality, reading level (Std/A1–C2), writing style, correction level (light/standard/comprehensive), 500-char free-text context, linter grounding toggle.
 - Corrections are individually acceptable/rejectable; reject-all returns the original byte-for-byte; output rebuilt from original-offset hunks, never by mutating offsets.
-- Config is plain JSON in `~/.config/local-proofread/`; models are never hardcoded except first-run defaults; the first run queries `GET /v1/models`.
+- Config is plain JSON in `~/.config/proofread/`; models are never hardcoded except first-run defaults; the first run queries `GET /v1/models`.
 - Offline only: the only network traffic is to the configured endpoint. User text is never sent anywhere else.
 - English only in v1 (language field designed to admit more later). No TTS, dictation, or on-screen keyboard.
 - UTF-16 code-unit offsets across the Rust/JS boundary; offset conversion is centralised and unit-tested.
@@ -52,7 +52,7 @@ Undecided / open:
 
 ## Brand Commitments
 
-- Name: Local Proofread. App ID/binary: `local-proofread`.
+- Name: Local Proofread. App ID/binary: `proofread`.
 - SPEC.md is the binding product and behaviour reference; Kagi Proofread is the explicit reference product being cloned (its UI is the baseline for the preset popover and overall layout).
 - No separate brand identity exists; the incumbent dark UI (system font stack, flat surfaces, single blue accent) is the de facto identity. Do not invent a logo, palette or new brand unprompted.
 - Voice: plain, functional, no marketing language.
@@ -62,7 +62,7 @@ Undecided / open:
 - `SPEC.md` — source of truth for behaviour, modes, prompts, analysis formulas, milestones.
 - `README.md` — dev/packaging overview.
 - `samples/` — real fixtures and outputs (`sample1..3.*`, `readability/` with readability-scored texts used for evaluation).
-- `packaging/local-proofread.desktop`, `PKGBUILD`, `static/favicon.png` — packaging assets.
+- `packaging/proofread.desktop`, `PKGBUILD`, `static/favicon.png` — packaging assets.
 - Implemented codebase (Tauri v2, Svelte 5, Rust; milestones 1–5 implemented per git history).
 - Absences (do not fabricate): no user research, no testimonials, no press, no usage analytics, no accessibility audit, no logo/brand assets beyond the favicon.
 

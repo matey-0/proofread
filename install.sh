@@ -28,7 +28,7 @@ mkdir -p "$workdir"
 cp PKGBUILD "$workdir/"
 
 git archive --format=tar.gz \
-  --prefix="local-proofread-${pkgver}/" \
-  -o "$workdir/local-proofread-${pkgver}.tar.gz" HEAD
+  --prefix="proofread-${pkgver}/" \
+  -o "$workdir/proofread-${pkgver}.tar.gz" HEAD
 
 (cd "$workdir" && makepkg -si --noconfirm)
