@@ -128,18 +128,17 @@ fn map_send_error(error: reqwest::Error, base_url: &str) -> LlmError {
 }
 
 fn extract_error_message(body: &str) -> Option<String> {
-    if let Ok(value) = serde_json::from_str::<Value>(body) {
-        if let Some(message) = value
+    if let Ok(value) = serde_json::from_str::<Value>(body)
+        && let Some(message) = value
             .get("error")
             .and_then(|error| error.get("message"))
             .and_then(Value::as_str)
             .or_else(|| value.get("error").and_then(Value::as_str))
             .or_else(|| value.get("message").and_then(Value::as_str))
-        {
-            let message = message.trim();
-            if !message.is_empty() {
-                return Some(message.to_owned());
-            }
+    {
+        let message = message.trim();
+        if !message.is_empty() {
+            return Some(message.to_owned());
         }
     }
     let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -270,8 +269,39 @@ fn elapsed_ms(started: Instant) -> u32 {
     started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32
 }
 
+/// Build a `response_format` request value for structured JSON output.
+pub fn json_schema_format(name: &str, schema: &Value) -> Value {
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": name,
+            "strict": true,
+            "schema": schema,
+        }
+    })
+}
+
+/// A server may reject `response_format: json_schema` with a 4xx/5xx status.
+/// Only those failures should retry in prompt-instructed JSON mode.
+fn is_response_format_rejection(error: &LlmError) -> bool {
+    match error {
+        LlmError::Server(message) => {
+            let lower = message.to_ascii_lowercase();
+            message.starts_with("HTTP 400:")
+                || message.starts_with("HTTP 404:")
+                || message.starts_with("HTTP 422:")
+                || message.starts_with("HTTP 501:")
+                || lower.contains("response_format")
+                || lower.contains("json_schema")
+                || lower.contains("json schema")
+        }
+        _ => false,
+    }
+}
+
 /// Stream a chat completion, invoking `on_snapshot` with the cleaned text seen
 /// so far whenever it changes.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_chat<F>(
     provider: &Provider,
     model: &str,
@@ -281,6 +311,86 @@ pub async fn stream_chat<F>(
     timeout: Duration,
     cancel: &CancellationToken,
     mut on_snapshot: F,
+) -> Result<StreamOutcome, LlmError>
+where
+    F: FnMut(&str),
+{
+    stream_chat_attempt(
+        provider,
+        model,
+        system_prompt,
+        user_message,
+        temperature,
+        timeout,
+        cancel,
+        None,
+        &mut on_snapshot,
+    )
+    .await
+}
+
+/// Stream a JSON-shaped chat completion. Requests `response_format:
+/// json_schema` first and falls back once to the prompt-instructed request
+/// when the endpoint rejects structured output.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_json_chat<F>(
+    provider: &Provider,
+    model: &str,
+    system_prompt: &str,
+    user_message: &str,
+    temperature: f64,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    schema_name: &str,
+    schema: &Value,
+    mut on_snapshot: F,
+) -> Result<StreamOutcome, LlmError>
+where
+    F: FnMut(&str),
+{
+    let format = json_schema_format(schema_name, schema);
+    match stream_chat_attempt(
+        provider,
+        model,
+        system_prompt,
+        user_message,
+        temperature,
+        timeout,
+        cancel,
+        Some(&format),
+        &mut on_snapshot,
+    )
+    .await
+    {
+        Err(error) if is_response_format_rejection(&error) => {
+            stream_chat_attempt(
+                provider,
+                model,
+                system_prompt,
+                user_message,
+                temperature,
+                timeout,
+                cancel,
+                None,
+                &mut on_snapshot,
+            )
+            .await
+        }
+        result => result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_chat_attempt<F>(
+    provider: &Provider,
+    model: &str,
+    system_prompt: &str,
+    user_message: &str,
+    temperature: f64,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    response_format: Option<&Value>,
+    on_snapshot: &mut F,
 ) -> Result<StreamOutcome, LlmError>
 where
     F: FnMut(&str),
@@ -302,7 +412,8 @@ where
         temperature,
         timeout,
         cancel,
-        &mut on_snapshot,
+        response_format,
+        on_snapshot,
     );
     match tokio::time::timeout(timeout, future).await {
         Ok(result) => result,
@@ -320,13 +431,14 @@ async fn stream_chat_inner<F>(
     temperature: f64,
     timeout: Duration,
     cancel: &CancellationToken,
+    response_format: Option<&Value>,
     on_snapshot: &mut F,
 ) -> Result<StreamOutcome, LlmError>
 where
     F: FnMut(&str),
 {
     let client = build_client(timeout)?;
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "messages": [
             { "role": "system", "content": system_prompt },
@@ -336,6 +448,9 @@ where
         "stream": true,
         "reasoning_effort": "none",
     });
+    if let Some(format) = response_format {
+        body["response_format"] = format.clone();
+    }
     let request = send_bearer(client.post(url).json(&body), provider);
 
     let started = Instant::now();
@@ -590,6 +705,96 @@ mod tests {
             "{snapshots:?}"
         );
         assert!(outcome.total_ms <= 2000);
+    }
+
+    #[test]
+    fn streaming_json_chat_sends_json_schema_response_format() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "summary": { "type": "string" } }
+        });
+        let expected_schema = schema.clone();
+        let server = MockServer::start(move |request| {
+            assert_eq!(request.path, "/v1/chat/completions");
+            let body = request.json();
+            assert_eq!(body["response_format"]["type"], "json_schema");
+            assert_eq!(
+                body["response_format"]["json_schema"]["name"],
+                "summary_response"
+            );
+            assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+            assert_eq!(
+                body["response_format"]["json_schema"]["schema"],
+                expected_schema
+            );
+            MockResponse::Sse {
+                chunks: vec![sse_delta(r#"{"summary":"Done."}"#), sse_done()],
+                delay_ms: 0,
+            }
+        });
+        let provider = provider_with(server.url(), None);
+        let outcome = tauri::async_runtime::block_on(stream_json_chat(
+            &provider,
+            "model",
+            "sys",
+            "user",
+            0.1,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            "summary_response",
+            &schema,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(outcome.cleanup.text, r#"{"summary":"Done."}"#);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn streaming_json_chat_falls_back_once_when_format_is_rejected() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_in_server = Arc::clone(&attempts);
+        let server = MockServer::start(move |request| {
+            let body = request.json();
+            let attempt = attempts_in_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                assert!(body.get("response_format").is_some());
+                MockResponse::json(
+                    400,
+                    r#"{"error":{"message":"response_format is not supported"}}"#,
+                )
+            } else {
+                assert!(body.get("response_format").is_none());
+                MockResponse::Sse {
+                    chunks: vec![
+                        sse_delta(r#"{"summary":"Fallback.","reasons":[]}"#),
+                        sse_done(),
+                    ],
+                    delay_ms: 0,
+                }
+            }
+        });
+        let provider = provider_with(server.url(), None);
+        let schema = json!({ "type": "object" });
+        let outcome = tauri::async_runtime::block_on(stream_json_chat(
+            &provider,
+            "model",
+            "sys",
+            "user",
+            0.1,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            "test",
+            &schema,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(
+            outcome.cleanup.text,
+            r#"{"summary":"Fallback.","reasons":[]}"#
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[test]

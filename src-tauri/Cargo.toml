@@ -26,6 +26,9 @@ harper-core = { version = "3", default-features = false, features = ["concurrent
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tokio = { version = "1", features = ["sync", "time", "macros"] }
 similar = "3"
+unicode-segmentation = "1.14"
+tauri-plugin-clipboard-manager = "2.5.0"
+tauri-plugin-dialog = "2.9.0"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

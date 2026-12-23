@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod commands;
 pub mod diff;
 pub mod lint;
@@ -9,7 +10,10 @@ pub mod settings;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(commands::LlmRuns::default())
+        .manage(commands::AnalysisRuns::default())
         .invoke_handler(tauri::generate_handler![
             commands::load_config,
             commands::load_settings,
@@ -22,8 +26,13 @@ pub fn run() {
             commands::list_presets,
             commands::lint,
             commands::list_models,
+            commands::analyze_text,
+            commands::cancel_analysis,
+            commands::run_style_analysis,
+            commands::run_explanation,
             commands::start_proofread,
             commands::stop_proofread,
+            commands::write_export_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

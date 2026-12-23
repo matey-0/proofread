@@ -292,6 +292,7 @@ pub fn list_presets(config_dir: &Path) -> Result<Vec<PresetSummary>, String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use crate::test_temp_dir;

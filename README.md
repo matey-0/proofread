@@ -24,3 +24,28 @@ pnpm build
 Config is plain JSON under `~/.config/local-proofread/` (`settings.json`, `presets/<slug>.json`). Missing files are created with defaults on load; malformed files are reported and left untouched.
 
 Test fixtures live in `samples/`.
+
+## Shortcuts
+
+- Ctrl+Enter — proofread
+- Ctrl+Shift+V — paste from clipboard and proofread
+- Ctrl+Shift+C — copy the clean corrected text
+- Alt+1 / Alt+2 / Alt+3 — Basic / Standard / Best mode
+- Ctrl+, — settings
+- Esc — close an open popover or dialog
+
+## Packaging
+
+Build the AppImage with:
+
+```fish
+pnpm bundle:appimage
+```
+
+The AppImage is written to `src-tauri/target/release/bundle/appimage/`.
+
+For Arch Linux, place a release source tarball next to `PKGBUILD` (the archive command is at the top of the file) and run `makepkg`. The package installs the binary, `packaging/local-proofread.desktop` and the app icons.
+
+## Dependencies
+
+The app uses the official Tauri clipboard manager and dialog plugins for clipboard access and the export save dialog.

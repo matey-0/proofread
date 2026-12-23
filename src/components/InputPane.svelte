@@ -262,6 +262,32 @@
   }
 
   let handledLintNonce = app.lintNonce;
+  let handledFocusNonce = app.focusInputNonce;
+
+  $effect(() => {
+    // Mirror external changes (paste button, Ctrl+Shift+V, Clear) into the editor.
+    const text = app.inputText;
+    if (!mounted || !view) {
+      return;
+    }
+    if (view.state.doc.toString() === text) {
+      return;
+    }
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: text },
+    });
+  });
+
+  $effect(() => {
+    const nonce = app.focusInputNonce;
+    if (nonce === handledFocusNonce) {
+      return;
+    }
+    handledFocusNonce = nonce;
+    if (mounted && view) {
+      view.focus();
+    }
+  });
 
   $effect(() => {
     // Re-run lint when the preset or settings change.

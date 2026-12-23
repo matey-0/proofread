@@ -83,6 +83,54 @@
       </svg>
     </div>
 
+    {#if app.inputText.length > 0}
+      <button
+        type="button"
+        class="icon-button"
+        onclick={() => app.clearAll()}
+        aria-label="Clear text"
+        title="Clear text"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          width="17"
+          height="17"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M6 6l12 12" />
+          <path d="M18 6L6 18" />
+        </svg>
+      </button>
+    {/if}
+
+    <button
+      type="button"
+      class="icon-button"
+      onclick={() => void app.pasteFromClipboard()}
+      aria-label="Paste from clipboard"
+      title="Paste from clipboard (Ctrl+Shift+V to paste and proofread)"
+    >
+      <svg
+        viewBox="0 0 24 24"
+        width="17"
+        height="17"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.7"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="8" y="2" width="8" height="4" rx="1" />
+        <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+      </svg>
+    </button>
+
     <div class="divider" aria-hidden="true"></div>
 
     <div class="preset-anchor" bind:this={presetAnchor}>
@@ -157,8 +205,8 @@
       class="icon-button"
       onclick={() => app.openSettings()}
       disabled={!app.settings}
-      aria-label="Provider settings"
-      title="Provider settings"
+      aria-label="Settings"
+      title="Settings (Ctrl+,)"
     >
       <svg
         viewBox="0 0 24 24"

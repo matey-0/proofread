@@ -3,6 +3,10 @@
 //! Each preset field maps to one sentence. `tests` below hold full prompt
 //! snapshots; changing any prompt text requires updating those snapshots.
 
+use serde_json::{Value, json};
+
+use crate::analysis::voice::VoiceStats;
+use crate::diff::Correction;
 use crate::lint::{Category, Diagnostic};
 use crate::presets::{CorrectionLevel, Formality, Language, Preset, ReadingLevel, WritingStyle};
 
@@ -18,7 +22,7 @@ pub fn language_name(language: Language) -> &'static str {
 pub fn correction_instruction(level: CorrectionLevel) -> &'static str {
     match level {
         CorrectionLevel::Light => {
-            "Fix only clear errors in grammar, spelling and punctuation. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Do not simplify the text even when a reading level is set; only correct errors."
+            "Fix only clear errors in grammar, spelling and punctuation. Do not add, remove or replace words unless the text is ungrammatical without the change. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors."
         }
         CorrectionLevel::Standard => {
             "Fix all errors and make small changes that improve clarity and readability. Keep sentence structure where it works."
@@ -185,9 +189,133 @@ pub fn build_user_message(text: &str) -> String {
     format!("<text>\n{text}\n</text>")
 }
 
+/// System prompt for the on-demand Style tab tone analysis.
+pub fn build_style_system_prompt(preset: &Preset) -> String {
+    format!(
+        "You are a writing-style analyst. Language/dialect: {}.
+Analyse the tone of the text and the voice statistics supplied by the app. Return ONLY a JSON object with this exact shape:
+{{\"tone\":{{\"label\":\"informal|neutral|formal\",\"description\":\"string\"}},\"voiceNote\":\"string\"}}
+tone.label must be exactly one lowercase word: informal, neutral or formal.
+tone.description is one concise sentence explaining the overall tone and citing specific features from the text (for example its words, phrasing, punctuation or sentence structure).
+voiceNote is one concise sentence about the active/passive voice mix. Treat the supplied percentages as authoritative and do not invent different numbers.
+Do not rewrite the text. Do not add markdown fences or commentary.",
+        language_name(preset.language)
+    )
+}
+
+/// User message for the Style pass: the text plus locally computed voice stats.
+pub fn build_style_user_message(text: &str, voice: &VoiceStats) -> String {
+    format!(
+        "{}\nLocal voice statistics from the app: Active {:.1}%, Passive {:.1}%.",
+        build_user_message(text),
+        voice.active_percent,
+        voice.passive_percent
+    )
+}
+
+/// System prompt for the non-blocking Stage D explanation pass.
+pub fn build_explanation_system_prompt(preset: &Preset) -> String {
+    format!(
+        "You are a meticulous editor summarising proofreading changes. Language/dialect: {}.
+Return ONLY a JSON object with this exact shape:
+{{\"summary\":\"string\",\"reasons\":[{{\"hunkId\":\"string\",\"reason\":\"string\"}}]}}
+summary is one concise sentence describing the overall changes.
+reasons lists one short reason for each hunk id explaining what changed and why. Use the exact hunkId strings supplied by the user and omit hunks that need no reason.
+Do not rewrite the text. Do not add markdown fences or commentary.",
+        language_name(preset.language)
+    )
+}
+
+/// User message for the explanation pass: the ordered list of correction hunks.
+pub fn build_explanation_user_message(corrections: &[Correction]) -> String {
+    let mut prompt = String::from("Hunks to explain:\n");
+    if corrections.is_empty() {
+        prompt.push_str("(none)\n");
+        return prompt;
+    }
+    for correction in corrections {
+        let orig = serde_json::to_string(&correction.orig)
+            .unwrap_or_else(|_| format!("{:?}", correction.orig));
+        let replacement = serde_json::to_string(&correction.replacement)
+            .unwrap_or_else(|_| format!("{:?}", correction.replacement));
+        prompt.push_str(&format!(
+            "- hunkId: {} | category: {} | {orig} -> {replacement}\n",
+            correction.id,
+            category_label(correction.category)
+        ));
+    }
+    prompt
+}
+
+/// JSON schema for the Style pass `response_format`.
+pub fn style_response_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["tone", "voiceNote"],
+        "properties": {
+            "tone": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["label", "description"],
+                "properties": {
+                    "label": {
+                        "type": "string",
+                        "enum": ["informal", "neutral", "formal"],
+                        "description": "One lowercase word naming the overall tone: informal, neutral or formal."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "One concise sentence explaining the overall tone and citing specific features from the text."
+                    }
+                }
+            },
+            "voiceNote": {
+                "type": "string",
+                "description": "One concise sentence about the active/passive voice mix."
+            }
+        }
+    })
+}
+
+/// JSON schema for the Stage D explanation pass `response_format`.
+pub fn explanation_response_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["summary", "reasons"],
+        "properties": {
+            "summary": {
+                "type": "string",
+                "description": "One concise sentence describing the overall changes."
+            },
+            "reasons": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["hunkId", "reason"],
+                    "properties": {
+                        "hunkId": {
+                            "type": "string",
+                            "description": "The exact hunk id from the input list."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "One short reason explaining the change."
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+    use crate::diff::{Correction, CorrectionSeverity};
     use crate::lint::{DiagnosticSource, DiagnosticSuggestion, Severity};
 
     fn sample_diagnostic() -> Diagnostic {
@@ -215,7 +343,7 @@ You are a meticulous proofreader and editor. Language/dialect: English (UK).
 Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
-Correction level: Fix only clear errors in grammar, spelling and punctuation. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Do not simplify the text even when a reading level is set; only correct errors.
+Correction level: Fix only clear errors in grammar, spelling and punctuation. Do not add, remove or replace words unless the text is ungrammatical without the change. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
 Formality: Use a standard, neutral register.
 Target reading level: Do not simplify vocabulary or sentence structure.
 Writing style: Keep a general-purpose style suitable for any audience.
@@ -282,6 +410,22 @@ User rules (highest priority, follow exactly): Avoid contractions
     }
 
     #[test]
+    fn light_level_forbids_unnecessary_word_changes_and_scopes_oxford_comma() {
+        let preset = Preset::default();
+        let prompt = build_system_prompt(&preset, "Text.", &[]);
+        assert!(prompt.contains(
+            "Do not add, remove or replace words unless the text is ungrammatical without the change."
+        ));
+        assert!(prompt.contains("Lists without a final conjunction are intentional."));
+        assert!(
+            prompt.contains("The Oxford comma rule applies only to lists that already have \"and\" or \"or\".")
+        );
+        for sample_text in ["The Mill", "The Gadfly", "when I was little", "Spoon"] {
+            assert!(!prompt.contains(sample_text), "{prompt}");
+        }
+    }
+
+    #[test]
     fn system_prompt_snapshot_retry_variant() {
         let mut preset = Preset::default();
         preset.reading_level = ReadingLevel::Std;
@@ -293,7 +437,7 @@ Return ONLY the corrected text. No preamble, no explanations, no markdown fences
 Strict reminder: your previous reply included extra text or a code fence. Reply with the corrected text and nothing else.
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
-Correction level: Fix only clear errors in grammar, spelling and punctuation. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Do not simplify the text even when a reading level is set; only correct errors.
+Correction level: Fix only clear errors in grammar, spelling and punctuation. Do not add, remove or replace words unless the text is ungrammatical without the change. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
 Formality: Use a standard, neutral register.
 Writing style: Keep a general-purpose style suitable for any audience.
 ";
@@ -350,7 +494,7 @@ You are a meticulous proofreader and editor. Language/dialect: English (UK).
 Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
-Correction level: Fix only clear errors in grammar, spelling and punctuation. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Do not simplify the text even when a reading level is set; only correct errors.
+Correction level: Fix only clear errors in grammar, spelling and punctuation. Do not add, remove or replace words unless the text is ungrammatical without the change. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
 Formality: Use a standard, neutral register.
 Target reading level: Do not simplify vocabulary or sentence structure.
 Writing style: Keep a general-purpose style suitable for any audience.
@@ -586,5 +730,117 @@ User rules (highest priority, follow exactly): Use Oxford commas
         assert_eq!(temperature_for(&preset), 0.5);
         preset.temperature = Some(0.8);
         assert_eq!(temperature_for(&preset), 0.8);
+    }
+
+    #[test]
+    fn style_prompt_snapshot_default_preset() {
+        let preset = Preset::default();
+        let prompt = build_style_system_prompt(&preset);
+        let expected = "\
+You are a writing-style analyst. Language/dialect: English (UK).
+Analyse the tone of the text and the voice statistics supplied by the app. Return ONLY a JSON object with this exact shape:
+{\"tone\":{\"label\":\"informal|neutral|formal\",\"description\":\"string\"},\"voiceNote\":\"string\"}
+tone.label must be exactly one lowercase word: informal, neutral or formal.
+tone.description is one concise sentence explaining the overall tone and citing specific features from the text (for example its words, phrasing, punctuation or sentence structure).
+voiceNote is one concise sentence about the active/passive voice mix. Treat the supplied percentages as authoritative and do not invent different numbers.
+Do not rewrite the text. Do not add markdown fences or commentary.";
+        assert_eq!(prompt, expected);
+    }
+
+    #[test]
+    fn style_user_message_snapshot_includes_text_and_voice_stats() {
+        let voice = VoiceStats {
+            active_percent: 75.0,
+            passive_percent: 25.0,
+            active_sentences: 3,
+            passive_sentences: 1,
+            passive_constructions: 1,
+        };
+        assert_eq!(
+            build_style_user_message("Hello world.", &voice),
+            "<text>\nHello world.\n</text>\nLocal voice statistics from the app: Active 75.0%, Passive 25.0%."
+        );
+    }
+
+    #[test]
+    fn explanation_prompt_snapshot_default_preset() {
+        let preset = Preset::default();
+        let prompt = build_explanation_system_prompt(&preset);
+        let expected = "\
+You are a meticulous editor summarising proofreading changes. Language/dialect: English (UK).
+Return ONLY a JSON object with this exact shape:
+{\"summary\":\"string\",\"reasons\":[{\"hunkId\":\"string\",\"reason\":\"string\"}]}
+summary is one concise sentence describing the overall changes.
+reasons lists one short reason for each hunk id explaining what changed and why. Use the exact hunkId strings supplied by the user and omit hunks that need no reason.
+Do not rewrite the text. Do not add markdown fences or commentary.";
+        assert_eq!(prompt, expected);
+    }
+
+    #[test]
+    fn explanation_user_message_snapshot_lists_hunks() {
+        let corrections = vec![
+            Correction {
+                id: "c1".to_owned(),
+                orig_start: 0,
+                orig_end: 3,
+                orig: "I’d".to_owned(),
+                replacement: "I wouldn’t".to_owned(),
+                category: Category::Grammar,
+                severity: CorrectionSeverity::Medium,
+                explanation: None,
+            },
+            Correction {
+                id: "c2".to_owned(),
+                orig_start: 10,
+                orig_end: 22,
+                orig: "personality,".to_owned(),
+                replacement: "personality;".to_owned(),
+                category: Category::Punctuation,
+                severity: CorrectionSeverity::Low,
+                explanation: None,
+            },
+        ];
+        let expected = "\
+Hunks to explain:
+- hunkId: c1 | category: Grammar | \"I’d\" -> \"I wouldn’t\"
+- hunkId: c2 | category: Punctuation | \"personality,\" -> \"personality;\"
+";
+        assert_eq!(build_explanation_user_message(&corrections), expected);
+        assert_eq!(
+            build_explanation_user_message(&[]),
+            "Hunks to explain:\n(none)\n"
+        );
+    }
+
+    #[test]
+    fn analysis_response_schemas_are_closed_and_required() {
+        let style = style_response_schema();
+        assert_eq!(style["type"], "object");
+        assert_eq!(style["additionalProperties"], false);
+        assert_eq!(style["required"], json!(["tone", "voiceNote"]));
+        assert_eq!(
+            style["properties"]["tone"]["required"],
+            json!(["label", "description"])
+        );
+        assert_eq!(style["properties"]["tone"]["additionalProperties"], false);
+        assert_eq!(
+            style["properties"]["tone"]["properties"]["label"]["enum"],
+            json!(["informal", "neutral", "formal"])
+        );
+        assert!(
+            style["properties"]["tone"]["properties"]["description"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("features from the text")
+        );
+        assert_eq!(style["properties"]["voiceNote"]["type"], "string");
+
+        let explanation = explanation_response_schema();
+        assert_eq!(explanation["type"], "object");
+        assert_eq!(explanation["additionalProperties"], false);
+        assert_eq!(explanation["required"], json!(["summary", "reasons"]));
+        let item = &explanation["properties"]["reasons"]["items"];
+        assert_eq!(item["required"], json!(["hunkId", "reason"]));
+        assert_eq!(item["additionalProperties"], false);
     }
 }

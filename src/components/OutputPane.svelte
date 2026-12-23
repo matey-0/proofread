@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { splitHighlights } from "$lib/analysis";
   import { CATEGORY_LABELS, formatSummary, splitForDiff } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
   import type { Correction, CorrectionState } from "$lib/types";
@@ -13,6 +14,8 @@
       };
 
   let doneScroll: HTMLDivElement | undefined = $state();
+  let exportMenuOpen = $state(false);
+  let exportWrapEl: HTMLDivElement | undefined = $state();
 
   const summary = $derived(
     formatSummary(
@@ -34,6 +37,9 @@
     ),
   );
   const stale = $derived(app.correctionsStale);
+  const highlightQueries = $derived(
+    app.selectedRepetition?.variants ?? [],
+  );
 
   $effect(() => {
     const id = app.output.selectedCorrectionId;
@@ -42,6 +48,13 @@
     }
     const hunk = doneScroll.querySelector<HTMLElement>(`[data-hunk-id="${id}"]`);
     hunk?.scrollIntoView({ block: "nearest" });
+  });
+
+  $effect(() => {
+    // A new run or a cleared output should not keep the format menu open.
+    void app.output.runId;
+    void app.output.status;
+    exportMenuOpen = false;
   });
 
   function selectHunk(id: string): void {
@@ -63,7 +76,44 @@
   function stop(event: MouseEvent): void {
     event.stopPropagation();
   }
+
+  function toggleExportMenu(): void {
+    exportMenuOpen = !exportMenuOpen;
+  }
+
+  function copyFromToolbar(): void {
+    exportMenuOpen = false;
+    void app.copyOutput();
+  }
+
+  function chooseExport(extension: "txt" | "md"): void {
+    exportMenuOpen = false;
+    void app.exportOutput(extension);
+  }
+
+  function onWindowPointerDown(event: PointerEvent): void {
+    if (!exportMenuOpen || !exportWrapEl) {
+      return;
+    }
+    const target = event.target as Node | null;
+    if (target && !exportWrapEl.contains(target)) {
+      exportMenuOpen = false;
+    }
+  }
+
+  function onWindowKeydown(event: KeyboardEvent): void {
+    if (exportMenuOpen && event.key === "Escape") {
+      event.preventDefault();
+      exportMenuOpen = false;
+    }
+  }
 </script>
+
+<svelte:window onpointerdown={onWindowPointerDown} onkeydown={onWindowKeydown} />
+
+{#snippet highlighted(text: string)}
+  {#each splitHighlights(text, highlightQueries) as part, i (i)}{#if part.match}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}
+{/snippet}
 
 {#snippet hunkActions(correction: Correction, state: CorrectionState)}
   <span class="hunk-popover" role="group" aria-label="Correction actions">
@@ -143,7 +193,7 @@
         <div class="text diff-text {stale ? 'stale' : ''}">
           {#each segments as segment, i (segment.kind === "equal" ? `equal-${i}` : segment.correction.id)}
             {#if segment.kind === "equal"}
-              {segment.text}
+              {@render highlighted(segment.text)}
             {:else if segment.state === "rejected"}
               <span
                 class="hunk rejected {segment.selected ? 'selected' : ''}"
@@ -155,7 +205,7 @@
                 title={hunkLabel(segment.correction, segment.state)}
                 onclick={() => selectHunk(segment.correction.id)}
                 onkeydown={(event) => onHunkKeydown(event, segment.correction.id)}
-              >{segment.correction.orig}{#if segment.selected}{@render hunkActions(segment.correction, segment.state)}{/if}</span>
+              >{@render highlighted(segment.correction.orig)}{#if segment.selected}{@render hunkActions(segment.correction, segment.state)}{/if}</span>
             {:else}
               <span
                 class="hunk applied {segment.selected ? 'selected' : ''}"
@@ -167,17 +217,64 @@
                 title={hunkLabel(segment.correction, segment.state)}
                 onclick={() => selectHunk(segment.correction.id)}
                 onkeydown={(event) => onHunkKeydown(event, segment.correction.id)}
-              >{#if segment.correction.orig.length > 0}<del class="removed">{segment.correction.orig}</del>{/if}{#if segment.correction.replacement.length > 0}<ins class="added">{segment.correction.replacement}</ins>{/if}{#if segment.selected}{@render hunkActions(segment.correction, segment.state)}{/if}</span>
+              >{#if segment.correction.orig.length > 0}<del class="removed">{@render highlighted(segment.correction.orig)}</del>{/if}{#if segment.correction.replacement.length > 0}<ins class="added">{@render highlighted(segment.correction.replacement)}</ins>{/if}{#if segment.selected}{@render hunkActions(segment.correction, segment.state)}{/if}</span>
             {/if}
           {/each}
         </div>
       {:else}
-        <div class="text clean-text {stale ? 'stale' : ''}">{app.displayedText}</div>
+        <div class="text clean-text {stale ? 'stale' : ''}">{@render highlighted(app.displayedText)}</div>
       {/if}
 
       {#if app.output.warning}
         <p class="warning" role="status">{app.output.warning}</p>
       {/if}
+    </div>
+
+    <div class="output-toolbar">
+      {#if app.outputNotice}
+        <span class="output-notice" role="status">{app.outputNotice}</span>
+      {/if}
+      <button
+        type="button"
+        class="toolbar-button"
+        onclick={() => copyFromToolbar()}
+        title="Copy corrected text (Ctrl+Shift+C)"
+      >
+        Copy
+      </button>
+      <div class="export-wrap" bind:this={exportWrapEl}>
+        <button
+          type="button"
+          class="toolbar-button"
+          aria-haspopup="menu"
+          aria-expanded={exportMenuOpen}
+          aria-label="Export corrected text"
+          title="Export corrected text"
+          onclick={() => toggleExportMenu()}
+        >
+          Export
+        </button>
+        {#if exportMenuOpen}
+          <div class="export-menu" role="menu" aria-label="Export format">
+            <button
+              type="button"
+              role="menuitem"
+              class="export-option"
+              onclick={() => chooseExport("txt")}
+            >
+              Text (.txt)
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="export-option"
+              onclick={() => chooseExport("md")}
+            >
+              Markdown (.md)
+            </button>
+          </div>
+        {/if}
+      </div>
     </div>
   </div>
 {:else if app.output.status === "idle"}
@@ -279,6 +376,76 @@
     flex-direction: column;
   }
 
+  .output-toolbar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: 10px 20px 12px 32px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-output);
+  }
+
+  .output-notice {
+    padding: 0 4px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .toolbar-button {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-output);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .toolbar-button:hover {
+    border-color: var(--text-faint);
+  }
+
+  .export-wrap {
+    position: relative;
+  }
+
+  .export-menu {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 6px);
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    min-width: 150px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg-raised);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+  }
+
+  .export-option {
+    height: 28px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .export-option:hover {
+    background: var(--selection);
+  }
+
   .output-header {
     display: flex;
     align-items: center;
@@ -340,7 +507,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 24px 32px 48px;
+    padding: 24px 32px;
   }
 
   .text {
@@ -396,6 +563,18 @@
     color: var(--diff-add);
     background: var(--diff-add-bg);
     text-decoration: none;
+  }
+
+  .removed + .added {
+    margin-left: 0.2em;
+  }
+
+  mark {
+    padding: 0;
+    border-radius: 2px;
+    background: var(--selection);
+    color: inherit;
+    box-shadow: inset 0 -1.5px 0 var(--accent);
   }
 
   .hunk.rejected {

@@ -1,31 +1,77 @@
 import {
+  readText as readClipboardText,
+  writeText as writeClipboardText,
+} from "@tauri-apps/plugin-clipboard-manager";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import {
+  analyzeText,
+  cancelAnalysis,
   deletePreset as deletePresetRequest,
+  exportText,
+  listModels,
   listPresets,
   loadConfig,
   loadPreset as loadPresetRequest,
   renamePreset as renamePresetRequest,
+  runExplanation,
+  runStyleAnalysis,
   savePreset as savePresetRequest,
   savePresetAs as savePresetAsRequest,
   saveSettings,
   startProofread,
   stopProofread,
 } from "../api";
+import { clampReadingWpm, DEFAULT_READING_WPM, hashText } from "../analysis";
 import { resolveOutput } from "../corrections";
 import {
   type Correction,
   type CorrectionState,
   type LlmEvent,
+  type LocalAnalysis,
   type Mode,
   type ModeConfig,
   type Preset,
   type PresetSummary,
+  type Provider,
   type Settings,
+  type Statistics,
+  type StyleAnalysis,
   type Theme,
 } from "../types";
 
 const AUTO_PROOFREAD_DEBOUNCE_MS = 800;
 
 export type OutputStatus = "idle" | "streaming" | "done" | "error" | "cancelled";
+export type AnalysisTab = "corrections" | "style" | "repetition" | "statistics";
+
+export interface RepetitionSelection {
+  kind: "word" | "phrase";
+  text: string;
+  /** Surface forms (or phrase) to highlight in the output. */
+  variants: string[];
+}
+
+export interface StyleAnalysisState {
+  status: "idle" | "loading" | "done" | "error";
+  data: StyleAnalysis | null;
+  error: string | null;
+  key: string | null;
+}
+
+export interface ExplanationState {
+  status: "idle" | "loading" | "done" | "error";
+  summary: string | null;
+  reasons: Record<string, string>;
+  error: string | null;
+}
+
+function emptyStyleState(): StyleAnalysisState {
+  return { status: "idle", data: null, error: null, key: null };
+}
+
+function emptyExplanationState(): ExplanationState {
+  return { status: "idle", summary: null, reasons: {}, error: null };
+}
 
 export interface OutputState {
   status: OutputStatus;
@@ -88,6 +134,20 @@ export class AppStore {
   inputText = $state("");
   output = $state<OutputState>(emptyOutput());
   outputView = $state<"diff" | "clean">("diff");
+  analysisTab = $state<AnalysisTab>("corrections");
+  analysis = $state<LocalAnalysis | null>(null);
+  originalStats = $state<Statistics | null>(null);
+  analysisLoading = $state(false);
+  analysisError = $state<string | null>(null);
+  analysisWpm = $state(DEFAULT_READING_WPM);
+  statsUseOriginal = $state(false);
+  selectedRepetition = $state<RepetitionSelection | null>(null);
+  styleState = $state<StyleAnalysisState>(emptyStyleState());
+  styleCache = $state<Record<string, StyleAnalysis>>({});
+  explanation = $state<ExplanationState>(emptyExplanationState());
+  endpointHealth = $state<"unknown" | "checking" | "ok" | "error">("unknown");
+  outputNotice = $state<string | null>(null);
+  focusInputNonce = $state(0);
   settingsOpen = $state(false);
   presetPopoverOpen = $state(false);
   presets = $state<PresetSummary[]>([]);
@@ -98,6 +158,11 @@ export class AppStore {
   private nextRunId = 1;
   private autoProofreadTimer: ReturnType<typeof setTimeout> | undefined;
   private lastProofreadText: string | null = null;
+  private analysisRequestId = 0;
+  private styleRequestId = 0;
+  private explanationRequestId = 0;
+  private endpointHealthRequestId = 0;
+  private outputNoticeTimer: ReturnType<typeof setTimeout> | undefined;
 
   async load(): Promise<void> {
     try {
@@ -107,6 +172,7 @@ export class AppStore {
       this.presetDirty = false;
       this.error = null;
       applyTheme(config.settings.theme);
+      void this.checkEndpointHealth();
       try {
         this.presets = await listPresets();
       } catch (listError) {
@@ -117,6 +183,26 @@ export class AppStore {
     } finally {
       this.ready = true;
     }
+  }
+
+  get activeProvider(): Provider | null {
+    const settings = this.settings;
+    if (!settings) {
+      return null;
+    }
+    const config =
+      settings.activeMode === "standard"
+        ? settings.modes.standard
+        : settings.activeMode === "best"
+          ? settings.modes.best
+          : null;
+    if (!config) {
+      return null;
+    }
+    return (
+      settings.providers.find((provider) => provider.id === config.provider) ??
+      null
+    );
   }
 
   get isStreaming(): boolean {
@@ -144,6 +230,446 @@ export class AppStore {
       return output.text;
     }
     return resolveOutput(output.sourceText, output.corrections, output.correctionStates);
+  }
+
+  get displayedStatistics(): Statistics | null {
+    if (!this.analysis) {
+      return null;
+    }
+    if (this.statsUseOriginal && this.originalStats) {
+      return this.originalStats;
+    }
+    return this.analysis.statistics;
+  }
+
+  async checkEndpointHealth(): Promise<void> {
+    const provider = this.activeProvider;
+    if (!provider || provider.baseUrl.trim().length === 0) {
+      this.endpointHealthRequestId += 1;
+      this.endpointHealth = "unknown";
+      return;
+    }
+    const requestId = ++this.endpointHealthRequestId;
+    const timeout = Math.max(
+      1,
+      Math.min(this.settings?.requestTimeoutSec ?? 5, 5),
+    );
+    this.endpointHealth = "checking";
+    try {
+      await listModels(provider, timeout);
+      if (requestId !== this.endpointHealthRequestId) {
+        return;
+      }
+      this.endpointHealth = "ok";
+    } catch {
+      if (requestId !== this.endpointHealthRequestId) {
+        return;
+      }
+      this.endpointHealth = "error";
+    }
+  }
+
+  clearOutputNotice(): void {
+    if (this.outputNoticeTimer !== undefined) {
+      clearTimeout(this.outputNoticeTimer);
+      this.outputNoticeTimer = undefined;
+    }
+    this.outputNotice = null;
+  }
+
+  dismissError(): void {
+    this.error = null;
+  }
+
+  showOutputNotice(message: string): void {
+    this.clearOutputNotice();
+    this.outputNotice = message;
+    this.outputNoticeTimer = setTimeout(() => {
+      this.outputNotice = null;
+      this.outputNoticeTimer = undefined;
+    }, 1800);
+  }
+
+  /** Copy the clean corrected text with accepted/rejected state applied. */
+  async copyOutput(): Promise<void> {
+    const text = this.output.status === "done" ? this.displayedText : "";
+    if (text.length === 0) {
+      return;
+    }
+    try {
+      await writeClipboardText(text);
+      this.error = null;
+      this.showOutputNotice("Copied");
+    } catch (error) {
+      this.error = `Couldn't copy the text: ${errorMessage(error)}`;
+    }
+  }
+
+  private async readClipboard(): Promise<string | null> {
+    try {
+      return await readClipboardText();
+    } catch (error) {
+      this.error = `Couldn't read the clipboard: ${errorMessage(error)}`;
+      return null;
+    }
+  }
+
+  async pasteFromClipboard(): Promise<void> {
+    const text = await this.readClipboard();
+    if (text === null) {
+      return;
+    }
+    if (text.trim().length === 0) {
+      this.error = "The clipboard has no text to paste.";
+      return;
+    }
+    this.error = null;
+    this.setInputText(text);
+    this.focusInputNonce += 1;
+  }
+
+  async pasteAndProofread(): Promise<void> {
+    const text = await this.readClipboard();
+    if (text === null) {
+      return;
+    }
+    if (text.trim().length === 0) {
+      this.error = "The clipboard has no text to proofread.";
+      return;
+    }
+    this.error = null;
+    this.setInputText(text);
+    this.focusInputNonce += 1;
+    await this.runProofread();
+  }
+
+  async exportOutput(extension: "txt" | "md"): Promise<void> {
+    if (this.output.status !== "done") {
+      return;
+    }
+    const contents = this.displayedText;
+    try {
+      const path = await saveDialog({
+        title: "Export corrected text",
+        defaultPath: `corrected.${extension}`,
+        filters: [
+          {
+            name: extension === "md" ? "Markdown" : "Text",
+            extensions: [extension],
+          },
+        ],
+      });
+      if (typeof path !== "string" || path.length === 0) {
+        return;
+      }
+      const target = /\.[^./\\]+$/.test(path)
+        ? path
+        : `${path}.${extension}`;
+      await exportText(target, contents);
+      this.error = null;
+      this.showOutputNotice("Exported");
+    } catch (error) {
+      this.error = `Couldn't export the text: ${errorMessage(error)}`;
+    }
+  }
+
+  clearAll(): void {
+    this.cancelAutoProofread();
+    if (this.output.status === "streaming") {
+      void stopProofread().catch(() => {});
+    }
+    this.cancelPendingAnalysisPasses();
+    this.resetAnalysisState();
+    this.lastProofreadText = null;
+    this.setInputText("");
+    this.output = emptyOutput();
+    this.outputView = "diff";
+    this.clearOutputNotice();
+    this.error = null;
+    this.focusInputNonce += 1;
+  }
+
+  explanationReason(id: string): string | null {
+    const reason = this.explanation.reasons[id];
+    return reason ? reason : null;
+  }
+
+  setAnalysisTab(tab: AnalysisTab): void {
+    this.analysisTab = tab;
+    if (tab === "style") {
+      void this.ensureStyleAnalysis();
+    }
+  }
+
+  selectRepetition(
+    kind: "word" | "phrase",
+    text: string,
+    variants: string[] = [text],
+  ): void {
+    const current = this.selectedRepetition;
+    if (current && current.kind === kind && current.text === text) {
+      this.selectedRepetition = null;
+      return;
+    }
+    this.selectedRepetition = { kind, text, variants };
+  }
+
+  clearRepetitionSelection(): void {
+    if (this.selectedRepetition !== null) {
+      this.selectedRepetition = null;
+    }
+  }
+
+  setStatsUseOriginal(useOriginal: boolean): void {
+    this.statsUseOriginal = useOriginal;
+  }
+
+  setAnalysisWpm(wpm: number): void {
+    const next = clampReadingWpm(wpm);
+    if (next === this.analysisWpm) {
+      return;
+    }
+    this.analysisWpm = next;
+    if (this.output.status === "done") {
+      void this.refreshLocalAnalysis();
+    }
+  }
+
+  async refreshLocalAnalysis(): Promise<void> {
+    const output = this.output;
+    if (output.status !== "done") {
+      this.analysis = null;
+      this.originalStats = null;
+      this.analysisLoading = false;
+      return;
+    }
+    const requestId = ++this.analysisRequestId;
+    const correctedText = output.text;
+    const sourceText = output.sourceText;
+    const runId = output.runId;
+    const wpm = this.analysisWpm;
+    this.analysisLoading = true;
+    this.analysisError = null;
+    try {
+      const correctedPromise = analyzeText(correctedText, wpm);
+      const originalPromise =
+        sourceText !== correctedText
+          ? analyzeText(sourceText, wpm).catch(() => null)
+          : Promise.resolve(null);
+      const [corrected, original] = await Promise.all([
+        correctedPromise,
+        originalPromise,
+      ]);
+      if (
+        requestId !== this.analysisRequestId ||
+        this.output.status !== "done" ||
+        this.output.runId !== runId ||
+        this.output.text !== correctedText
+      ) {
+        return;
+      }
+      this.analysis = corrected;
+      this.originalStats = original
+        ? original.statistics
+        : corrected.statistics;
+      this.analysisError = null;
+    } catch (error) {
+      if (requestId !== this.analysisRequestId) {
+        return;
+      }
+      this.analysis = null;
+      this.originalStats = null;
+      this.analysisError = `Couldn't analyse the text: ${errorMessage(error)}`;
+    } finally {
+      if (requestId === this.analysisRequestId) {
+        this.analysisLoading = false;
+      }
+    }
+  }
+
+  private resetAnalysisState(): void {
+    this.analysisRequestId += 1;
+    this.styleRequestId += 1;
+    this.explanationRequestId += 1;
+    this.analysis = null;
+    this.originalStats = null;
+    this.analysisLoading = false;
+    this.analysisError = null;
+    this.selectedRepetition = null;
+    this.styleState = emptyStyleState();
+    this.explanation = emptyExplanationState();
+  }
+
+  private cancelPendingAnalysisPasses(): void {
+    this.styleRequestId += 1;
+    this.explanationRequestId += 1;
+    const hasPending =
+      this.styleState.status === "loading" ||
+      this.explanation.status === "loading";
+    if (this.styleState.status === "loading") {
+      this.styleState = { ...emptyStyleState(), key: this.styleState.key };
+    }
+    if (this.explanation.status === "loading") {
+      this.explanation = emptyExplanationState();
+    }
+    if (hasPending) {
+      void cancelAnalysis().catch(() => {});
+    }
+  }
+
+  async ensureStyleAnalysis(): Promise<void> {
+    const output = this.output;
+    if (output.status !== "done" || this.correctionsStale) {
+      return;
+    }
+    const text = output.text;
+    if (text.trim().length === 0) {
+      return;
+    }
+    const key = hashText(text);
+    const cached = this.styleCache[key];
+    if (cached) {
+      if (this.styleState.status !== "done" || this.styleState.key !== key) {
+        this.styleState = { status: "done", data: cached, error: null, key };
+      }
+      return;
+    }
+    if (this.styleState.status === "loading" && this.styleState.key === key) {
+      return;
+    }
+    const settings = this.settings;
+    const preset = this.preset;
+    if (!settings || !preset) {
+      this.styleState = {
+        status: "error",
+        data: null,
+        error: "Settings aren't loaded yet.",
+        key,
+      };
+      return;
+    }
+    if (settings.activeMode === "basic") {
+      this.styleState = {
+        status: "error",
+        data: null,
+        error: "Tone analysis needs Standard or Best with a model.",
+        key,
+      };
+      return;
+    }
+    const requestId = ++this.styleRequestId;
+    this.styleState = { status: "loading", data: null, error: null, key };
+    try {
+      const data = await runStyleAnalysis(
+        text,
+        preset,
+        settings,
+        settings.activeMode,
+      );
+      if (requestId !== this.styleRequestId) {
+        return;
+      }
+      if (
+        this.output.status !== "done" ||
+        hashText(this.output.text) !== key
+      ) {
+        return;
+      }
+      this.styleCache = { ...this.styleCache, [key]: data };
+      this.styleState = { status: "done", data, error: null, key };
+    } catch (error) {
+      if (requestId !== this.styleRequestId) {
+        return;
+      }
+      this.styleState = {
+        status: "error",
+        data: null,
+        error: errorMessage(error),
+        key,
+      };
+    }
+  }
+
+  retryStyleAnalysis(): void {
+    if (this.output.status !== "done" || this.correctionsStale) {
+      return;
+    }
+    const key = hashText(this.output.text);
+    if (this.styleCache[key]) {
+      const next = { ...this.styleCache };
+      delete next[key];
+      this.styleCache = next;
+    }
+    this.styleState = emptyStyleState();
+    void this.ensureStyleAnalysis();
+  }
+
+  async requestExplanation(): Promise<void> {
+    const output = this.output;
+    if (
+      output.status !== "done" ||
+      this.correctionsStale ||
+      output.corrections.length === 0
+    ) {
+      this.explanation = emptyExplanationState();
+      return;
+    }
+    const settings = this.settings;
+    const preset = this.preset;
+    if (!settings || !preset || settings.activeMode === "basic") {
+      this.explanation = emptyExplanationState();
+      return;
+    }
+    const requestId = ++this.explanationRequestId;
+    const runId = output.runId;
+    this.explanation = {
+      status: "loading",
+      summary: null,
+      reasons: {},
+      error: null,
+    };
+    try {
+      const result = await runExplanation(
+        output.corrections,
+        preset,
+        settings,
+        settings.activeMode,
+      );
+      if (
+        requestId !== this.explanationRequestId ||
+        this.output.status !== "done" ||
+        this.output.runId !== runId
+      ) {
+        return;
+      }
+      const reasons: Record<string, string> = {};
+      for (const item of result.reasons) {
+        reasons[item.hunkId] = item.reason;
+      }
+      this.explanation = {
+        status: "done",
+        summary: result.summary,
+        reasons,
+        error: null,
+      };
+    } catch (error) {
+      if (requestId !== this.explanationRequestId) {
+        return;
+      }
+      this.explanation = {
+        status: "error",
+        summary: null,
+        reasons: {},
+        error: errorMessage(error),
+      };
+    }
+  }
+
+  retryExplanation(): void {
+    if (this.output.status !== "done" || this.correctionsStale) {
+      return;
+    }
+    void this.requestExplanation();
   }
 
   correctionState(id: string): CorrectionState {
@@ -266,9 +792,12 @@ export class AppStore {
       return;
     }
     this.error = null;
+    void this.checkEndpointHealth();
     // If the user started a new run while the save was in flight, keep its
     // output instead of clearing it.
     if (this.output.runId === runIdAtStart) {
+      this.cancelPendingAnalysisPasses();
+      this.resetAnalysisState();
       this.output = emptyOutput();
       this.outputView = "diff";
     }
@@ -280,6 +809,8 @@ export class AppStore {
     }
     this.inputText = text;
     this.cancelAutoProofread();
+    this.cancelPendingAnalysisPasses();
+    this.clearOutputNotice();
   }
 
   updatePreset(patch: Partial<Preset>): void {
@@ -318,12 +849,29 @@ export class AppStore {
       return;
     }
     this.cancelAutoProofread();
+    this.cancelPendingAnalysisPasses();
+    this.clearOutputNotice();
     this.lastProofreadText = text;
     this.requestLint();
     if (settings.activeMode === "basic") {
+      this.resetAnalysisState();
+      const basicRunId = this.nextRunId++;
+      this.output = {
+        ...emptyOutput(),
+        status: "done",
+        runId: basicRunId,
+        sourceText: text,
+        text,
+      };
+      this.outputView = "diff";
+      void this.refreshLocalAnalysis();
+      if (this.analysisTab === "style") {
+        void this.ensureStyleAnalysis();
+      }
       return;
     }
 
+    this.resetAnalysisState();
     const runId = this.nextRunId++;
     const modeConfig =
       settings.activeMode === "standard" ? settings.modes.standard : settings.modes.best;
@@ -346,6 +894,7 @@ export class AppStore {
           error: errorMessage(error),
         };
       }
+      void this.checkEndpointHealth();
     }
   }
 
@@ -394,6 +943,7 @@ export class AppStore {
     }
     switch (event.kind) {
       case "started":
+        this.endpointHealth = "ok";
         this.output = {
           ...output,
           provider: event.provider ?? output.provider,
@@ -414,6 +964,7 @@ export class AppStore {
         };
         break;
       case "done": {
+        this.endpointHealth = "ok";
         const corrections = event.diff?.corrections ?? [];
         const correctionStates: Record<string, CorrectionState> = {};
         for (const correction of corrections) {
@@ -435,6 +986,12 @@ export class AppStore {
           totalMs: event.totalMs ?? output.totalMs,
         };
         this.outputView = "diff";
+        this.resetAnalysisState();
+        void this.refreshLocalAnalysis();
+        void this.requestExplanation();
+        if (this.analysisTab === "style") {
+          void this.ensureStyleAnalysis();
+        }
         break;
       }
       case "error":
@@ -444,6 +1001,7 @@ export class AppStore {
           error: event.message ?? "The model request failed.",
           retryNote: null,
         };
+        void this.checkEndpointHealth();
         break;
       case "cancelled":
         this.output = { ...output, status: "cancelled", retryNote: null };
@@ -648,6 +1206,7 @@ export class AppStore {
     this.settings = settings;
     this.error = null;
     applyTheme(settings.theme);
+    void this.checkEndpointHealth();
   }
 
   setLintCounts(harperCount: number, valeCount: number): void {

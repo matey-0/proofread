@@ -135,7 +135,7 @@ Enums, matching the Kagi UI:
 - `readingLevel`: `std`, `a1`, `a2`, `b1`, `b2`, `c1`, `c2`. Labels: Std, A1, A2, B1, B2, C1, C2 – Mastery. Each level has a one-line description shown under the slider (C2: full range of vocabulary including idioms, nuanced expressions and sophisticated structures).
 - `writingStyle`: `general`, `academic`, `business`, `casual`, `creative`, `email`.
 - `correctionLevel`:
-  - `light`: fix only clear errors in grammar and spelling.
+  - `light`: fix only clear errors in grammar, spelling and punctuation; never add, remove or replace words unless the text is ungrammatical without the change.
   - `standard`: fix errors and improve clarity and readability.
   - `comprehensive`: thorough editing including style and tone improvements.
 - `context`: free text, max 500 characters, with a live counter (“17/500”).
@@ -183,7 +183,7 @@ A rule-based checker found these issues. Fix each one unless doing so would viol
 
 Fragments:
 
-- `light`: “Fix only clear errors in grammar, spelling and punctuation. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged.”
+- `light`: “Fix only clear errors in grammar, spelling and punctuation. Do not add, remove or replace words unless the text is ungrammatical without the change. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have "and" or "or".” Keep these rules general; never mention sample text.
 - `standard`: “Fix all errors and make small changes that improve clarity and readability. Keep sentence structure where it works.”
 - `comprehensive`: “Edit thoroughly, including style, tone, flow and concision, while keeping the author’s meaning.”
 - Reading level: for `c2`, “Do not simplify vocabulary or sentence structure.” For lower levels, “Prefer vocabulary and structures appropriate to CEFR {level}.” `std` adds no instruction.
@@ -201,26 +201,26 @@ Fragments:
 
 ```json
 {
-  "tone": { "label": "informal|neutral|formal|...", "description": "string" },
+  "tone": { "label": "informal|neutral|formal", "description": "string" },
   "voiceNote": "string"
 }
 ```
 
-Active/passive percentages are computed locally (see below); the LLM only supplies the prose note.
+`tone.label` MUST be one of `informal`, `neutral`, `formal`. `tone.description` MUST be one sentence explaining the tone and citing specific features from the text (words, phrasing, punctuation or sentence structure) as evidence. Active/passive percentages are computed locally (see below); the LLM only supplies the prose note.
 
 ## 8. Local analysis (no LLM)
 
 **Repetition tab**
 
-- Repeated words: lowercase, strip stopwords, lemma-lite (strip common suffixes), flag words used 3+ times within the text. Severity Low for 3–4, Medium for 5–7, High for 8+. Scale thresholds with text length (use occurrences per 100 words as a tiebreaker).
-- Repeated phrases: n-grams of 3–6 words, any repeated twice or more, longest-match wins (e.g. “when I was little”).
+- Repeated words: lowercase, strip stopwords, lemma-lite (strip common suffixes), flag words used 3+ times within the text. Severity is Low for 3–4 uses (always, regardless of text length), Medium for 5–7, High for 8+.
+- Repeated phrases: n-grams of 3–6 words, any repeated twice or more, longest-match wins (e.g. “when I was little”). Also report two-word proper names (such as a title) used twice or more, without flagging ordinary pairs like “of the”.
 - Clicking an item highlights all occurrences in the output pane.
 - A summary sentence at the top is optional; a static template is fine (“N repeated words and M repeated phrases found.”).
 
 **Statistics tab** (all values computed from the *corrected* text, toggleable to original)
 
 - Cards: Words, Characters (abbreviate as 1.1k), Sentences, Read time (default 238 wpm, configurable via the gear icon).
-- Readability: Flesch–Kincaid grade and Flesch reading ease mapped to a label (Elementary, Middle school, High school, College, Graduate) and a 0–100 **Complexity Score** (document the formula in code; a weighted blend of average sentence length, average syllables per word and rare-word ratio is fine).
+- Readability: Flesch–Kincaid grade and Flesch reading ease mapped to a label (Elementary, Middle school, High school, College, Graduate) and a 0–100 **Complexity Score** (document the formula in code; a weighted blend of average sentence length, average syllables per word and rare-word ratio is fine). Grade bands: Elementary < 6, Middle school 6–<9 (grades 6–8), High school 9–<13 (grades 9–12), College 13–<17, Graduate 17+; decimal grades stay in their band (8.9 Middle school, 9.0 High school).
 - Sentence analysis: average words per sentence; histogram of Short (1–10), Medium (11–20), Long (21+) with the legend text shown under it.
 - Vocabulary diversity: unique words ÷ total words, as a percentage.
 - Average characters per word, with and without spaces.
@@ -267,7 +267,7 @@ Changes apply to the active preset immediately and mark it dirty. Re-run proofre
 
 - Shows the corrected text with the diff inline: removed text in red with strikethrough, added text in green. Toggle button: Diff / Clean.
 - Streaming state: plain text with a subtle cursor, then it swaps to the diff view when Stage C completes.
-- Floating mini-toolbar at the bottom right of the output: Copy (copies the clean corrected text, with accepted/rejected state applied), and Export (save as .txt or .md). No TTS.
+- Bottom toolbar in its own row below the scrollable output (never overlapping the output text): Copy (copies the clean corrected text, with accepted/rejected state applied), and Export (save as .txt or .md). No TTS.
 - Clicking a hunk in the output selects the matching correction card, and vice versa. Each hunk shows an accept/reject popover.
 
 **Analysis panel (below the output, collapsible)**
@@ -301,7 +301,7 @@ Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, 
 ## 12. Vale integration
 
 - Detect with `which vale` or the configured path. Write the input to a temp file (or use stdin with `--ext=.txt`), run with the preset’s `.ini`, parse the JSON object keyed by file.
-- Ship defaults: `default-uk.ini` with `StylesPath = styles`, `MinAlertLevel = suggestion`, a custom style `LocalProof` containing an **Oxford comma** rule and a few plain-style rules (the agent should check the current Vale docs for rule syntax and for which packages, such as Google or write-good, are available via `vale sync` before relying on them).
+- Ship defaults: `default-uk.ini` with `StylesPath = styles`, `MinAlertLevel = suggestion`, a custom style `LocalProof` containing an **Oxford comma** rule (only for lists that already contain “and” or “or”) and a few plain-style rules (the agent should check the current Vale docs for rule syntax and for which packages, such as Google or write-good, are available via `vale sync` before relying on them).
 - Spelling for en-GB is covered by Harper’s British dialect; do not depend on Vale dictionaries unless the user adds them.
 - Prefer a settings screen button “Run `vale sync`” that shells out and streams the output.
 

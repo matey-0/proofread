@@ -39,7 +39,12 @@
   );
   const activePreset = initial?.activePreset ?? "default-uk";
   const activeMode: Mode = initial?.activeMode ?? "best";
-  const theme: Theme = initial?.theme ?? "system";
+  let theme = $state<Theme>(initial?.theme ?? "system");
+  const themeOptions: { value: Theme; label: string }[] = [
+    { value: "system", label: "System" },
+    { value: "light", label: "Light" },
+    { value: "dark", label: "Dark" },
+  ];
   const valePath = initial?.valePath ?? null;
   const requestTimeoutSec = initial?.requestTimeoutSec ?? 120;
 
@@ -432,6 +437,22 @@
         {/each}
       </section>
 
+      <section class="section">
+        <h3>Appearance</h3>
+        <div class="theme-options" role="group" aria-label="Theme">
+          {#each themeOptions as option (option.value)}
+            <button
+              type="button"
+              class="theme-option {theme === option.value ? 'active' : ''}"
+              aria-pressed={theme === option.value}
+              onclick={() => (theme = option.value)}
+            >
+              {option.label}
+            </button>
+          {/each}
+        </div>
+      </section>
+
       {#if saveError}
         <p class="save-error" role="alert">{saveError}</p>
       {/if}
@@ -596,6 +617,34 @@
     color: var(--danger);
     font-size: 13px;
     white-space: pre-wrap;
+  }
+
+  .theme-options {
+    display: flex;
+    gap: 6px;
+  }
+
+  .theme-option {
+    height: 30px;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  .theme-option:hover {
+    color: var(--text);
+    border-color: var(--text-faint);
+  }
+
+  .theme-option.active {
+    color: var(--text);
+    border-color: var(--accent);
+    background: var(--selection);
   }
 
   .primary {

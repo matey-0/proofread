@@ -1,12 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
+  Correction,
+  ExplanationResult,
   LintResult,
+  LocalAnalysis,
   Mode,
   Preset,
   PresetSummary,
   Provider,
   Settings,
+  StyleAnalysis,
 } from "./types";
 
 export function loadConfig(): Promise<AppConfig> {
@@ -69,4 +73,44 @@ export function startProofread(
 
 export function stopProofread(): Promise<boolean> {
   return invoke<boolean>("stop_proofread");
+}
+
+export function analyzeText(text: string, wpm: number): Promise<LocalAnalysis> {
+  return invoke<LocalAnalysis>("analyze_text", { text, wpm });
+}
+
+export function cancelAnalysis(): Promise<void> {
+  return invoke<void>("cancel_analysis");
+}
+
+export function runStyleAnalysis(
+  text: string,
+  preset: Preset,
+  settings: Settings,
+  mode: Mode,
+): Promise<StyleAnalysis> {
+  return invoke<StyleAnalysis>("run_style_analysis", {
+    text,
+    preset,
+    settings,
+    mode,
+  });
+}
+
+export function runExplanation(
+  corrections: Correction[],
+  preset: Preset,
+  settings: Settings,
+  mode: Mode,
+): Promise<ExplanationResult> {
+  return invoke<ExplanationResult>("run_explanation", {
+    corrections,
+    preset,
+    settings,
+    mode,
+  });
+}
+
+export function exportText(path: string, contents: string): Promise<void> {
+  return invoke<void>("write_export_file", { path, contents });
 }

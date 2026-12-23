@@ -211,9 +211,8 @@ pub fn strip_fences(text: &str) -> (String, bool) {
     let mut stripped = false;
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") {
+        if let Some(rest) = trimmed.strip_prefix("```") {
             stripped = true;
-            let rest = &trimmed[3..];
             if let Some(end) = rest.find("```") {
                 let inner = &rest[..end];
                 if !inner.trim().is_empty() {
@@ -234,10 +233,10 @@ pub fn strip_fences(text: &str) -> (String, bool) {
 /// If the model echoed the `<text>` wrapper, keep only its contents.
 pub fn strip_text_tags(text: &str) -> String {
     let trimmed = text.trim();
-    if let Some(inner) = trimmed.strip_prefix("<text>") {
-        if let Some(end) = inner.rfind("</text>") {
-            return inner[..end].to_owned();
-        }
+    if let Some(inner) = trimmed.strip_prefix("<text>")
+        && let Some(end) = inner.rfind("</text>")
+    {
+        return inner[..end].to_owned();
     }
     text.replace("<text>", "").replace("</text>", "")
 }

@@ -167,6 +167,7 @@ pub fn save_settings(config_dir: &Path, settings: &Settings) -> Result<(), Strin
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use crate::test_temp_dir;

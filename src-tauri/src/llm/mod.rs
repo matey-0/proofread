@@ -1,4 +1,5 @@
 pub mod client;
+pub mod json;
 pub mod prompts;
 pub mod stream;
 

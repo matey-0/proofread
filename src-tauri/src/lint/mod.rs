@@ -98,6 +98,7 @@ pub fn lint_text(
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use crate::presets::Preset;

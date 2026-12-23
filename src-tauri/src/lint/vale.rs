@@ -112,10 +112,10 @@ fn missing_binary_notice(configured: Option<&str>) -> String {
 fn log_once(message: &str) {
     static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let logged = LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
-    if let Ok(mut logged) = logged.lock() {
-        if logged.insert(message.to_owned()) {
-            eprintln!("[vale] {message}");
-        }
+    if let Ok(mut logged) = logged.lock()
+        && logged.insert(message.to_owned())
+    {
+        eprintln!("[vale] {message}");
     }
 }
 
@@ -278,10 +278,10 @@ pub fn parse_vale_output(output: &str, source_text: &str) -> Result<Vec<Diagnost
 }
 
 fn describe_vale_failure(stdout: &[u8], stderr: &[u8]) -> String {
-    if let Ok(error) = serde_json::from_slice::<ValeErrorOutput>(stdout) {
-        if let Some(text) = error.text.filter(|text| !text.trim().is_empty()) {
-            return text.trim().to_owned();
-        }
+    if let Ok(error) = serde_json::from_slice::<ValeErrorOutput>(stdout)
+        && let Some(text) = error.text.filter(|text| !text.trim().is_empty())
+    {
+        return text.trim().to_owned();
     }
     for bytes in [stderr, stdout] {
         let text = String::from_utf8_lossy(bytes);

@@ -1,14 +1,20 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import CorrectionsTab from "../components/CorrectionsTab.svelte";
+  import AnalysisPanel from "../components/AnalysisPanel.svelte";
   import InputPane from "../components/InputPane.svelte";
   import OutputPane from "../components/OutputPane.svelte";
   import SettingsDialog from "../components/SettingsDialog.svelte";
   import StatusBar from "../components/StatusBar.svelte";
   import TopBar from "../components/TopBar.svelte";
   import { app } from "$lib/stores/app.svelte";
-  import type { LlmEvent } from "$lib/types";
+  import type { LlmEvent, Mode } from "$lib/types";
+
+  const modeShortcuts: Record<string, Mode> = {
+    "1": "basic",
+    "2": "standard",
+    "3": "best",
+  };
 
   let unlisten: UnlistenFn | undefined;
   let disposed = false;
@@ -17,6 +23,7 @@
     if (event.isComposing) {
       return;
     }
+    const key = event.key.toLowerCase();
     if (
       event.ctrlKey &&
       !event.altKey &&
@@ -38,14 +45,64 @@
       app.closePresetPopover();
       return;
     }
-    if (event.ctrlKey && event.key === "Enter" && !event.repeat) {
+    if (
+      event.ctrlKey &&
+      event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.repeat &&
+      (key === "v" || event.code === "KeyV")
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      void app.pasteAndProofread();
+      return;
+    }
+    if (
+      event.ctrlKey &&
+      event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.repeat &&
+      (key === "c" || event.code === "KeyC")
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      void app.copyOutput();
+      return;
+    }
+    if (
+      event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.repeat &&
+      event.key === "Enter"
+    ) {
       event.preventDefault();
       void app.runProofread();
+      return;
+    }
+    if (
+      event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      !event.repeat
+    ) {
+      const digit = event.code.startsWith("Digit")
+        ? event.code.slice(5)
+        : event.key;
+      const mode = modeShortcuts[digit];
+      if (mode) {
+        event.preventDefault();
+        event.stopPropagation();
+        void app.setMode(mode);
+      }
     }
   }
 
   onMount(() => {
-    window.addEventListener("keydown", onKeydown);
+    window.addEventListener("keydown", onKeydown, { capture: true });
     void listen<LlmEvent>("llm:event", (event) => {
       app.handleLlmEvent(event.payload);
     }).then((stop) => {
@@ -59,7 +116,7 @@
 
   onDestroy(() => {
     disposed = true;
-    window.removeEventListener("keydown", onKeydown);
+    window.removeEventListener("keydown", onKeydown, { capture: true });
     unlisten?.();
   });
 </script>
@@ -68,7 +125,12 @@
   <TopBar />
 
   {#if app.error}
-    <p class="error" role="alert">{app.error}</p>
+    <div class="error" role="alert">
+      <span>{app.error}</span>
+      <button type="button" class="dismiss" onclick={() => app.dismissError()}>
+        Dismiss
+      </button>
+    </div>
   {/if}
 
   {#if app.valeNotice}
@@ -90,7 +152,7 @@
         <div class="output-view">
           <OutputPane />
         </div>
-        <CorrectionsTab />
+        <AnalysisPanel />
       </div>
     </section>
   </div>
@@ -111,7 +173,10 @@
   }
 
   .error {
-    margin: 0;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
     padding: 8px 16px;
     font-size: 13px;
     color: var(--danger);
