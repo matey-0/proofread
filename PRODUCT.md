@@ -6,74 +6,73 @@
 
 web
 
-Tauri v2 desktop shell (webview); not a native toolkit UI. Targets Linux, Wayland first with X11 required to work.
+<!-- Tauri v2 desktop shell (web-wrapped native). Per impeccable platform rules, web-wrapped native shells remain `web`. -->
 
 ## Users
 
-Primary: the author, using the app as a personal, private proofreader for their own writing on a local Linux machine.
+Primary (inferred from repo evidence, not user-confirmed — the init interview could not reach the user): the developer/owner as a single-user desktop writer, and privacy-conscious writers who want Kagi Proofread's workflow without sending text to a cloud service. They write and proofread on a Linux desktop and want corrections reviewed one by one, not a silent rewrite.
 
-Secondary (planned, not yet shipped): other Linux desktop users who want a private, local alternative to an online proofreading service. Distribution is anticipated via AppImage and a PKGBUILD.
+Secondary: none confirmed.
 
 ## Product Purpose
 
-A local-first desktop clone of Kagi Proofread. Paste text, get a corrected version plus an itemised list of corrections, each individually acceptable or rejectable. Success is the full Kagi-style paste → proofread → review-diff loop working offline on the user's own machine, with linter feedback in under ~200 ms and the LLM pass streaming.
+Local Proofread is a local-first, native Linux desktop clone of Kagi Proofread (SPEC.md). It combines deterministic linters (Harper, Vale), a user-configured local OpenAI-compatible LLM (ollama, flm, llama.cpp), and pure-code analytics to reproduce the paste → proofread → review-diff workflow: paste text, get a corrected version plus an itemized list of corrections, each individually acceptable or rejectable. Success means: fully offline operation, fast deterministic feedback, and Kagi-parity controls (language, formality, reading level, writing style, correction level, context, Basic/Standard/Best modes).
 
 ## Positioning
 
-Both halves are binding, and neither is negotiable without explicit user approval:
-
-1. **Fully local and private.** Deterministic linters run in-process; the only network traffic is to a user-configured localhost (or LAN) OpenAI-compatible LLM endpoint. No accounts, no cloud, no telemetry, no third-party services.
-2. **Faithful Kagi Proofread parity.** Same workflow and controls as Kagi Proofread: language, formality, reading level, writing style, correction level, free-text context, and the Basic / Standard / Best modes.
-
-A neighboring product cannot truthfully copy both: cloud tools can match the controls but not the local-first privacy guarantee; generic local editors can match the privacy but not the Kagi workflow.
+A neighboring product cannot truthfully copy: proofreading where the text never leaves the machine except calls to a user-configured localhost/LAN LLM endpoint — no accounts, no cloud, no telemetry — while reproducing Kagi Proofread's workflow, controls and diff-review UI. (Inferred from SPEC.md §1 and AGENTS.md; the local-only guarantee is confirmed by repo policy: "Never send user text anywhere except the configured LLM endpoint.")
 
 ## Operating Context
 
-Desktop Linux writing workflow (Arch/CachyOS, Wayland first, X11 must work). The user runs one or more local OpenAI-compatible LLM servers (ollama, llama.cpp, flm) and picks models per mode. The app is invoked as a native window, not a browser tab. Development and packaging on the same machine; SPEC.md is the working agreement between the author and the implementing agent.
+- Arch Linux (CachyOS repos), Wayland first, X11 must work; fish shell for dev commands.
+- Tauri v2 + Svelte 5 (TypeScript, SvelteKit) + CodeMirror 6 UI; Rust backend; Harper runs in-process (`harper-core`); Vale is an external binary, optional at runtime.
+- Target machines run local LLM servers (ollama, flm, llama.cpp) exposing `/v1/chat/completions`; the app queries `GET {base}/v1/models` on first run rather than hardcoding models.
+- Config is plain JSON in `~/.config/local-proofread/` (`settings.json`, `presets/<slug>.json`, `vale/`), hand-editable, created with defaults on load.
+- Keyboard-driven: global shortcuts for proofread, paste+proofread, copy, mode switching, settings, popovers (SPEC.md §9).
+- Mirrors Kagi Proofread's UI and control set closely, including dark theme and native decorations disabled with a custom title-bar drag region.
 
 ## Capabilities and Constraints
 
-Confirmed (from SPEC.md and the implemented codebase):
+Confirmed (SPEC.md, README.md, AGENTS.md):
 
-- Deterministic lint stage always runs, in-process (Harper) plus Vale when installed; Works with no LLM server running (Basic mode).
-- LLM rewrite stage via user-configured OpenAI-compatible endpoint; Basic (no LLM) / Standard / Best modes; Standard/Best add the explanation pass; Best adds a post-check verification pass.
-- Controls: language (en-GB/US/CA/AU), formality, reading level (Std/A1–C2), writing style, correction level (light/standard/comprehensive), 500-char free-text context, linter grounding toggle.
-- Corrections are individually acceptable/rejectable; reject-all returns the original byte-for-byte; output rebuilt from original-offset hunks, never by mutating offsets.
-- Config is plain JSON in `~/.config/proofread/`; models are never hardcoded except first-run defaults; the first run queries `GET /v1/models`.
-- Offline only: the only network traffic is to the configured endpoint. User text is never sent anywhere else.
-- English only in v1 (language field designed to admit more later). No TTS, dictation, or on-screen keyboard.
-- UTF-16 code-unit offsets across the Rust/JS boundary; offset conversion is centralised and unit-tested.
-- Non-goals (v1): TTS/dictation/keyboard icons, cloud providers, accounts, sync, telemetry, non-English languages.
+- Goals: paste → corrected text + itemized corrections with per-correction accept/reject; fully offline except the configured LLM endpoint; linter results < 200 ms while typing; Basic/Standard/Best modes mirroring Kagi; small, hackable codebase; plain-file config.
+- Non-goals (v1): TTS, dictation, on-screen keyboard; cloud providers, accounts, sync, telemetry; languages other than English (language field designed to extend).
+- Pipeline: Stage A deterministic lint (Harper + Vale, always runs) → Stage B LLM rewrite (skipped in Basic) → Stage C word-level diff into corrections → Stage D explanation pass (Standard/Best) → Stage E verification (Best). Analysis tabs: repetition, statistics, readability, voice — local/pure Rust, LLM only for readability/tone/style on demand.
+- Constraints: UTF-16 code-unit offsets across the Rust/JS boundary; SPEC.md is the single source of truth (MUST/SHOULD language is binding); prompt text lives in one file with snapshot tests; prefer small pure functions in `diff.rs` and `analysis/*`; Markdown/exception: ask before adding dependencies > ~5 MB or any needing network at runtime; no hardcoded model names or ports outside first-run defaults.
+- Acceptance fixtures and grading corpus live in `samples/` (sample1–3 with expected outputs; readability corpus with `kagi.csv`).
+- Packaging targets: AppImage and Arch PKGBUILD.
 
-Undecided / open:
+Undecided / open (not confirmed):
 
-- Public distribution timing and audience beyond the author (AppImage/PKGBUILD packaging exists but no release has shipped).
-- Any accessibility standard beyond what SPEC.md already implies (see Accessibility & Inclusion).
+- Whether to ever ship beyond the owner's own machine (distribution scope).
+- Whether Vale rule packages beyond the shipped `LocalProof` style will be bundled or user-synced.
 
 ## Brand Commitments
 
-- Name: Local Proofread. App ID/binary: `proofread`.
-- SPEC.md is the binding product and behaviour reference; Kagi Proofread is the explicit reference product being cloned (its UI is the baseline for the preset popover and overall layout).
-- No separate brand identity exists; the incumbent dark UI (system font stack, flat surfaces, single blue accent) is the de facto identity. Do not invent a logo, palette or new brand unprompted.
-- Voice: plain, functional, no marketing language.
+- Name: "Local Proofread" (binary/package `local-proofread`).
+- SPEC.md is the binding reference for behavior and layout; where SPEC says MUST, it is binding.
+- Kagi Proofread is the explicit reference for controls, layout and "Kagi's look" (preset popover top part, correction cards, segmented Basic/Standard/Best control). Reproduce faithfully; do not reimagine.
+- Dark theme by default, follows system theme; native window decorations disabled.
+- No brand assets beyond `static/favicon.png`; no logo/wordmark commitments confirmed.
 
 ## Evidence on Hand
 
-- `SPEC.md` — source of truth for behaviour, modes, prompts, analysis formulas, milestones.
-- `README.md` — dev/packaging overview.
-- `samples/` — real fixtures and outputs (`sample1..3.*`, `readability/` with readability-scored texts used for evaluation).
-- `packaging/proofread.desktop`, `PKGBUILD`, `static/favicon.png` — packaging assets.
-- Implemented codebase (Tauri v2, Svelte 5, Rust; milestones 1–5 implemented per git history).
-- Absences (do not fabricate): no user research, no testimonials, no press, no usage analytics, no accessibility audit, no logo/brand assets beyond the favicon.
+- `SPEC.md` — design source of truth (architecture, pipeline, UI spec, acceptance criteria).
+- `README.md` — dev commands, packaging, shortcuts.
+- `samples/sample1..3.txt` + `.out.txt` — proofread fixtures; `samples/readability/` — readability/grading corpus with `kagi.csv`.
+- `AGENTS.md` — working agreements (local-only text, no hardcoded models, prompt-file rule, dependency rule, fish).
+- `packaging/`, `PKGBUILD`, `.desktop` file — Linux packaging.
+- Absences (do not fabricate): no DESIGN.md; no user research, testimonials, benchmarks or deployment claims; no marketing site; no confirmed second user.
 
 ## Product Principles
 
-1. **Local-first, always.** Every feature works without network except the user-configured LLM endpoint; deterministic value is never gated behind the model.
-2. **Kagi parity where the spec defines it.** Match the reference workflow and controls rather than inventing new interaction models.
-3. **User text stays on the machine.** No telemetry, no cloud fallbacks, no silent network.
-4. **Plain files, small hackable codebase.** Config is human-readable JSON; prefer small pure functions with unit tests in the high-risk logic (diff, analysis).
-5. **Honest degradation.** Missing Vale binary, failed LLM pass, no server — each produces clear UI state and falls back (e.g. local formula tagged "estimate"), never a crash.
+1. Local-first, always: user text goes nowhere except the user-configured LLM endpoint; offline is a feature, not a fallback.
+2. Kagi parity where it exists: reproduce the proven workflow and controls rather than inventing new ones.
+3. Deterministic first: linters and pure-code analysis carry the baseline; the LLM adds rewrite, not truth.
+4. Small and hackable: plain-file config, readable code, minimal dependencies.
+5. Fast feedback: deterministic results in under 200 ms; the LLM streams; nothing blocks what doesn't need it.
 
 ## Accessibility & Inclusion
 
-No specific standard or user need was established. In practice: full keyboard shortcuts are part of the spec (Ctrl+Enter, Ctrl+Shift+V/C, Alt+1/2/3, Ctrl+,, Esc), the theme follows the system light/dark preference, and body text uses a large readable size in the editor. Treat WCAG AA contrast and keyboard operability as the baseline when touching UI; do not invent stricter commitments without user sign-off.
+- Committed: full keyboard operation with documented shortcuts (Ctrl+Enter, Ctrl+Shift+V/C, Alt+1/2/3, Ctrl+,, Esc); light/dark via system theme (SPEC.md §9).
+- Not established: a formal accessibility standard (WCAG target), screen-reader support, or contrast audit. Treat as open; flag before claiming compliance.
