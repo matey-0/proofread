@@ -27,8 +27,8 @@ A neighboring product cannot truthfully copy: proofreading where the text never 
 - Arch Linux (CachyOS repos), Wayland first, X11 must work; fish shell for dev commands.
 - Tauri v2 + Svelte 5 (TypeScript, SvelteKit) + CodeMirror 6 UI; Rust backend; Harper runs in-process (`harper-core`); Vale is an external binary, optional at runtime.
 - Target machines run local LLM servers (ollama, flm, llama.cpp) exposing `/v1/chat/completions`; the app queries `GET {base}/v1/models` on first run rather than hardcoding models.
-- Config is plain JSON in `~/.config/local-proofread/` (`settings.json`, `presets/<slug>.json`, `vale/`), hand-editable, created with defaults on load.
-- Keyboard-driven: global shortcuts for proofread, paste+proofread, copy, mode switching, settings, popovers (SPEC.md §9).
+- Config is plain JSON in `$XDG_CONFIG_HOME/proofread/` (default `~/.config/proofread/`): `settings.json`, `presets/<slug>.json`, `vale/`; hand-editable, created with defaults on load.
+- Keyboard-driven: in-app shortcuts for proofread, paste+proofread, copy, mode switching, settings, popovers (SPEC.md §9).
 - Mirrors Kagi Proofread's UI and control set closely, including dark theme and native decorations disabled with a custom title-bar drag region.
 
 ## Capabilities and Constraints
@@ -49,7 +49,7 @@ Undecided / open (not confirmed):
 
 ## Brand Commitments
 
-- Name: "Local Proofread" (binary/package `local-proofread`).
+- Name: "Proofread" — SPEC.md titles the project "Local Proofread"; the shipped binary, package (`proofread`), AppImage and desktop entry are `proofread`; bundle identifier `dev.localproofread.app`. There is no separate "Local Proofread" brand asset; treat "Proofread" as the product name.
 - SPEC.md is the binding reference for behavior and layout; where SPEC says MUST, it is binding.
 - Kagi Proofread is the explicit reference for controls, layout and "Kagi's look" (preset popover top part, correction cards, segmented Basic/Standard/Best control). Reproduce faithfully; do not reimagine.
 - Dark theme by default, follows system theme; native window decorations disabled.

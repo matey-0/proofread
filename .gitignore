@@ -14,10 +14,21 @@ node_modules/
 # Tauri generated files
 /src-tauri/gen/
 
-# Local tool dirs (agent/editor state, not shared)
-.opencode/
-.impeccable/
-.cargo/
+# Local tool dirs (agent/editor state, not shared).
+# Note: ignore children, not the dir itself — negating under an
+# excluded parent directory never re-includes anything.
+.opencode/*
+!.opencode/commands/
+!.opencode/skills/
+.opencode/skills/*
+!.opencode/skills/impeccable/
+.opencode/skills/impeccable/*
+!.opencode/skills/impeccable/SKILL.md
+.impeccable/*
+!.impeccable/config.json
+!.impeccable/design.json
+.cargo/*
+!.cargo/config.toml
 *.iml
 
 # OS files
@@ -65,14 +76,3 @@ src/proofread-*/
 
 # Node native build leftovers (tauri deps)
 *.node
-
-# Local tool dirs (agent/editor state, not shared)
-.opencode/
-!.opencode/commands/
-!.opencode/skills/impeccable/SKILL.md
-.impeccable/
-!.impeccable/config.json
-!.impeccable/design.json
-.cargo/
-!.cargo/config.toml
-*.iml
