@@ -205,7 +205,9 @@ fn severity_from_vale(value: &str) -> Severity {
 fn category_for_check(check: &str) -> Category {
     let lower = check.to_ascii_lowercase();
     let rule = lower.rsplit('.').next().unwrap_or(&lower);
-    if rule.contains("comma")
+    if rule.contains("capital") || rule.contains("titlecase") || rule.contains("case") {
+        Category::Capitalisation
+    } else if rule.contains("comma")
         || rule.contains("punct")
         || rule.contains("quote")
         || rule.contains("apostroph")
@@ -544,6 +546,14 @@ mod tests {
         );
         assert_eq!(category_for_check("Vale.Spelling"), Category::Spelling);
         assert_eq!(category_for_check("LocalProof.Grammar"), Category::Grammar);
+        assert_eq!(
+            category_for_check("Microsoft.Capitalization"),
+            Category::Capitalisation
+        );
+        assert_eq!(
+            category_for_check("Vale.TitleCase"),
+            Category::Capitalisation
+        );
     }
 
     #[test]

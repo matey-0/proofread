@@ -70,8 +70,8 @@ Triggered by Ctrl+Enter, the Proofread button, or (linters only) a 300 ms deboun
 1. Tokenise original and corrected text into words, whitespace and punctuation tokens. Run a word-level diff (the `similar` crate, Patience or Myers).
 2. Group adjacent changed tokens into **hunks**. Do not merge separate word changes just because only whitespace separates them (e.g. `laptpop anyways` → `laptop anyway` is two corrections). Split per word unless the combined change is one edit: one side is at most a single word/punctuation token (e.g. `I’d` → `I wouldn’t`), or a single linter diagnostic spans the multi-word change (e.g. `ryzen asi` → `Ryzen AI`).
 3. Each hunk becomes a `Correction { id, origStart, origEnd, orig, replacement, category, severity, explanation?, suggestions[], needsReview }`. `suggestions` carries the linter alternatives behind the hunk (empty for LLM-derived hunks) so a card can offer a different fix; `needsReview` marks cards the linter flagged without an applicable fix.
-4. Categorise: if the hunk overlaps a Harper/Vale diagnostic, take its category (Grammar, Spelling, Punctuation, Style); else classify by heuristic (only punctuation changed → Punctuation; case only → Capitalisation); else `Style`.
-5. Severity: Spelling/Grammar → Medium, Punctuation → Low, Style → Low; High only for Harper lints flagged as such or hunks that change meaning words in Comprehensive mode. Keep this a small lookup table in one file.
+4. Categorise: a change that differs only in capitalisation is `Capitalisation` (never `Punctuation`); otherwise if the hunk overlaps a Harper/Vale diagnostic, take its category (Grammar, Spelling, Punctuation, Capitalisation, Style); else classify by heuristic (only punctuation changed → Punctuation); else `Style`.
+5. Severity: Spelling/Grammar → Medium, Punctuation/Capitalisation → Low, Style → Low; High only for Harper lints flagged as such or hunks that change meaning words in Comprehensive mode. Keep this a small lookup table in one file.
 6. Header shows `N corrections (+A/-R)`, where A and R are the added and removed word counts.
 
 **Basic mode (no LLM): lint corrections**
@@ -105,7 +105,7 @@ Basic mode runs `basic_proofread` (Harper + Vale via `lint_text`, then `build_li
 
 Settings maps each mode to `{ provider, model, temperatureOverride? }`. Do not hardcode model names anywhere except the first-run defaults. First run MUST query `GET {base}/v1/models` and let the user pick from the list.
 
-**Linter grounding** (toggle, default on): inject the Stage A diagnostics into the prompt as a list the model should address, without breaking user context rules.
+**Linter grounding** (toggle, default on): inject the Stage A diagnostics into the prompt as hints, not orders; the model judges each from context, ignores false positives and may choose its own fix when a suggestion is wrong, without breaking user context rules.
 
 ## 6. Presets and data model
 
@@ -144,7 +144,7 @@ Enums, matching the Kagi UI:
 - `readingLevel`: `std`, `a1`, `a2`, `b1`, `b2`, `c1`, `c2`. Labels: Std, A1, A2, B1, B2, C1, C2 – Mastery. Each level has a one-line description shown under the slider (C2: full range of vocabulary including idioms, nuanced expressions and sophisticated structures).
 - `writingStyle`: `general`, `academic`, `business`, `casual`, `creative`, `email`.
 - `correctionLevel`:
-  - `light`: fix only clear errors in grammar, spelling and punctuation; never add, remove or replace words unless the text is ungrammatical without the change.
+  - `light`: fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas; never rephrase, change word choice or “complete” intentional stylistic constructions.
   - `standard`: fix errors and improve clarity and readability.
   - `comprehensive`: thorough editing including style and tone improvements.
 - `context`: free text, max 500 characters, with a live counter (“17/500”).
@@ -185,18 +185,19 @@ Writing style: {style_instruction}
 User rules (highest priority, follow exactly): {context}
 
 {if grounding}
-A rule-based checker found these issues. Fix each one unless doing so would violate the user rules:
+A rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. The user rules take priority:
 {diagnostics_as_list}
 {/if}
 ```
 
 Fragments:
 
-- `light`: “Fix only clear errors in grammar, spelling and punctuation. Do not add, remove or replace words unless the text is ungrammatical without the change. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have "and" or "or".” Keep these rules general; never mention sample text.
+- `light`: “Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not "complete" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have "and" or "or".” Keep these rules general; never mention sample text.
 - `standard`: “Fix all errors and make small changes that improve clarity and readability. Keep sentence structure where it works.”
 - `comprehensive`: “Edit thoroughly, including style, tone, flow and concision, while keeping the author’s meaning.”
 - Reading level: for `c2`, “Do not simplify vocabulary or sentence structure.” For lower levels, “Prefer vocabulary and structures appropriate to CEFR {level}.” `std` adds no instruction.
 - Light level MUST also say “Do not simplify the text even when a reading level is set; only correct errors.” so low reading levels do not rewrite in Light mode.
+- Linter grounding MUST present findings as hints, not orders: the model must judge each from context, ignore false positives and choose its own fix when a suggestion is wrong.
 
 **User message**: the raw text, wrapped in `<text>...</text>`; strip the tags from the response if the model echoes them.
 

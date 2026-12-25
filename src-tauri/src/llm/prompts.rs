@@ -24,7 +24,7 @@ pub fn language_name(language: Language) -> &'static str {
 pub fn correction_instruction(level: CorrectionLevel) -> &'static str {
     match level {
         CorrectionLevel::Light => {
-            "Fix only clear errors in grammar, spelling and punctuation. Do not add, remove or replace words unless the text is ungrammatical without the change. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors."
+            "Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors."
         }
         CorrectionLevel::Standard => {
             "Fix all errors and make small changes that improve clarity and readability. Keep sentence structure where it works."
@@ -176,7 +176,7 @@ fn build_system_prompt_inner(
     }
 
     if preset.ground_with_linters && !diagnostics.is_empty() {
-        prompt.push_str("\nA rule-based checker found these issues. Fix each one unless doing so would violate the user rules:\n");
+        prompt.push_str("\nA rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. The user rules take priority:\n");
         for diagnostic in diagnostics {
             prompt.push_str(&format_diagnostic(diagnostic, text));
             prompt.push('\n');
@@ -452,14 +452,14 @@ You are a meticulous proofreader and editor. Language/dialect: English (UK).
 Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
-Correction level: Fix only clear errors in grammar, spelling and punctuation. Do not add, remove or replace words unless the text is ungrammatical without the change. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
+Correction level: Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
 Formality: Use a standard, neutral register.
 Target reading level: Do not simplify vocabulary or sentence structure.
 Writing style: Keep a general-purpose style suitable for any audience.
 
 User rules (highest priority, follow exactly): Use Oxford commas
 
-A rule-based checker found these issues. Fix each one unless doing so would violate the user rules:
+A rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. The user rules take priority:
 - [Spelling] “teh” → the: ‘teh’ is a common misspelling of ‘the’.
 ";
         assert_eq!(prompt, expected);
@@ -519,11 +519,17 @@ User rules (highest priority, follow exactly): Avoid contractions
     }
 
     #[test]
-    fn light_level_forbids_unnecessary_word_changes_and_scopes_oxford_comma() {
+    fn light_level_fixes_clear_errors_and_forbids_unnecessary_word_changes() {
         let preset = Preset::default();
         let prompt = build_system_prompt(&preset, "Text.", &[]);
         assert!(prompt.contains(
-            "Do not add, remove or replace words unless the text is ungrammatical without the change."
+            "Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas."
+        ));
+        assert!(prompt.contains(
+            "Do not add, remove or replace words except to fix a clear error."
+        ));
+        assert!(prompt.contains(
+            "Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions."
         ));
         assert!(prompt.contains("Lists without a final conjunction are intentional."));
         assert!(
@@ -532,6 +538,15 @@ User rules (highest priority, follow exactly): Avoid contractions
         for sample_text in ["The Mill", "The Gadfly", "when I was little", "Spoon"] {
             assert!(!prompt.contains(sample_text), "{prompt}");
         }
+    }
+
+    #[test]
+    fn grounding_presents_linter_findings_as_hints() {
+        let preset = Preset::default();
+        let prompt = build_system_prompt(&preset, "This is teh best.", &[sample_diagnostic()]);
+        assert!(prompt.contains(
+            "Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong."
+        ));
     }
 
     #[test]
@@ -546,7 +561,7 @@ Return ONLY the corrected text. No preamble, no explanations, no markdown fences
 Strict reminder: your previous reply included extra text or a code fence. Reply with the corrected text and nothing else.
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
-Correction level: Fix only clear errors in grammar, spelling and punctuation. Do not add, remove or replace words unless the text is ungrammatical without the change. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
+Correction level: Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
 Formality: Use a standard, neutral register.
 Writing style: Keep a general-purpose style suitable for any audience.
 ";
@@ -603,7 +618,7 @@ You are a meticulous proofreader and editor. Language/dialect: English (UK).
 Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
-Correction level: Fix only clear errors in grammar, spelling and punctuation. Do not add, remove or replace words unless the text is ungrammatical without the change. Do not rephrase, reorder or change word choice otherwise. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
+Correction level: Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
 Formality: Use a standard, neutral register.
 Target reading level: Do not simplify vocabulary or sentence structure.
 Writing style: Keep a general-purpose style suitable for any audience.

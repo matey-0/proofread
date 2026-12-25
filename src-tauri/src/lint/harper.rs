@@ -23,9 +23,8 @@ pub fn dialect_for(language: Language) -> Dialect {
 pub fn category_for(kind: LintKind) -> Category {
     match kind {
         LintKind::Spelling | LintKind::Typo => Category::Spelling,
-        LintKind::Punctuation | LintKind::Capitalization | LintKind::Formatting => {
-            Category::Punctuation
-        }
+        LintKind::Punctuation | LintKind::Formatting => Category::Punctuation,
+        LintKind::Capitalization => Category::Capitalisation,
         LintKind::Style
         | LintKind::Enhancement
         | LintKind::Readability
@@ -144,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn categories_map_to_four_ui_buckets() {
+    fn categories_map_to_ui_buckets() {
         assert_eq!(category_for(LintKind::Spelling), Category::Spelling);
         assert_eq!(category_for(LintKind::Typo), Category::Spelling);
         assert_eq!(category_for(LintKind::Grammar), Category::Grammar);
@@ -152,7 +151,7 @@ mod tests {
         assert_eq!(category_for(LintKind::Punctuation), Category::Punctuation);
         assert_eq!(
             category_for(LintKind::Capitalization),
-            Category::Punctuation
+            Category::Capitalisation
         );
         assert_eq!(category_for(LintKind::Style), Category::Style);
         assert_eq!(category_for(LintKind::Readability), Category::Style);

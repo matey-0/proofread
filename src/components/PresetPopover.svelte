@@ -82,7 +82,7 @@
     {
       value: "light",
       label: "Light",
-      description: "Fix only clear errors in grammar and spelling.",
+      description: "Fix every clear spelling, grammar, punctuation and capitalisation error.",
     },
     {
       value: "standard",

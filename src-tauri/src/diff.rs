@@ -766,15 +766,15 @@ fn count_words(text: &str) -> usize {
 }
 
 fn category_for_hunk(orig: &str, replacement: &str, overlap: Option<&Diagnostic>) -> Category {
-    if let Some(diagnostic) = overlap {
-        return diagnostic.category;
-    }
     if !orig.is_empty()
         && !replacement.is_empty()
         && orig != replacement
         && orig.to_lowercase() == replacement.to_lowercase()
     {
         return Category::Capitalisation;
+    }
+    if let Some(diagnostic) = overlap {
+        return diagnostic.category;
     }
     if !contains_word(orig) && !contains_word(replacement) {
         return Category::Punctuation;
@@ -1281,6 +1281,18 @@ mod tests {
         assert_eq!(
             capitalization.corrections[0].severity,
             CorrectionSeverity::Low
+        );
+
+        let capitalised_overlap = diff_corrections(
+            "hello world",
+            "Hello world",
+            &[diagnostic(0, 5, Category::Punctuation)],
+            CorrectionLevel::Standard,
+        );
+        assert_eq!(capitalised_overlap.corrections.len(), 1);
+        assert_eq!(
+            capitalised_overlap.corrections[0].category,
+            Category::Capitalisation
         );
 
         let style = diff_corrections(
