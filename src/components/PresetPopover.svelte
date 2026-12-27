@@ -1,77 +1,11 @@
 <script lang="ts">
   import { app } from "$lib/stores/app.svelte";
-  import type {
-    CorrectionLevel,
-    Formality,
-    ReadingLevel,
-    PresetSummary,
-    WritingStyle,
-  } from "$lib/types";
+  import type { CorrectionLevel, Formality, PresetSummary } from "$lib/types";
 
   const formalityOptions: { value: Formality; label: string }[] = [
     { value: "standard", label: "Standard" },
     { value: "formal", label: "Formal" },
     { value: "informal", label: "Informal" },
-  ];
-
-  const readingLevels: {
-    value: ReadingLevel;
-    label: string;
-    tick: string;
-    description: string;
-  }[] = [
-    {
-      value: "std",
-      label: "Std",
-      tick: "Std",
-      description: "No specific reading level; keep the text’s natural vocabulary and structure.",
-    },
-    {
-      value: "a1",
-      label: "A1",
-      tick: "A1",
-      description: "Simple words and very short sentences for beginner readers.",
-    },
-    {
-      value: "a2",
-      label: "A2",
-      tick: "A2",
-      description: "Everyday vocabulary and short, straightforward sentences.",
-    },
-    {
-      value: "b1",
-      label: "B1",
-      tick: "B1",
-      description: "Clear, familiar language with moderate sentence length.",
-    },
-    {
-      value: "b2",
-      label: "B2",
-      tick: "B2",
-      description: "Varied vocabulary and complex sentences for confident readers.",
-    },
-    {
-      value: "c1",
-      label: "C1",
-      tick: "C1",
-      description: "Sophisticated vocabulary and varied structures for advanced readers.",
-    },
-    {
-      value: "c2",
-      label: "C2 – Mastery",
-      tick: "C2 – Mastery",
-      description:
-        "Full range of vocabulary, including idioms, nuanced expressions and sophisticated structures",
-    },
-  ];
-
-  const writingStyleOptions: { value: WritingStyle; label: string }[] = [
-    { value: "general", label: "General" },
-    { value: "academic", label: "Academic" },
-    { value: "business", label: "Business" },
-    { value: "casual", label: "Casual" },
-    { value: "creative", label: "Creative" },
-    { value: "email", label: "Email" },
   ];
 
   const correctionLevels: {
@@ -141,13 +75,6 @@
     return items;
   });
 
-  const readingIndex = $derived.by(() => {
-    const index = readingLevels.findIndex(
-      (level) => level.value === app.preset?.readingLevel,
-    );
-    return index < 0 ? readingLevels.length - 1 : index;
-  });
-  const currentReading = $derived(readingLevels[readingIndex] ?? readingLevels[6]);
   const contextValue = $derived(app.preset?.context ?? "");
   const contextLength = $derived(contextValue.length);
 
@@ -345,66 +272,21 @@
   </section>
 
   <section class="group">
-    <div class="section-head">
-      <h3>Reading Level</h3>
-      <span class="current-reading">{currentReading.label}</span>
-    </div>
-    <div class="reading-slider">
-      <input
-        type="range"
-        min="0"
-        max={readingLevels.length - 1}
-        step="1"
-        value={readingIndex}
-        aria-label="Reading level"
-        aria-valuetext={currentReading.label}
-        style={`--progress: ${(readingIndex / (readingLevels.length - 1)) * 100}%`}
-        oninput={(event) => {
-          const index = Number((event.currentTarget as HTMLInputElement).value);
-          const level = readingLevels[index];
-          if (level) {
-            app.updatePreset({ readingLevel: level.value });
-          }
-        }}
-      />
-      <div class="slider-ticks" aria-hidden="true">
-        {#each readingLevels as level, index (level.value)}
-          <span
-            class={index <= readingIndex ? "tick active" : "tick"}
-            style={`--pos: ${(index / (readingLevels.length - 1)) * 100}%`}
-          ></span>
-        {/each}
-      </div>
-      <div class="tick-labels" aria-hidden="true">
-        {#each readingLevels as level, index (level.value)}
-          <span
-            class={`tick-label${index === readingIndex ? " active" : ""}${index === 0 ? " first" : ""}${index === readingLevels.length - 1 ? " last" : ""}`}
-            style={`--pos: ${(index / (readingLevels.length - 1)) * 100}%`}
-          >
-            {level.tick}
-          </span>
-        {/each}
-      </div>
-    </div>
-    <p class="description">{currentReading.description}</p>
-  </section>
-
-  <div class="two-columns">
-    <section class="group">
-      <h3>Writing Style</h3>
-      <div class="option-list" role="radiogroup" aria-label="Writing style">
-        {#each writingStyleOptions as option (option.value)}
-          <button
-            type="button"
-            role="radio"
-            aria-checked={app.preset?.writingStyle === option.value}
-            class={app.preset?.writingStyle === option.value
-              ? "option selected"
-              : "option"}
-            onclick={() => app.updatePreset({ writingStyle: option.value })}
-          >
-            <span>{option.label}</span>
-            {#if app.preset?.writingStyle === option.value}
+    <h3>Correction Level</h3>
+    <div class="cards" role="radiogroup" aria-label="Correction level">
+      {#each correctionLevels as option (option.value)}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={app.preset?.correctionLevel === option.value}
+          class={app.preset?.correctionLevel === option.value
+            ? "card selected"
+            : "card"}
+          onclick={() => app.updatePreset({ correctionLevel: option.value })}
+        >
+          <span class="card-head">
+            <span class="card-title">{option.label}</span>
+            {#if app.preset?.correctionLevel === option.value}
               <svg
                 class="check"
                 viewBox="0 0 24 24"
@@ -420,49 +302,12 @@
                 <path d="M20 6 9 17l-5-5" />
               </svg>
             {/if}
-          </button>
-        {/each}
-      </div>
-    </section>
-
-    <section class="group">
-      <h3>Correction Level</h3>
-      <div class="cards" role="radiogroup" aria-label="Correction level">
-        {#each correctionLevels as option (option.value)}
-          <button
-            type="button"
-            role="radio"
-            aria-checked={app.preset?.correctionLevel === option.value}
-            class={app.preset?.correctionLevel === option.value
-              ? "card selected"
-              : "card"}
-            onclick={() => app.updatePreset({ correctionLevel: option.value })}
-          >
-            <span class="card-head">
-              <span class="card-title">{option.label}</span>
-              {#if app.preset?.correctionLevel === option.value}
-                <svg
-                  class="check"
-                  viewBox="0 0 24 24"
-                  width="15"
-                  height="15"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2.2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M20 6 9 17l-5-5" />
-                </svg>
-              {/if}
-            </span>
-            <span class="card-description">{option.description}</span>
-          </button>
-        {/each}
-      </div>
-    </section>
-  </div>
+          </span>
+          <span class="card-description">{option.description}</span>
+        </button>
+      {/each}
+    </div>
+  </section>
 
   <section class="group">
     <h3>Context</h3>
@@ -687,19 +532,6 @@
     color: var(--text-muted);
   }
 
-  .section-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .current-reading {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--accent);
-  }
-
   .option-list {
     display: flex;
     flex-direction: column;
@@ -736,123 +568,6 @@
   .check {
     color: var(--accent);
     flex-shrink: 0;
-  }
-
-  .reading-slider {
-    display: flex;
-    flex-direction: column;
-    padding-top: 2px;
-  }
-
-  .reading-slider input[type="range"] {
-    appearance: none;
-    width: 100%;
-    height: 18px;
-    margin: 0;
-    background: transparent;
-    cursor: pointer;
-  }
-
-  .reading-slider input[type="range"]::-webkit-slider-runnable-track {
-    height: 4px;
-    border-radius: 3px;
-    background: linear-gradient(
-      to right,
-      var(--accent) 0 var(--progress),
-      var(--border) var(--progress) 100%
-    );
-  }
-
-  .reading-slider input[type="range"]::-webkit-slider-thumb {
-    appearance: none;
-    width: 14px;
-    height: 14px;
-    margin-top: -5px;
-    border: 2px solid var(--bg-output);
-    border-radius: 50%;
-    background: var(--accent);
-  }
-
-  .reading-slider input[type="range"]::-moz-range-track {
-    height: 4px;
-    border-radius: 3px;
-    background: var(--border);
-  }
-
-  .reading-slider input[type="range"]::-moz-range-progress {
-    height: 4px;
-    border-radius: 3px;
-    background: var(--accent);
-  }
-
-  .reading-slider input[type="range"]::-moz-range-thumb {
-    width: 11px;
-    height: 11px;
-    border: 2px solid var(--bg-output);
-    border-radius: 50%;
-    background: var(--accent);
-  }
-
-  .slider-ticks {
-    position: relative;
-    height: 6px;
-    margin: 0 7px;
-  }
-
-  .tick {
-    position: absolute;
-    top: 0;
-    left: var(--pos);
-    width: 2px;
-    height: 6px;
-    border-radius: 3px;
-    background: var(--border);
-    transform: translateX(-50%);
-  }
-
-  .tick.active {
-    background: var(--accent);
-  }
-
-  .tick-labels {
-    position: relative;
-    height: 16px;
-    margin: 3px 7px 0;
-  }
-
-  .tick-label {
-    position: absolute;
-    left: var(--pos);
-    transform: translateX(-50%);
-    font-size: 11px;
-    color: var(--text-faint);
-    white-space: nowrap;
-  }
-
-  .tick-label.first {
-    transform: none;
-  }
-
-  .tick-label.last {
-    transform: translateX(-100%);
-  }
-
-  .tick-label.active {
-    color: var(--text);
-    font-weight: 600;
-  }
-
-  .description {
-    margin: 2px 0 0;
-    font-size: 12px;
-    line-height: 1.4;
-    color: var(--text-muted);
-  }
-
-  .two-columns {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
-    gap: 16px;
   }
 
   .cards {

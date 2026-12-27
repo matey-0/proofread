@@ -11,7 +11,7 @@ This document is the single source of truth for the implementing agent (OpenCode
 - Paste text, get a corrected version plus an itemised list of corrections, each individually acceptable or rejectable.
 - Fully offline. The only network traffic is to a user-configured localhost (or LAN) LLM endpoint.
 - Fast feedback: linter results appear in under 200 ms while typing; the LLM pass streams.
-- Mirror Kagi Proofread’s controls: language, formality, reading level, writing style, correction level, free-text context, and the Basic / Standard / Best modes.
+- Mirror Kagi Proofread’s controls: language, formality, correction level, free-text context, and the Basic / Standard / Best modes. Reading level and writing style are fixed at `c2` (Mastery) and `general` with no UI control.
 - Small, hackable codebase. Config is plain files.
 
 **Non-goals (v1)**
@@ -161,8 +161,8 @@ Enums, matching the Kagi UI:
 
 - `language`: `en-GB`, `en-US`, `en-CA`, `en-AU`. The Harper dialect follows it.
 - `formality`: `standard`, `formal`, `informal`.
-- `readingLevel`: `std`, `a1`, `a2`, `b1`, `b2`, `c1`, `c2`. Labels: Std, A1, A2, B1, B2, C1, C2 – Mastery. Each level has a one-line description shown under the slider (C2: full range of vocabulary including idioms, nuanced expressions and sophisticated structures).
-- `writingStyle`: `general`, `academic`, `business`, `casual`, `creative`, `email`.
+- `readingLevel`: `std`, `a1`, `a2`, `b1`, `b2`, `c1`, `c2`. Kept at `c2` (C2 – Mastery: full range of vocabulary including idioms, nuanced expressions and sophisticated structures); no UI control.
+- `writingStyle`: `general`, `academic`, `business`, `casual`, `creative`, `email`. Kept at `general`; no UI control.
 - `correctionLevel`:
   - `light`: fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas; never rephrase, change word choice or “complete” intentional stylistic constructions.
   - `standard`: fix errors and improve clarity and readability.
@@ -318,10 +318,9 @@ Dark theme by default, follow system theme. Native window decorations are disabl
 
 1. Preset picker at the top: select, save, save as, rename, delete.
 2. Formality: vertical list (Standard / Formal / Informal) with a check on the selection.
-3. Reading Level: label of the current level, a 7-stop slider (Std, A1, A2, B1, B2, C1, C2) with tick marks and the level description below.
-4. Two columns: Writing Style list (left) and Correction Level cards with descriptions (right). The selected one has an accent outline and check.
-5. Context textarea with a counter (max 500).
-6. Below the fold: toggles for “Use Harper”, “Use Vale”, “Ground LLM with linter results”. Keep Kagi’s look for the top part.
+3. Correction Level cards with descriptions. The selected one has an accent outline and check.
+4. Context textarea with a counter (max 500).
+5. Below the fold: toggles for “Use Harper”, “Use Vale”, “Ground LLM with linter results”. Keep Kagi’s look for the top part.
 
 Changes apply to the active preset immediately and mark it dirty. Re-run proofread automatically only if the user has pressed Proofread at least once for the current text, and debounce it by 800 ms.
 

@@ -110,3 +110,18 @@ test("Context textarea stays one-way bound to the preset store", () => {
     "Context textarea should have an input handler that updates the preset store",
   );
 });
+
+test("Preset popover omits Writing Style and Reading Level controls", () => {
+  for (const removed of [
+    "Writing Style",
+    "Reading Level",
+    'type="range"',
+    "readingLevel",
+    "writingStyle",
+  ]) {
+    assert.ok(!source.includes(removed), `preset popover should not contain ${removed}`);
+  }
+  for (const kept of ["Formality", "Correction Level", "Context"]) {
+    assert.ok(source.includes(`<h3>${kept}</h3>`), `expected ${kept} section`);
+  }
+});

@@ -16,7 +16,7 @@ Secondary: none confirmed.
 
 ## Product Purpose
 
-Local Proofread is a local-first, native Linux desktop clone of Kagi Proofread (SPEC.md). It combines deterministic linters (Harper, Vale), a user-configured local OpenAI-compatible LLM (ollama, flm, llama.cpp), and pure-code analytics to reproduce the paste → proofread → review-diff workflow: paste text, get a corrected version plus an itemized list of corrections, each individually acceptable or rejectable. Success means: fully offline operation, fast deterministic feedback, and Kagi-parity controls (language, formality, reading level, writing style, correction level, context, Basic/Standard/Best modes).
+Local Proofread is a local-first, native Linux desktop clone of Kagi Proofread (SPEC.md). It combines deterministic linters (Harper, Vale), a user-configured local OpenAI-compatible LLM (ollama, flm, llama.cpp), and pure-code analytics to reproduce the paste → proofread → review-diff workflow: paste text, get a corrected version plus an itemized list of corrections, each individually acceptable or rejectable. Success means: fully offline operation, fast deterministic feedback, and Kagi-parity controls (language, formality, correction level, context, Basic/Standard/Best modes), with reading level fixed at C2 (Mastery) and writing style at General.
 
 ## Positioning
 
