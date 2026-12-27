@@ -175,6 +175,39 @@ fn correction_priority(source: DiagnosticSource) -> u8 {
     }
 }
 
+/// Category precedence when more than one diagnostic covers the same span.
+/// Substantive spelling/grammar findings outrank surface-level capitalisation
+/// and punctuation hints.
+fn category_priority(category: Category) -> u8 {
+    match category {
+        Category::Spelling => 0,
+        Category::Grammar => 1,
+        Category::Capitalisation => 2,
+        Category::Punctuation => 3,
+        Category::Style => 4,
+    }
+}
+
+fn diagnostic_rank(diagnostic: &Diagnostic) -> (u8, u8) {
+    (
+        correction_priority(diagnostic.source),
+        category_priority(diagnostic.category),
+    )
+}
+
+fn best_diagnostic<'a, I>(diagnostics: I) -> Option<&'a Diagnostic>
+where
+    I: IntoIterator<Item = &'a Diagnostic>,
+{
+    diagnostics.into_iter().min_by_key(|diagnostic| {
+        (
+            diagnostic_rank(diagnostic),
+            std::cmp::Reverse(diagnostic.end),
+            diagnostic.start,
+        )
+    })
+}
+
 fn correction_severity(diagnostic: &Diagnostic) -> CorrectionSeverity {
     match diagnostic.severity {
         DiagnosticSeverity::Error => CorrectionSeverity::High,
@@ -231,17 +264,22 @@ pub fn build_lint_corrections(
     original: &str,
     diagnostics: &[Diagnostic],
 ) -> (Vec<LintCorrection>, Vec<LintCorrection>) {
+    // Group overlapping non-style diagnostics on the same span into one card,
+    // keeping the highest-ranking diagnostic's category and explanation while
+    // merging all of their suggestions. Style advice is listed separately and
+    // never blocks a concrete fix.
     let mut order: Vec<usize> = (0..diagnostics.len()).collect();
     order.sort_by(|&a, &b| {
-        correction_priority(diagnostics[a].source)
-            .cmp(&correction_priority(diagnostics[b].source))
-            .then_with(|| diagnostics[a].start.cmp(&diagnostics[b].start))
-            .then_with(|| diagnostics[a].end.cmp(&diagnostics[b].end))
+        let da = &diagnostics[a];
+        let db = &diagnostics[b];
+        diagnostic_rank(da)
+            .cmp(&diagnostic_rank(db))
+            .then_with(|| da.start.cmp(&db.start))
+            .then_with(|| db.end.cmp(&da.end))
             .then_with(|| a.cmp(&b))
     });
 
-    let mut kept: Vec<(usize, usize)> = Vec::new();
-    let mut corrections: Vec<LintCorrection> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut style_advice: Vec<LintCorrection> = Vec::new();
 
     for index in order {
@@ -249,26 +287,94 @@ pub fn build_lint_corrections(
         if diagnostic.start >= diagnostic.end {
             continue;
         }
-        let is_style = diagnostic.category == Category::Style;
-        // Style advice covers whole phrases and must never block a concrete
-        // fix; it is listed for the Style tab on its own.
-        if !is_style
-            && kept
-                .iter()
-                .any(|(start, end)| spans_overlap(*start, *end, diagnostic.start, diagnostic.end))
-        {
+        if diagnostic.category == Category::Style {
+            let id = format!("lint-{}", index + 1);
+            let flagged = utf16_slice(original, diagnostic.start, diagnostic.end);
+            style_advice.push(lint_correction(
+                id,
+                diagnostic,
+                flagged,
+                String::new(),
+                needs_review_message(diagnostic),
+                suggestion_options(diagnostic),
+                true,
+            ));
             continue;
         }
-        let id = format!("lint-{}", index + 1);
-        let flagged = utf16_slice(original, diagnostic.start, diagnostic.end);
-        let suggestions = suggestion_options(diagnostic);
-        let replacement = if is_style {
-            None
+        if let Some(group) = groups.iter_mut().find(|group| {
+            group.iter().any(|&other| {
+                spans_overlap(
+                    diagnostics[other].start,
+                    diagnostics[other].end,
+                    diagnostic.start,
+                    diagnostic.end,
+                )
+            })
+        }) {
+            group.push(index);
         } else {
-            auto_replacement(diagnostic, &flagged)
-        };
+            groups.push(vec![index]);
+        }
+    }
+
+    let mut corrections: Vec<LintCorrection> = Vec::new();
+    for group in groups {
+        let primary_index = *group
+            .iter()
+            .min_by_key(|&&index| {
+                (
+                    diagnostic_rank(&diagnostics[index]),
+                    std::cmp::Reverse(diagnostics[index].end),
+                    index,
+                )
+            })
+            .expect("group is non-empty");
+        let diagnostic = &diagnostics[primary_index];
+        let id = format!("lint-{}", primary_index + 1);
+        let flagged = utf16_slice(original, diagnostic.start, diagnostic.end);
+
+        let has_substantive = group.iter().any(|&index| {
+            matches!(
+                diagnostics[index].category,
+                Category::Spelling | Category::Grammar
+            )
+        });
+        let mut suggestions: Vec<SuggestionOption> = Vec::new();
+        let mut replacement: Option<String> = None;
+        let mut by_rank: Vec<usize> = group.clone();
+        by_rank.sort_by_key(|&index| {
+            (
+                diagnostic_rank(&diagnostics[index]),
+                std::cmp::Reverse(diagnostics[index].end),
+                index,
+            )
+        });
+        for &index in &by_rank {
+            let member = &diagnostics[index];
+            // A bare capitalisation or punctuation hint on a word flagged as
+            // misspelled is never a valid fix.
+            if has_substantive
+                && !matches!(
+                    member.category,
+                    Category::Spelling | Category::Grammar
+                )
+            {
+                continue;
+            }
+            if replacement.is_none() {
+                replacement = auto_replacement(member, &flagged);
+            }
+            for option in suggestion_options(member) {
+                if !suggestions.iter().any(|existing| {
+                    existing.replacement == option.replacement && existing.label == option.label
+                }) {
+                    suggestions.push(option);
+                }
+            }
+        }
+
         let needs_review = replacement.is_none();
-        let correction = lint_correction(
+        corrections.push(lint_correction(
             id,
             diagnostic,
             flagged,
@@ -276,13 +382,7 @@ pub fn build_lint_corrections(
             needs_review_message(diagnostic),
             suggestions,
             needs_review,
-        );
-        if is_style {
-            style_advice.push(correction);
-            continue;
-        }
-        kept.push((diagnostic.start, diagnostic.end));
-        corrections.push(correction);
+        ));
     }
 
     corrections.sort_by(|a, b| {
@@ -750,14 +850,15 @@ fn overlaps(diagnostic: &Diagnostic, start: usize, end: usize) -> bool {
     }
 }
 
-fn overlapping_diagnostic(
+fn overlapping_diagnostics(
     start: usize,
     end: usize,
     diagnostics: &[Diagnostic],
-) -> Option<&Diagnostic> {
+) -> Vec<&Diagnostic> {
     diagnostics
         .iter()
-        .find(|diagnostic| overlaps(diagnostic, start, end))
+        .filter(|diagnostic| overlaps(diagnostic, start, end))
+        .collect()
 }
 
 /// True when the correction is backed by a Harper spelling or grammar finding.
@@ -854,7 +955,20 @@ fn contains_word(text: &str) -> bool {
         .any(|token| token.kind == TokenKind::Word)
 }
 
-fn category_for_hunk(orig: &str, replacement: &str, overlap: Option<&Diagnostic>) -> Category {
+fn category_for_hunk(orig: &str, replacement: &str, overlap: &[&Diagnostic]) -> Category {
+    // A spelling or grammar finding outranks a superficial capitalisation
+    // match: `tiths -> This` is a spelling fix, not a capitalisation change.
+    let substantive = best_diagnostic(
+        overlap
+            .iter()
+            .copied()
+            .filter(|diagnostic| {
+                matches!(diagnostic.category, Category::Spelling | Category::Grammar)
+            }),
+    );
+    if let Some(diagnostic) = substantive {
+        return diagnostic.category;
+    }
     if !orig.is_empty()
         && !replacement.is_empty()
         && orig != replacement
@@ -862,7 +976,7 @@ fn category_for_hunk(orig: &str, replacement: &str, overlap: Option<&Diagnostic>
     {
         return Category::Capitalisation;
     }
-    if let Some(diagnostic) = overlap {
+    if let Some(diagnostic) = best_diagnostic(overlap.iter().copied()) {
         return diagnostic.category;
     }
     if !contains_word(orig) && !contains_word(replacement) {
@@ -918,10 +1032,11 @@ pub fn diff_corrections(
 
         let orig_start = byte_to_utf16(original, byte_start);
         let orig_end = byte_to_utf16(original, byte_end);
-        let overlap = overlapping_diagnostic(orig_start, orig_end, diagnostics);
-        let category = category_for_hunk(&orig, &replacement, overlap);
-        let flagged_high =
-            overlap.is_some_and(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error);
+        let overlap = overlapping_diagnostics(orig_start, orig_end, diagnostics);
+        let category = category_for_hunk(&orig, &replacement, &overlap);
+        let flagged_high = overlap
+            .iter()
+            .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error);
         let changes_word = contains_word(&orig) || contains_word(&replacement);
         let severity = severity_for(category, flagged_high, level, changes_word);
 
@@ -1912,6 +2027,115 @@ mod tests {
         assert_eq!(corrections[0].replacement, "THE");
         assert_eq!(style_advice.len(), 1);
         assert_eq!(style_advice[0].category, Category::Style);
+    }
+
+    #[test]
+    fn overlapping_capitalisation_and_spelling_are_categorised_as_spelling() {
+        let original = "tiths is a typo-ridden sentcince.";
+        let corrected = "This is a typo-ridden sentence.";
+        let diagnostics = vec![
+            lint_diagnostic(
+                DiagnosticSource::Harper,
+                0,
+                5,
+                Category::Capitalisation,
+                "This sentence does not start with a capital letter",
+                DiagnosticSeverity::Suggestion,
+                &[("Tiths", "Tiths")],
+            ),
+            lint_diagnostic(
+                DiagnosticSource::Harper,
+                0,
+                5,
+                Category::Spelling,
+                "Not a recognised word",
+                DiagnosticSeverity::Warning,
+                &[("This", "This")],
+            ),
+            lint_diagnostic(
+                DiagnosticSource::Harper,
+                20,
+                29,
+                Category::Spelling,
+                "Did you mean sentence?",
+                DiagnosticSeverity::Warning,
+                &[("sentence", "sentence")],
+            ),
+        ];
+        let result = diff_corrections(original, corrected, &diagnostics, CorrectionLevel::Light);
+        let first = result
+            .corrections
+            .iter()
+            .find(|correction| correction.orig == "tiths")
+            .expect("expected a hunk for 'tiths'");
+        assert_eq!(first.replacement, "This");
+        assert_eq!(first.category, Category::Spelling);
+        assert_eq!(first.severity, CorrectionSeverity::Medium);
+        assert_accept_all("first-word-spelling", original, corrected, &result.corrections);
+    }
+
+    #[test]
+    fn basic_mode_does_not_auto_apply_a_bare_capitalisation_of_a_non_word() {
+        let original = "tiths is a typo-ridden sentcince with many errors. Also, did you know tht i have a laptop with a ryzen ai 9 hx 370 chip. it's decently cpool, and thats how this rproofreading software is working!!!!!! Wowee, what'a thing.";
+        let diagnostics = crate::lint::harper::lint(original, crate::presets::Language::EnGb);
+        let (lint_corrections, _) = build_lint_corrections(original, &diagnostics);
+        let tiths = lint_corrections
+            .iter()
+            .find(|correction| correction.orig == "tiths")
+            .expect("expected a Basic-mode card for 'tiths'");
+        assert_eq!(tiths.category, Category::Spelling);
+        assert!(tiths.needs_review, "{tiths:?}");
+        assert_eq!(tiths.replacement, "", "must not auto-apply 'Tiths'");
+
+        let corrections: Vec<Correction> = lint_corrections
+            .into_iter()
+            .map(as_correction)
+            .collect();
+        let rejected = resolve_output(
+            original,
+            &corrections,
+            &states(corrections.len(), CorrectionState::Rejected),
+        );
+        assert_eq!(rejected.as_bytes(), original.as_bytes());
+    }
+
+    #[test]
+    fn overlapping_lint_cards_merge_suggestions_and_keep_substantive_category() {
+        let original = "tiths is a sentence.";
+        let diagnostics = vec![
+            lint_diagnostic(
+                DiagnosticSource::Harper,
+                0,
+                5,
+                Category::Capitalisation,
+                "Start with a capital letter",
+                DiagnosticSeverity::Suggestion,
+                &[("Tiths", "Tiths")],
+            ),
+            lint_diagnostic(
+                DiagnosticSource::Harper,
+                0,
+                5,
+                Category::Spelling,
+                "Not a recognised word",
+                DiagnosticSeverity::Warning,
+                &[("This", "This"), ("These", "These")],
+            ),
+        ];
+        let (corrections, _) = build_lint_corrections(original, &diagnostics);
+        assert_eq!(corrections.len(), 1, "{corrections:?}");
+        assert_eq!(corrections[0].category, Category::Spelling);
+        assert_eq!(corrections[0].replacement, "");
+        assert!(corrections[0].needs_review);
+        assert_eq!(
+            corrections[0]
+                .suggestions
+                .iter()
+                .map(|option| option.replacement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["This", "These"],
+            "bare capitalisation of a misspelled word is never offered"
+        );
     }
 
     #[test]

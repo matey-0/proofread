@@ -3,7 +3,7 @@ use std::sync::{Mutex, OnceLock};
 
 use harper_core::linting::{Lint, LintGroup, LintKind, Linter, Suggestion};
 use harper_core::parsers::PlainEnglish;
-use harper_core::spell::FstDictionary;
+use harper_core::spell::{Dictionary, FstDictionary};
 use harper_core::{Dialect, Document};
 
 use crate::offsets::OffsetIndex;
@@ -84,6 +84,85 @@ fn lint_groups() -> &'static Mutex<HashMap<Language, LintGroup>> {
     GROUPS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// True when the lint only changes the first letter of the flagged word from
+/// lowercase to uppercase, which is what `SentenceCapitalization` proposes.
+fn is_plain_first_letter_capitalisation(lint: &Lint, source: &[char]) -> bool {
+    if lint.lint_kind != LintKind::Capitalization || lint.suggestions.len() != 1 {
+        return false;
+    }
+    let flagged = lint.get_str(source);
+    let mut chars = flagged.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_lowercase() {
+        return false;
+    }
+    let mut expected = first.to_uppercase().collect::<String>();
+    expected.push_str(chars.as_str());
+    matches!(&lint.suggestions[0], Suggestion::ReplaceWith(replacement)
+        if replacement.iter().collect::<String>() == expected)
+}
+
+/// Harper's `SentenceCapitalization` proposes a blind first-letter uppercase
+/// even when the first word of a sentence is not a word at all (for example
+/// `tiths` → `Tiths`). Meanwhile `SpellCheck` can skip that span, leaving only
+/// the bogus capitalisation hint.
+///
+/// When a plain capitalisation lint flags a word missing from the curated
+/// dictionary, replace it with a suggestion-less `Spelling` lint so the word is
+/// reported as an unrecognised word rather than a capitalisation error. Basic
+/// mode then shows a needs-review card and the LLM is asked to infer the real
+/// word from context instead of echoing `Tiths`.
+fn amend_blind_capitalisation(lints: &mut [Lint], source: &[char]) {
+    let dictionary = FstDictionary::curated();
+    for lint in lints.iter_mut() {
+        if !is_plain_first_letter_capitalisation(lint, source) {
+            continue;
+        }
+        let flagged: String = lint.get_str(source).chars().collect();
+        if dictionary.contains_word_str(&flagged)
+            || dictionary.contains_word_str(&flagged.to_lowercase())
+        {
+            continue;
+        }
+        lint.lint_kind = LintKind::Spelling;
+        lint.suggestions.clear();
+        lint.priority = 31;
+        lint.message = format!(
+            "“{flagged}” is not a recognised word, and the sentence starts here. Choose a real word that fits the sentence."
+        );
+    }
+}
+
+/// Keep distinct lints that overlap the same span instead of discarding all but
+/// one. Deduplicate only identical span + lint kind pairs and order by span,
+/// then longer span first, then substantive categories before capitalisation
+/// and style.
+fn dedupe_and_order_lints(lints: &mut Vec<Lint>) {
+    fn category_rank(kind: LintKind) -> u8 {
+        match kind {
+            LintKind::Spelling | LintKind::Typo => 0,
+            LintKind::Grammar | LintKind::Agreement | LintKind::WordOrder => 1,
+            LintKind::Capitalization => 2,
+            LintKind::Punctuation | LintKind::Formatting => 3,
+            _ => 4,
+        }
+    }
+
+    lints.sort_by_key(|lint| {
+        (
+            lint.span.start,
+            std::cmp::Reverse(lint.span.end),
+            category_rank(lint.lint_kind),
+            lint.priority,
+        )
+    });
+    lints.dedup_by(|later, earlier| {
+        later.span == earlier.span && later.lint_kind == earlier.lint_kind
+    });
+}
+
 /// Lint plain text in-process with Harper.
 ///
 /// Harper spans are character indices with an exclusive end; they are converted
@@ -105,7 +184,8 @@ pub fn lint(text: &str, language: Language) -> Vec<Diagnostic> {
         });
         group.lint(&document)
     };
-    harper_core::remove_overlaps(&mut lints);
+    amend_blind_capitalisation(&mut lints, source_chars);
+    dedupe_and_order_lints(&mut lints);
 
     lints
         .into_iter()
@@ -223,6 +303,85 @@ mod tests {
             american.iter().any(|diagnostic| {
                 utf16_slice(text, diagnostic.start, diagnostic.end) == "colour"
             })
+        );
+    }
+
+    #[test]
+    fn sentence_initial_non_word_is_reported_as_spelling_not_capitalisation() {
+        let text = "tiths is a typo-ridden sentcince with many errors.";
+        let diagnostics = lint(text, Language::EnGb);
+        let first = diagnostics
+            .iter()
+            .find(|diagnostic| utf16_slice(text, diagnostic.start, diagnostic.end) == "tiths")
+            .expect("expected a diagnostic for 'tiths'");
+        assert_eq!(first.category, Category::Spelling, "{diagnostics:?}");
+        assert_eq!(first.severity, Severity::Warning);
+        assert!(
+            first.suggestions.is_empty(),
+            "must not offer a bogus capitalisation or doubtful spelling fix: {:?}",
+            first.suggestions
+        );
+        assert!(
+            first.message.contains("not a recognised word"),
+            "{}",
+            first.message
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| !(diagnostic.category == Category::Capitalisation
+                    && utf16_slice(text, diagnostic.start, diagnostic.end) == "tiths")),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn sentence_initial_real_words_still_get_capitalisation() {
+        let text = "hello world is a perfectly ordinary sentence with several words.";
+        let diagnostics = lint(text, Language::EnGb);
+        let capitalisation = diagnostics
+            .iter()
+            .find(|diagnostic| utf16_slice(text, diagnostic.start, diagnostic.end) == "hello")
+            .expect("expected a capitalisation diagnostic for 'hello'");
+        assert_eq!(capitalisation.category, Category::Capitalisation);
+        assert_eq!(capitalisation.suggestions[0].replacement, "Hello");
+
+        for text in ["i have a laptop.", "npm is a package manager."] {
+            let diagnostics = lint(text, Language::EnGb);
+            assert!(
+                diagnostics.iter().all(|diagnostic| {
+                    !(diagnostic.category == Category::Spelling
+                        && diagnostic.message.contains("not a recognised word"))
+                }),
+                "{text}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_distinct_diagnostics_are_preserved() {
+        let text = "tiths is a typo-ridden sentcince with many errors. Also, did you know tht i have a laptop with a ryzen ai 9 hx 370 chip. it's decently cpool, and thats how this rproofreading software is working!!!!!! Wowee, what'a thing.";
+        let diagnostics = lint(text, Language::EnGb);
+        let i = diagnostics
+            .iter()
+            .find(|diagnostic| utf16_slice(text, diagnostic.start, diagnostic.end) == "i")
+            .expect("expected a diagnostic for 'i'");
+        assert_eq!(i.category, Category::Capitalisation);
+        assert_eq!(i.suggestions[0].replacement, "I");
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                utf16_slice(text, diagnostic.start, diagnostic.end) == "sentcince"
+                    && diagnostic.category == Category::Spelling
+            }),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                utf16_slice(text, diagnostic.start, diagnostic.end) == "tiths"
+                    && diagnostic.category == Category::Spelling
+                    && diagnostic.suggestions.is_empty()
+            }),
+            "{diagnostics:?}"
         );
     }
 

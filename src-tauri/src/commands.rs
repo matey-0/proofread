@@ -1532,6 +1532,100 @@ mod tests {
     }
 
     #[test]
+    fn first_word_non_word_fixture_is_grounded_and_fixed_from_context() {
+        use crate::lint::Category;
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        const INPUT: &str = "tiths is a typo-ridden sentcince with many errors. Also, did you know tht i have a laptop with a ryzen ai 9 hx 370 chip. it's decently cpool, and thats how this rproofreading software is working!!!!!! Wowee, what'a thing.";
+        const CORRECTED: &str = "This is a typo-ridden sentence with many errors. Also, did you know that I have a laptop with a Ryzen AI 9 HX 370 chip? It's decently cool, and that's how this proofreading software is working!!!!!! Wowee, what a thing.";
+
+        let mut preset = Preset::default();
+        preset.correction_level = crate::presets::CorrectionLevel::Light;
+        preset.language = crate::presets::Language::EnGb;
+        preset.enable_vale = false;
+
+        // Stage A: `tiths` is an unrecognised word, not a capitalisation fix.
+        let diagnostics = crate::lint::harper::lint(INPUT, preset.language);
+        let first = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.start == 0 && diagnostic.end == 5)
+            .expect("expected a diagnostic on the first word");
+        assert_eq!(first.category, Category::Spelling);
+        assert!(first.suggestions.is_empty());
+        assert!(first.message.contains("not a recognised word"));
+
+        // Stage B: grounding reports the spelling error and never suggests
+        // capitalising the non-word.
+        let system_prompt = prompts::build_system_prompt(&preset, INPUT, &diagnostics);
+        assert!(!system_prompt.contains("→ Tiths"), "{system_prompt}");
+        assert!(
+            system_prompt.contains("- [Spelling] “tiths”: “tiths” is not a recognised word"),
+            "{system_prompt}"
+        );
+
+        let server = MockServer::start(|request| {
+            let body = request.json();
+            let sent_prompt = body["messages"][0]["content"].as_str().unwrap();
+            assert!(!sent_prompt.contains("→ Tiths"));
+            assert!(sent_prompt.contains("infer the intended word from the sentence"));
+            MockResponse::Sse {
+                chunks: vec![sse_delta(CORRECTED), sse_done()],
+                delay_ms: 0,
+            }
+        });
+        let provider = Provider {
+            id: "test".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let mut events = Vec::new();
+        let outcome = tauri::async_runtime::block_on(proofread_chunks(
+            &provider,
+            "model",
+            INPUT,
+            &diagnostics,
+            &preset,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            1,
+            &mut |event| events.push(event),
+        ))
+        .unwrap();
+        assert_eq!(outcome.corrected, CORRECTED);
+        assert_eq!(server.requests().len(), 1);
+
+        // Stage C: the hunk is a Medium Spelling fix, and accept/reject
+        // roundtrips byte-for-byte.
+        let result = diff::diff_corrections(
+            INPUT,
+            &outcome.corrected,
+            &diagnostics,
+            preset.correction_level,
+        );
+        let first_hunk = result
+            .corrections
+            .iter()
+            .find(|correction| correction.orig == "tiths")
+            .expect("expected a hunk for 'tiths'");
+        assert_eq!(first_hunk.replacement, "This");
+        assert_eq!(first_hunk.category, Category::Spelling);
+        assert_eq!(first_hunk.severity, diff::CorrectionSeverity::Medium);
+
+        let accepted = diff::resolve_output(
+            INPUT,
+            &result.corrections,
+            &vec![diff::CorrectionState::Accepted; result.corrections.len()],
+        );
+        assert_eq!(accepted, CORRECTED);
+        let rejected = diff::resolve_output(
+            INPUT,
+            &result.corrections,
+            &vec![diff::CorrectionState::Rejected; result.corrections.len()],
+        );
+        assert_eq!(rejected.as_bytes(), INPUT.as_bytes());
+    }
+
+    #[test]
     fn truncated_chunk_aborts_the_run_without_partial_output() {
         use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done, sse_finish};
 

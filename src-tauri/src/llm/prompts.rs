@@ -102,14 +102,18 @@ fn category_label(category: Category) -> &'static str {
     }
 }
 
-fn format_diagnostic(diagnostic: &Diagnostic, text: &str) -> String {
+fn format_diagnostic(diagnostic: &Diagnostic, text: &str, hide_suggestions: bool) -> String {
     let span = utf16_slice(text, diagnostic.start, diagnostic.end);
     let label = category_label(diagnostic.category);
-    let replacements: Vec<&str> = diagnostic
-        .suggestions
-        .iter()
-        .map(|suggestion| suggestion.replacement.as_str())
-        .collect();
+    let replacements: Vec<&str> = if hide_suggestions {
+        Vec::new()
+    } else {
+        diagnostic
+            .suggestions
+            .iter()
+            .map(|suggestion| suggestion.replacement.as_str())
+            .collect()
+    };
     if replacements.is_empty() {
         format!("- [{label}] “{span}”: {}", diagnostic.message)
     } else {
@@ -119,6 +123,18 @@ fn format_diagnostic(diagnostic: &Diagnostic, text: &str) -> String {
             diagnostic.message
         )
     }
+}
+
+/// True when a different diagnostic on the same span is a substantive
+/// spelling or grammar finding. A naive capitalisation suggestion on such a
+/// span must never be shown as the fix.
+fn has_substantive_overlap(diagnostic: &Diagnostic, diagnostics: &[Diagnostic]) -> bool {
+    diagnostic.category == Category::Capitalisation
+        && diagnostics.iter().any(|other| {
+            other.start == diagnostic.start
+                && other.end == diagnostic.end
+                && matches!(other.category, Category::Spelling | Category::Grammar)
+        })
 }
 
 /// Build the system prompt for a preset, optionally grounding it with the
@@ -176,9 +192,10 @@ fn build_system_prompt_inner(
     }
 
     if preset.ground_with_linters && !diagnostics.is_empty() {
-        prompt.push_str("\nA rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. The user rules take priority:\n");
+        prompt.push_str("\nA rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. A capitalisation hint on an unrecognised word is not a fix: infer the intended word from the sentence rather than just capitalising it. The user rules take priority:\n");
         for diagnostic in diagnostics {
-            prompt.push_str(&format_diagnostic(diagnostic, text));
+            let hide_suggestions = has_substantive_overlap(diagnostic, diagnostics);
+            prompt.push_str(&format_diagnostic(diagnostic, text, hide_suggestions));
             prompt.push('\n');
         }
     }
@@ -540,7 +557,7 @@ Writing style: Keep a general-purpose style suitable for any audience.
 
 User rules (highest priority, follow exactly): Use Oxford commas
 
-A rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. The user rules take priority:
+A rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. A capitalisation hint on an unrecognised word is not a fix: infer the intended word from the sentence rather than just capitalising it. The user rules take priority:
 - [Spelling] “teh” → the: ‘teh’ is a common misspelling of ‘the’.
 ";
         assert_eq!(prompt, expected);
@@ -628,6 +645,65 @@ User rules (highest priority, follow exactly): Avoid contractions
         assert!(prompt.contains(
             "Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong."
         ));
+        assert!(prompt.contains(
+            "A capitalisation hint on an unrecognised word is not a fix: infer the intended word from the sentence rather than just capitalising it."
+        ));
+    }
+
+    #[test]
+    fn grounding_hides_naive_capitalisation_on_a_spelling_overlap() {
+        let preset = Preset::default();
+        let diagnostics = vec![
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: 0,
+                end: 5,
+                category: Category::Capitalisation,
+                message: "This sentence does not start with a capital letter".to_owned(),
+                suggestions: vec![DiagnosticSuggestion {
+                    label: "Tiths".to_owned(),
+                    replacement: "Tiths".to_owned(),
+                }],
+                severity: Severity::Suggestion,
+                rule: None,
+            },
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: 0,
+                end: 5,
+                category: Category::Spelling,
+                message: "Not a recognised word".to_owned(),
+                suggestions: Vec::new(),
+                severity: Severity::Warning,
+                rule: None,
+            },
+        ];
+        let prompt = build_system_prompt(&preset, "tiths is a sentence.", &diagnostics);
+        assert!(
+            !prompt.contains("→ Tiths"),
+            "a blind uppercase must never be shown as the fix:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("- [Capitalisation] “tiths”: This sentence does not start with a capital letter"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("- [Spelling] “tiths”: Not a recognised word"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn real_harper_diagnostics_ground_the_first_word_as_a_spelling_error() {
+        let preset = Preset::default();
+        let text = "tiths is a typo-ridden sentcince with many errors.";
+        let diagnostics = crate::lint::harper::lint(text, crate::presets::Language::EnGb);
+        let prompt = build_system_prompt(&preset, text, &diagnostics);
+        assert!(!prompt.contains("→ Tiths"), "{prompt}");
+        assert!(
+            prompt.contains("- [Spelling] “tiths”: “tiths” is not a recognised word"),
+            "{prompt}"
+        );
     }
 
     #[test]
