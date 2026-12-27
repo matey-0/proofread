@@ -423,6 +423,9 @@
               <span class="pill severity sev-{item.correction.severity}">
                 {SEVERITY_LABELS[item.correction.severity]}
               </span>
+              {#if item.correction.optional}
+                <span class="pill optional-pill">Optional</span>
+              {/if}
               {#if item.state === "accepted"}
                 <span class="state-label">Accepted</span>
               {:else if item.state === "rejected"}
@@ -929,6 +932,10 @@
 
   .pill.severity.sev-high {
     color: var(--diff-del);
+  }
+
+  .pill.optional-pill {
+    color: var(--accent);
   }
 
   .state-label {

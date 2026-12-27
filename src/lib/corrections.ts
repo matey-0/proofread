@@ -21,6 +21,38 @@ export function correctionState(
   return states[id] ?? "pending";
 }
 
+/** Initial card states: corrections flagged optional start rejected. */
+export function initialCorrectionStates(
+  corrections: Correction[],
+): Record<string, CorrectionState> {
+  const states: Record<string, CorrectionState> = {};
+  for (const correction of corrections) {
+    states[correction.id] = correction.optional ? "rejected" : "pending";
+  }
+  return states;
+}
+
+/**
+ * Merge an optional-correction update from the decision model. Existing user
+ * choices are preserved; untouched pending cards flagged optional become
+ * rejected.
+ */
+export function mergeDecisionStates(
+  states: Record<string, CorrectionState>,
+  corrections: Correction[],
+): Record<string, CorrectionState> {
+  const next = { ...states };
+  for (const correction of corrections) {
+    const current = next[correction.id];
+    if (current === undefined) {
+      next[correction.id] = correction.optional ? "rejected" : "pending";
+    } else if (correction.optional && current === "pending") {
+      next[correction.id] = "rejected";
+    }
+  }
+  return next;
+}
+
 /** Rebuild the output text from the original and the ordered hunk list. */
 export function resolveOutput(
   original: string,

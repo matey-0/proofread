@@ -12,6 +12,7 @@ use crate::diff::{self, Correction, DiffResult, LintCorrection};
 use crate::lint::{Diagnostic, LintResult};
 use crate::llm::chunk;
 use crate::llm::client::{self, CancellationToken};
+use crate::llm::decision;
 use crate::llm::json::{self, ExplanationResult, ReadabilityAssessment, StyleAnalysis};
 use crate::llm::prompts;
 use crate::llm::stream::retry_reason;
@@ -35,6 +36,7 @@ pub enum LlmEventKind {
     Snapshot,
     Retry,
     Done,
+    Decisions,
     Error,
     Cancelled,
 }
@@ -131,6 +133,13 @@ impl LlmEvent {
         Self {
             message: Some(message),
             ..Self::new(run_id, LlmEventKind::Error)
+        }
+    }
+
+    fn decisions(run_id: u32, diff: DiffResult) -> Self {
+        Self {
+            diff: Some(diff),
+            ..Self::new(run_id, LlmEventKind::Decisions)
         }
     }
 
@@ -292,6 +301,48 @@ fn mode_target(settings: &Settings, mode: Mode) -> Result<(Provider, String), St
     Ok((provider, model))
 }
 
+/// Resolve the optional decision-model configuration. Returns `None` when the
+/// check is off or its provider/model is not configured, so the proofread
+/// keeps its corrections unchanged.
+fn decision_target(settings: &Settings) -> Option<(Provider, String)> {
+    let decision = &settings.decision_model;
+    if !decision.enabled {
+        return None;
+    }
+    let provider = Provider::find(&settings.providers, &decision.provider)?.clone();
+    let model = decision.model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    Some((provider, model.to_owned()))
+}
+
+/// Run the optional decision check and return an updated diff only when at
+/// least one correction changed. Any failure leaves the original corrections
+/// untouched.
+async fn optional_decision_update(
+    provider: &Provider,
+    model: &str,
+    original: &str,
+    diff_result: &DiffResult,
+    diagnostics: &[Diagnostic],
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Option<DiffResult> {
+    let updated = decision::check_optional_corrections(
+        provider,
+        model,
+        original,
+        diff_result,
+        diagnostics,
+        timeout,
+        cancel,
+    )
+    .await
+    .ok()?;
+    (updated != *diff_result).then_some(updated)
+}
+
 #[tauri::command]
 pub fn load_config() -> Result<AppConfig, String> {
     let config_dir = settings::config_dir()?;
@@ -378,6 +429,7 @@ pub async fn basic_proofread(
             explanation: Some(correction.explanation),
             suggestions: correction.suggestions,
             needs_review: correction.needs_review,
+            optional: false,
         })
         .collect();
     Ok(BasicProofreadResult {
@@ -1015,6 +1067,7 @@ async fn run_proofread(
 
     emit(LlmEvent::started(run_id, &provider.id, &model));
 
+    let decision_check = decision_target(&settings);
     let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
     let result = proofread_chunks(
         &provider,
@@ -1033,7 +1086,7 @@ async fn run_proofread(
         Err(ProofreadFailure::Cancelled) => emit(LlmEvent::cancelled(run_id)),
         Err(ProofreadFailure::Error(message)) => emit(LlmEvent::error(run_id, message)),
         Ok(outcome) => {
-            let diff = diff::diff_corrections(
+            let diff_result = diff::diff_corrections(
                 &text,
                 &outcome.corrected,
                 &diagnostics,
@@ -1045,8 +1098,24 @@ async fn run_proofread(
                 outcome.total_ms,
                 outcome.corrected,
                 outcome.warning,
-                diff,
+                diff_result.clone(),
             ));
+            if let Some((decision_provider, decision_model)) = decision_check
+                && !cancel.is_cancelled()
+                && let Some(updated) = optional_decision_update(
+                    &decision_provider,
+                    &decision_model,
+                    &text,
+                    &diff_result,
+                    &diagnostics,
+                    timeout,
+                    &cancel,
+                )
+                .await
+                && !cancel.is_cancelled()
+            {
+                emit(LlmEvent::decisions(run_id, updated));
+            }
         }
     }
 }
@@ -1160,6 +1229,60 @@ mod tests {
         settings.modes.standard.model.clear();
         let empty = mode_target(&settings, Mode::Standard).unwrap_err();
         assert!(empty.contains("No model"), "{empty}");
+    }
+
+    #[test]
+    fn decision_target_is_off_by_default_and_requires_provider_and_model() {
+        let mut settings = Settings::default();
+        assert!(decision_target(&settings).is_none());
+
+        settings.decision_model.enabled = true;
+        assert!(decision_target(&settings).is_none());
+
+        settings.decision_model.provider = "missing".to_owned();
+        settings.decision_model.model = "d1".to_owned();
+        assert!(decision_target(&settings).is_none());
+
+        settings.decision_model.provider = "ollama".to_owned();
+        let (provider, model) = decision_target(&settings).unwrap();
+        assert_eq!(provider.id, "ollama");
+        assert_eq!(model, "d1");
+    }
+
+    #[test]
+    fn optional_decision_failure_leaves_corrections_unchanged() {
+        use crate::llm::mock_server::{MockResponse, MockServer};
+
+        let server = MockServer::start(|_| MockResponse::json(422, r#"{"detail":"bad"}"#));
+        let provider = Provider {
+            id: "decision".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let original = "It is very good.";
+        let corrected = "It is good.";
+        let diff_result = diff::diff_corrections(
+            original,
+            corrected,
+            &[],
+            crate::presets::CorrectionLevel::Standard,
+        );
+        let update = tauri::async_runtime::block_on(optional_decision_update(
+            &provider,
+            "d1",
+            original,
+            &diff_result,
+            &[],
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        ));
+        assert!(update.is_none());
+        assert!(
+            diff_result
+                .corrections
+                .iter()
+                .all(|correction| !correction.optional)
+        );
     }
 
     fn long_test_text() -> String {

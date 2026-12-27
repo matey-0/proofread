@@ -68,6 +68,10 @@ pub struct Correction {
     /// the span but offered nothing to apply, so it shows as "needs review".
     #[serde(default)]
     pub needs_review: bool,
+    /// True when the optional decision check judged the change unnecessary:
+    /// the UI starts the card rejected and tags it "optional".
+    #[serde(default)]
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -752,6 +756,24 @@ fn overlapping_diagnostic(
         .find(|diagnostic| overlaps(diagnostic, start, end))
 }
 
+/// True when the correction is backed by a Harper spelling or grammar finding.
+/// These changes must never be auto-rejected by the optional decision check.
+pub fn backed_by_harper_spelling_or_grammar(
+    correction: &Correction,
+    diagnostics: &[Diagnostic],
+) -> bool {
+    diagnostics.iter().any(|diagnostic| {
+        diagnostic.source == DiagnosticSource::Harper
+            && matches!(diagnostic.category, Category::Spelling | Category::Grammar)
+            && spans_overlap(
+                correction.orig_start,
+                correction.orig_end,
+                diagnostic.start,
+                diagnostic.end,
+            )
+    })
+}
+
 fn contains_word(text: &str) -> bool {
     tokenize(text)
         .iter()
@@ -850,6 +872,7 @@ pub fn diff_corrections(
             explanation: None,
             suggestions: Vec::new(),
             needs_review: false,
+            optional: false,
         });
     }
 
@@ -1700,6 +1723,7 @@ mod tests {
             explanation: Some(correction.explanation),
             suggestions: correction.suggestions,
             needs_review: correction.needs_review,
+            optional: false,
         }
     }
 

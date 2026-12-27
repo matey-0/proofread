@@ -29,6 +29,7 @@ impl MockRequest {
     }
 }
 
+#[derive(Debug, Clone)]
 pub enum MockResponse {
     Json {
         status: u16,
@@ -259,6 +260,7 @@ fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Resul
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        422 => "Unprocessable Entity",
         500 => "Internal Server Error",
         _ => "Status",
     };

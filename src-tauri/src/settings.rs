@@ -86,12 +86,33 @@ pub struct Modes {
     pub best: ModeConfig,
 }
 
+/// Optional decision-model check for LLM corrections. Off by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct DecisionModelConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub model: String,
+}
+
+impl Default for DecisionModelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: DEFAULT_PROVIDER_ID.to_owned(),
+            model: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", default)]
 #[ts(export, export_to = "types.ts", rename_all = "camelCase")]
 pub struct Settings {
     pub providers: Vec<Provider>,
     pub modes: Modes,
+    pub decision_model: DecisionModelConfig,
     pub active_preset: String,
     pub active_mode: Mode,
     pub theme: Theme,
@@ -104,6 +125,7 @@ impl Default for Settings {
         Self {
             providers: vec![Provider::default()],
             modes: Modes::default(),
+            decision_model: DecisionModelConfig::default(),
             active_preset: "default-uk".to_owned(),
             active_mode: Mode::Best,
             theme: Theme::System,
@@ -183,6 +205,11 @@ mod tests {
                     "standard": { "provider": "ollama", "model": "" },
                     "best": { "provider": "ollama", "model": "" }
                 },
+                "decisionModel": {
+                    "enabled": false,
+                    "provider": "ollama",
+                    "model": ""
+                },
                 "activePreset": "default-uk",
                 "activeMode": "best",
                 "theme": "system",
@@ -230,6 +257,7 @@ mod tests {
         assert_eq!(settings.modes.standard.provider, "local");
         assert_eq!(settings.modes.standard.model, "");
         assert_eq!(settings.modes.best, ModeConfig::default());
+        assert_eq!(settings.decision_model, DecisionModelConfig::default());
         assert_eq!(settings.active_mode, Mode::Standard);
         assert_eq!(settings.theme, Theme::Dark);
         assert_eq!(settings.request_timeout_sec, 45);
@@ -257,9 +285,23 @@ mod tests {
         let mut settings = Settings::default();
         settings.theme = Theme::Light;
         settings.modes.best.provider = "custom".to_owned();
+        settings.decision_model = DecisionModelConfig {
+            enabled: true,
+            provider: "custom".to_owned(),
+            model: "d1".to_owned(),
+        };
         save_settings(&dir, &settings).unwrap();
 
         assert_eq!(load_settings(&dir).unwrap(), settings);
+    }
+
+    #[test]
+    fn decision_model_partial_object_falls_back_to_defaults() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"decisionModel":{"enabled":true,"model":"d1"}}"#).unwrap();
+        assert!(settings.decision_model.enabled);
+        assert_eq!(settings.decision_model.provider, DEFAULT_PROVIDER_ID);
+        assert_eq!(settings.decision_model.model, "d1");
     }
 
     #[test]

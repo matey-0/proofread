@@ -38,8 +38,9 @@ Svelte UI (CodeMirror input pane, diff output pane, analysis tabs)
 Rust core
  ├─ lint::harper      harper-core in-process, dialect from preset language
  ├─ lint::vale        spawn `vale --output=JSON --config=<ini> --ext=.md` via stdin temp file
- ├─ llm::client       OpenAI-compatible /v1/chat/completions, SSE streaming
- ├─ llm::prompts      system/user prompt builders, JSON schemas
+ ├─ llm::client       OpenAI-compatible /v1/chat/completions, /v1/models, /v1/systemone
+ ├─ llm::decision     optional post-diff decision-model check
+ ├─ llm::prompts      system/user prompt builders, JSON schemas, decision prompt
  ├─ diff              word-level diff + hunk grouping + offset mapping
  ├─ analysis          repetition, statistics, readability estimate (pure Rust)
  ├─ presets           load/save JSON in ~/.config/proofread/
@@ -69,10 +70,20 @@ Triggered by Ctrl+Enter, the Proofread button, or (linters only) a 300 ms deboun
 
 1. Tokenise original and corrected text into words, whitespace and punctuation tokens. Run a word-level diff (the `similar` crate, Patience or Myers).
 2. Group adjacent changed tokens into **hunks**. Do not merge separate word changes just because only whitespace separates them (e.g. `laptpop anyways` → `laptop anyway` is two corrections). Split per word unless the combined change is one edit: one side is at most a single word/punctuation token (e.g. `I’d` → `I wouldn’t`), or a single linter diagnostic spans the multi-word change (e.g. `ryzen asi` → `Ryzen AI`).
-3. Each hunk becomes a `Correction { id, origStart, origEnd, orig, replacement, category, severity, explanation?, suggestions[], needsReview }`. `suggestions` carries the linter alternatives behind the hunk (empty for LLM-derived hunks) so a card can offer a different fix; `needsReview` marks cards the linter flagged without an applicable fix.
+3. Each hunk becomes a `Correction { id, origStart, origEnd, orig, replacement, category, severity, explanation?, suggestions[], needsReview, optional }`. `suggestions` carries the linter alternatives behind the hunk (empty for LLM-derived hunks) so a card can offer a different fix; `needsReview` marks cards the linter flagged without an applicable fix; `optional` is set only by the optional decision check below.
 4. Categorise: a change that differs only in capitalisation is `Capitalisation` (never `Punctuation`); otherwise if the hunk overlaps a Harper/Vale diagnostic, take its category (Grammar, Spelling, Punctuation, Capitalisation, Style); else classify by heuristic (only punctuation changed → Punctuation); else `Style`.
 5. Severity: Spelling/Grammar → Medium, Punctuation/Capitalisation → Low, Style → Low; High only for Harper lints flagged as such or hunks that change meaning words in Comprehensive mode. Keep this a small lookup table in one file.
 6. Header shows `N corrections (+A/-R)`, where A and R are the added and removed word counts.
+
+**Optional decision check (Standard and Best, off by default, non-blocking)**
+
+Controlled by `settings.decisionModel { enabled, provider, model }`; `enabled` is false by default.
+
+1. After the Stage C diff is displayed, send each eligible correction to the selected provider's FastFlowLM-style decision endpoint `POST {base}/v1/systemone` (alias `/v1/decisions`; base URLs ending in `/v1` are not doubled). Skip `needsReview` cards. Never send or mark changes backed by a Harper `Spelling` or `Grammar` diagnostic; those can never be auto-rejected by this check.
+2. Request body: `{"model": "<configured model>", "state": "<JSON string>", "questions": { "<hunkId>": { "type": "noul", "instructions": "<decision question + context instruction>" } }}`. `state` is JSON `{"changes":[{"id","originalSentence","changedSentence"}]}` built from the original text and the sentence with the corrections applied. Prompt/state builders live in `llm/prompts.rs`; use the exact question: “Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.”
+3. Parse `answers.<id>.noul` (the probability of “yes”) defensively. Every requested id must have a finite value from 0 to 1. Non-2xx HTTP statuses, HTTP 200 error payloads (`{"type":"error","error":"...","message":"..."}`), malformed JSON and missing/invalid answers are failures.
+4. A score below the threshold (starts at `0.5`) sets `Correction.optional = true`. The UI starts that correction `rejected` and tags its card “Optional”; the original text stays in the output until the user accepts it. Scores at or above the threshold leave the correction pending.
+5. Non-blocking: corrections appear immediately from the normal `done` event. The decision check runs afterwards and emits a `decisions` event with the updated diff only when a correction changes. If the call fails, is cancelled, or its provider/model is not configured, no update is sent and corrections remain unchanged. A new proofread run cancels the previous decision check. Basic mode never runs this check.
 
 **Basic mode (no LLM): lint corrections**
 
@@ -103,7 +114,7 @@ See section 8. Local analysis is always computed in pure Rust. The Style tab and
 
 Basic mode runs `basic_proofread` (Harper + Vale via `lint_text`, then `build_lint_corrections`): it never needs a configured model and works with no LLM server running. Corrections it produces follow the Stage C card/diff semantics, with style advice shown in the Style tab and unsuggested or doubtful diagnostics shown as "needs review" cards.
 
-Settings maps each mode to `{ provider, model, temperatureOverride? }`. Do not hardcode model names anywhere except the first-run defaults. First run MUST query `GET {base}/v1/models` and let the user pick from the list.
+Settings maps each mode to `{ provider, model, temperatureOverride? }`. Do not hardcode model names anywhere except the first-run defaults. First run MUST query `GET {base}/v1/models` and let the user pick from the list. Settings also stores `decisionModel: { enabled, provider, model }` for the optional post-diff check; `enabled` defaults to false and missing fields fall back to defaults. The Settings dialog exposes the toggle plus provider/model selectors using the configured providers.
 
 **Linter grounding** (toggle, default on): inject the Stage A diagnostics into the prompt as hints, not orders; the model judges each from context, ignores false positives and may choose its own fix when a suggestion is wrong, without breaking user context rules.
 
@@ -158,6 +169,11 @@ Enums, matching the Kagi UI:
     "standard": { "provider": "ollama", "model": "" },
     "best": { "provider": "ollama", "model": "" }
   },
+  "decisionModel": {
+    "enabled": false,
+    "provider": "ollama",
+    "model": ""
+  },
   "activePreset": "default-uk",
   "activeMode": "best",
   "theme": "system",
@@ -200,6 +216,8 @@ Fragments:
 - Linter grounding MUST present findings as hints, not orders: the model must judge each from context, ignore false positives and choose its own fix when a suggestion is wrong.
 
 **User message**: the raw text, wrapped in `<text>...</text>`; strip the tags from the response if the model echoes them.
+
+**Decision check prompt**: use the exact question “Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.” The request state supplies each hunk's `originalSentence` and `changedSentence`; each `noul` question's instructions repeat the exact question and tell the model to judge that change from the state. It must contain no sample text. Prompt/state builders in `llm/prompts.rs` have snapshot tests.
 
 **Explanation pass** uses `response_format: json_schema` when the server supports it, otherwise instructs “return JSON only” and parses defensively (strip fences, extract the first `{...}`). Schema:
 
@@ -315,7 +333,7 @@ Changes apply to the active preset immediately and mark it dirty. Re-run proofre
 
 Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, **Statistics (n)**. When tabs overflow, the tab strip scrolls horizontally and a chevron opens an overflow menu.
 
-- *Corrections*: summary box (info icon plus the Stage D sentence), then a toolbar with Accept all (green circle ✓), Reject all (red circle ✕), and a gear (settings: which categories to show) and a chevron (sort/filter). Then cards: category pill (Grammar / Spelling / Punctuation / Style), severity pill (Low / Medium / High), the change as `~~I'd~~ → I wouldn't`, a green ✓ button to accept and a ✕ to reject. Accepted cards dim and show an undo.
+- *Corrections*: summary box (info icon plus the Stage D sentence), then a toolbar with Accept all (green circle ✓), Reject all (red circle ✕), and a gear (settings: which categories to show) and a chevron (sort/filter). Then cards: category pill (Grammar / Spelling / Punctuation / Style), severity pill (Low / Medium / High), an Optional tag when the decision check marked the change optional, the change as `~~I'd~~ → I wouldn't`, a green ✓ button to accept and a ✕ to reject. Accepted cards dim and show an undo. Low-confidence optional cards start rejected, remain visible under All and Rejected, and can be accepted or undone like any other correction.
 - *Style*: Tone Analysis card (overall tone label plus description) and Voice Consistency card (Active %, Passive %, note).
 - *Repetition*: Repeated Words and Repeated Phrases lists with severity pills; reviewed items also show an intentional/distracting tag and reason. The tab badge counts only Medium/High items after adjustment.
 - *Statistics*: cards as in section 8. Reading level and Complexity Score show the LLM assessment with a subtle loading indicator, or the local formula tagged “estimate” in Basic mode and on failure (with a retry on failure).
@@ -327,6 +345,7 @@ Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, 
 ## 10. Accept / reject semantics
 
 - Each `Correction` has a state: `pending`, `accepted`, `rejected`.
+- A correction marked `optional` by the decision check starts `rejected` and shows an “Optional” tag. It behaves like any other card afterwards: accepting applies it, rejecting keeps the original, and undo returns it to pending. A late decision result never overrides a choice the user already made while it was in flight.
 - The displayed output is computed as: original text with every `accepted` hunk replaced and every `pending` hunk replaced as well (matching Kagi, where the output shows the full corrected text), while `rejected` hunks keep the original. Reject all yields the original text; Accept all is the default.
 - Because all hunks reference offsets in the *original* text, never mutate offsets; rebuild the output string from the ordered hunk list on each state change. Add property tests: any combination of states yields valid text, and all-rejected equals the original.
 - Editing the input invalidates the corrections (grey them out, show “Text changed: re-run”) rather than trying to remap. This stale behaviour applies to ordinary edits that leave some text in the input.
@@ -335,7 +354,8 @@ Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, 
 
 ## 11. LLM client requirements
 
-- Endpoint: any OpenAI-compatible server (`/v1/chat/completions`, `/v1/models`). Defaults: ollama `http://localhost:11434`, llama.cpp `http://localhost:8080`. Allow custom base URL, optional bearer token, and several providers (the user has more than one local server).
+- Endpoint: any OpenAI-compatible server (`/v1/chat/completions`, `/v1/models`). Defaults: ollama `http://localhost:11434`, llama.cpp `http://localhost:8080`. Allow custom base URL, optional bearer token, and several providers (the user has more than one local server). FastFlowLM's decision server defaults to `http://localhost:52625`; add it as a provider to use the optional check.
+- Optional decision check (`/v1/systemone`, off by default): `POST` `state` plus `questions` (each `{ "type": "noul", "instructions": "..." }`), parse `answers.<id>.noul` probabilities defensively, and treat non-2xx responses and HTTP 200 error payloads as failures that leave corrections unchanged.
 - Stream with SSE; support cancellation (a Stop button and starting a new run cancels the old one).
 - Disable thinking/reasoning output where the model supports it, and always strip `<think>...</think>` blocks from the response before diffing.
 - Timeouts and clear errors in the UI: endpoint unreachable, model not found, empty output, malformed JSON.
@@ -358,7 +378,7 @@ proofread/
   src-tauri/
     Cargo.toml  tauri.conf.json
     src/{main.rs, commands.rs, offsets.rs, presets.rs, settings.rs,
-         lint/{mod.rs,harper.rs,vale.rs}, llm/{client.rs,prompts.rs,stream.rs},
+         lint/{mod.rs,harper.rs,vale.rs}, llm/{client.rs,decision.rs,prompts.rs,stream.rs},
          diff.rs, analysis/{repetition.rs,stats.rs,readability.rs,voice.rs}}
   src/
     lib/{stores, api.ts, types.ts}
@@ -404,6 +424,7 @@ Use the following sample paragraph as a fixture (the Kagi screenshot text). With
 - Killing the LLM server mid-stream yields a clear error and leaves the input intact.
 - Statistics for the fixture are close to Kagi’s: about 191 words, 7 sentences, about 27 words per sentence, 3 long / 2 medium / 2 short sentences, average characters per word about 4.6.
 - Opening the Statistics tab in Standard or Best requests the LLM readability JSON at temperature 0 without blocking the other statistics; Basic mode and failed assessments keep the formula result labelled “estimate”.
+- The optional decision check is off by default. When enabled, it runs after corrections are shown, marks scores below 0.5 as rejected optional cards, never marks changes backed by Harper spelling or grammar findings optional, and leaves corrections unchanged when the decision call fails.
 - Linter underlines appear within 200 ms of a 10,000-character paste.
 - UTF-16 offset tests pass with emoji, accented letters and curly quotes/dashes (the fixture uses ’ and —).
 

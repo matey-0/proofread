@@ -30,7 +30,11 @@ import {
   hashText,
   readabilityLevelLabel,
 } from "../analysis";
-import { resolveOutput } from "../corrections";
+import {
+  initialCorrectionStates,
+  mergeDecisionStates,
+  resolveOutput,
+} from "../corrections";
 import {
   DerivedStash,
   emptyDerivedState,
@@ -498,10 +502,7 @@ export class AppStore {
   /** Apply a Basic-mode linter result: corrections plus style advice. */
   private applyBasicResult(result: BasicProofreadResult): void {
     const corrections = result.corrections;
-    const correctionStates: Record<string, CorrectionState> = {};
-    for (const correction of corrections) {
-      correctionStates[correction.id] = "pending";
-    }
+    const correctionStates = initialCorrectionStates(corrections);
     this.styleAdvice = result.styleAdvice;
     this.valeNotice = result.valeNotice ?? this.valeNotice;
     this.output = {
@@ -1381,10 +1382,7 @@ export class AppStore {
       case "done": {
         this.endpointHealth = "ok";
         const corrections = event.diff?.corrections ?? [];
-        const correctionStates: Record<string, CorrectionState> = {};
-        for (const correction of corrections) {
-          correctionStates[correction.id] = "pending";
-        }
+        const correctionStates = initialCorrectionStates(corrections);
         this.output = {
           ...output,
           status: "done",
@@ -1413,6 +1411,23 @@ export class AppStore {
         } else if (this.analysisTab === "statistics") {
           void this.ensureReadabilityAnalysis();
         }
+        break;
+      }
+      case "decisions": {
+        if (!event.diff || output.status !== "done") {
+          break;
+        }
+        const corrections = event.diff.corrections;
+        this.output = {
+          ...output,
+          corrections,
+          addedWords: event.diff.addedWords,
+          removedWords: event.diff.removedWords,
+          correctionStates: mergeDecisionStates(
+            output.correctionStates,
+            corrections,
+          ),
+        };
         break;
       }
       case "error":

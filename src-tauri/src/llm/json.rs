@@ -5,7 +5,7 @@
 //! fences and surrounding prose, extract the first balanced object that
 //! actually parses, and validate only the fields the UI needs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -308,6 +308,71 @@ pub fn parse_repetition_review(raw: &str) -> Result<Vec<RepetitionReviewVerdict>
     Ok(verdicts)
 }
 
+/// Parse `answers.<id>.noul` probabilities from a FastFlowLM decision
+/// response. Every requested id must have a finite probability in `0..=1`.
+pub fn parse_decision_answers(
+    raw: &str,
+    expected_ids: &[&str],
+) -> Result<HashMap<String, f64>, String> {
+    let value: Value = serde_json::from_str(raw.trim())
+        .map_err(|error| format!("the decision response was not valid JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "the decision response must be a JSON object".to_owned())?;
+
+    if let Some(error) = object.get("error").filter(|value| !value.is_null()) {
+        let code = error
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let message = object
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let detail = match (code, message) {
+            (Some(code), Some(message)) => format!("{code}: {message}"),
+            (Some(code), None) => code.to_owned(),
+            (None, Some(message)) => message.to_owned(),
+            (None, None) => "unknown decision server error".to_owned(),
+        };
+        return Err(format!("the decision server reported an error: {detail}"));
+    }
+
+    if expected_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let answers = object
+        .get("answers")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "the decision response is missing an \"answers\" object".to_owned())?;
+
+    let mut result = HashMap::with_capacity(expected_ids.len());
+    for id in expected_ids {
+        let answer = answers
+            .get(*id)
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("the decision response is missing an answer for “{id}”"))?;
+        let raw_noul = answer
+            .get("noul")
+            .ok_or_else(|| format!("the decision answer for “{id}” is missing \"noul\""))?;
+        let noul = match raw_noul {
+            Value::Number(number) => number.as_f64(),
+            Value::String(text) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("the decision answer for “{id}” has a non-numeric \"noul\""))?;
+        if !noul.is_finite() || !(0.0..=1.0).contains(&noul) {
+            return Err(format!(
+                "the decision answer for “{id}” must have \"noul\" between 0 and 1"
+            ));
+        }
+        result.insert((*id).to_owned(), noul);
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,6 +560,43 @@ mod tests {
                 ]}"#
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_decision_answers_for_every_requested_id() {
+        let raw = r#"{"model":"d1","answers":{"c1":{"type":"noul","noul":0.25},"c2":{"type":"noul","noul":"0.75"}},"usage":{}}"#;
+        let parsed = parse_decision_answers(raw, &["c1", "c2"]).unwrap();
+        assert_eq!(parsed.get("c1"), Some(&0.25));
+        assert_eq!(parsed.get("c2"), Some(&0.75));
+        assert!(parse_decision_answers(raw, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn decision_answers_reject_error_payloads_and_malformed_values() {
+        let error_payload =
+            r#"{"type":"error","error":"max_length_exceeded","message":"Too many questions."}"#;
+        let error = parse_decision_answers(error_payload, &["c1"]).unwrap_err();
+        assert!(error.contains("max_length_exceeded"), "{error}");
+
+        for raw in [
+            "",
+            "not json",
+            "[]",
+            r#"{}"#,
+            r#"{"answers":[]}"#,
+            r#"{"answers":{"c1":{"type":"noul"}}}"#,
+            r#"{"answers":{"c1":{"noul":"high"}}}"#,
+            r#"{"answers":{"c1":{"noul":1.2}}}"#,
+            r#"{"answers":{"c1":{"noul":-0.1}}}"#,
+        ] {
+            assert!(
+                parse_decision_answers(raw, &["c1"]).is_err(),
+                "expected error for {raw}"
+            );
+        }
+        assert!(
+            parse_decision_answers(r#"{"answers":{"c1":{"noul":0.2}}}"#, &["c1", "c2"]).is_err()
         );
     }
 

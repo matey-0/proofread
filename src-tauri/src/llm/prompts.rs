@@ -356,6 +356,51 @@ pub fn build_explanation_user_message(corrections: &[Correction]) -> String {
     prompt
 }
 
+/// Exact question sent to the decision model for each correction.
+pub const DECISION_QUESTION: &str = "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.";
+
+/// One correction's original and changed sentence context for the optional
+/// decision check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionPromptItem {
+    pub id: String,
+    pub original_sentence: String,
+    pub changed_sentence: String,
+}
+
+/// JSON state sent to the FastFlowLM decision endpoint for a batch of changes.
+pub fn build_decision_state(items: &[DecisionPromptItem]) -> String {
+    #[derive(Serialize)]
+    struct DecisionState<'a> {
+        changes: &'a [DecisionPromptItem],
+    }
+    serde_json::to_string(&DecisionState { changes: items })
+        .unwrap_or_else(|_| "{\"changes\":[]}".to_owned())
+}
+
+/// Instructions for one `noul` decision question.
+pub fn decision_instructions(id: &str) -> String {
+    format!(
+        "{DECISION_QUESTION}\n\nJudge change “{id}” using its originalSentence and changedSentence in the state."
+    )
+}
+
+/// Build the `questions` map for the FastFlowLM decision endpoint.
+pub fn build_decision_questions(items: &[DecisionPromptItem]) -> Value {
+    let mut questions = serde_json::Map::new();
+    for item in items {
+        questions.insert(
+            item.id.clone(),
+            json!({
+                "type": "noul",
+                "instructions": decision_instructions(&item.id),
+            }),
+        );
+    }
+    Value::Object(questions)
+}
+
 /// JSON schema for the Style pass `response_format`.
 pub fn style_response_schema() -> Value {
     json!({
@@ -965,6 +1010,7 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 explanation: None,
                 suggestions: Vec::new(),
                 needs_review: false,
+                optional: false,
             },
             Correction {
                 id: "c2".to_owned(),
@@ -977,6 +1023,7 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 explanation: None,
                 suggestions: Vec::new(),
                 needs_review: false,
+                optional: false,
             },
         ];
         let expected = "\
@@ -989,6 +1036,44 @@ Hunks to explain:
             build_explanation_user_message(&[]),
             "Hunks to explain:\n(none)\n"
         );
+    }
+
+    #[test]
+    fn decision_prompt_snapshot_uses_exact_question_and_sentence_context() {
+        assert_eq!(
+            DECISION_QUESTION,
+            "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference."
+        );
+        let items = vec![DecisionPromptItem {
+            id: "hunk-1".to_owned(),
+            original_sentence: "This is teh best.".to_owned(),
+            changed_sentence: "This is the best.".to_owned(),
+        }];
+        assert_eq!(
+            build_decision_state(&items),
+            r#"{"changes":[{"id":"hunk-1","originalSentence":"This is teh best.","changedSentence":"This is the best."}]}"#
+        );
+        assert_eq!(
+            decision_instructions("hunk-1"),
+            "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
+        );
+        assert_eq!(
+            build_decision_questions(&items),
+            json!({
+                "hunk-1": {
+                    "type": "noul",
+                    "instructions": "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn decision_prompt_contains_no_sample_text() {
+        assert_eq!(build_decision_questions(&[]), json!({}));
+        for sample_text in ["The Gadfly", "When I was little", "My dog is called Pip"] {
+            assert!(!DECISION_QUESTION.contains(sample_text));
+        }
     }
 
     #[test]

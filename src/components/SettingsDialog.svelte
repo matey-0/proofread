@@ -2,7 +2,13 @@
   import { onMount } from "svelte";
   import { listModels } from "$lib/api";
   import { app } from "$lib/stores/app.svelte";
-  import type { Mode, Provider, Settings, Theme } from "$lib/types";
+  import type {
+    DecisionModelConfig,
+    Mode,
+    Provider,
+    Settings,
+    Theme,
+  } from "$lib/types";
 
   interface DraftProvider extends Provider {
     key: number;
@@ -38,6 +44,11 @@
           best: { ...initial.modes.best },
         }
       : { standard: { provider: "", model: "" }, best: { provider: "", model: "" } },
+  );
+  let decision = $state<DecisionModelConfig>(
+    initial
+      ? { ...initial.decisionModel }
+      : { enabled: false, provider: "", model: "" },
   );
   const activePreset = initial?.activePreset ?? "default-uk";
   const activeMode: Mode = initial?.activeMode ?? "best";
@@ -160,11 +171,16 @@
     modeSlots.map((entry) => ({
       ...entry,
       provider: providers.find((item) => item.id === modes[entry.slot].provider) ?? null,
-      state: modelStateForOpenModes(modes[entry.slot].provider),
+      state: modelStateForProvider(modes[entry.slot].provider),
     })),
   );
 
-  function modelStateForOpenModes(providerId: string): ModelState | null {
+  const decisionRow = $derived({
+    provider: providers.find((item) => item.id === decision.provider) ?? null,
+    state: modelStateForProvider(decision.provider),
+  });
+
+  function modelStateForProvider(providerId: string): ModelState | null {
     const provider = providers.find((item) => item.id === providerId);
     if (!provider) {
       return null;
@@ -172,15 +188,30 @@
     return modelStates[provider.key] ?? null;
   }
 
-  function modelOptions(slot: ModeSlot): string[] {
-    const current = modes[slot].model;
-    const provider = providers.find((item) => item.id === modes[slot].provider);
+  function modelOptionsFor(providerId: string, current: string): string[] {
+    const provider = providers.find((item) => item.id === providerId);
     const models = provider ? (modelStates[provider.key]?.models ?? []) : [];
     const options = [...models];
     if (current && !options.includes(current)) {
       options.unshift(current);
     }
     return options;
+  }
+
+  function modelOptions(slot: ModeSlot): string[] {
+    return modelOptionsFor(modes[slot].provider, modes[slot].model);
+  }
+
+  function chooseDecisionProvider(nextProviderId: string): void {
+    const previous = decision.provider;
+    decision.provider = nextProviderId;
+    if (previous !== nextProviderId) {
+      decision.model = "";
+    }
+    const provider = providers.find((item) => item.id === nextProviderId);
+    if (provider) {
+      void loadModels(provider);
+    }
   }
 
   function renameProvider(provider: DraftProvider, nextId: string): void {
@@ -191,6 +222,9 @@
         if (modes[slot].provider === previous) {
           modes[slot].provider = nextId;
         }
+      }
+      if (decision.provider === previous) {
+        decision.provider = nextId;
       }
     }
   }
@@ -215,6 +249,10 @@
         modes[slot].provider = fallback;
         modes[slot].model = "";
       }
+    }
+    if (decision.provider === provider.id) {
+      decision.provider = fallback;
+      decision.model = "";
     }
   }
 
@@ -294,6 +332,11 @@
         modes[slot].model = "";
       }
     }
+    decision.provider = decision.provider.trim();
+    if (!seen.has(decision.provider)) {
+      decision.provider = providers[0]?.id.trim() ?? "";
+      decision.model = "";
+    }
 
     const next: Settings = {
       providers: providers.map((provider) => ({
@@ -307,6 +350,11 @@
       modes: {
         standard: { ...modes.standard },
         best: { ...modes.best },
+      },
+      decisionModel: {
+        enabled: decision.enabled,
+        provider: decision.provider,
+        model: decision.model.trim(),
       },
       activePreset,
       activeMode,
@@ -513,6 +561,87 @@
       </section>
 
       <section class="section">
+        <h3>Decision model</h3>
+        <label class="toggle-row">
+          <input
+            type="checkbox"
+            checked={decision.enabled}
+            onchange={(event) =>
+              (decision.enabled = (event.currentTarget as HTMLInputElement).checked)}
+          />
+          <span>Ask a decision model whether each change is required</span>
+        </label>
+        <p class="section-note">
+          Changes it marks optional start rejected. Harper spelling and grammar fixes are never marked optional.
+        </p>
+        <div class="mode-row">
+          <span class="mode-label">Decision</span>
+          <label>
+            <span>Provider</span>
+            <select
+              value={decision.provider}
+              disabled={!decision.enabled}
+              onchange={(event) =>
+                chooseDecisionProvider(
+                  (event.currentTarget as HTMLSelectElement).value,
+                )}
+            >
+              {#each providers as option (option.key)}
+                <option value={option.id}>{option.id || "(unnamed)"}</option>
+              {/each}
+            </select>
+          </label>
+          <label class="model-field">
+            <span>Model</span>
+            <div class="model-picker">
+              <select
+                value={decision.model}
+                disabled={!decision.enabled}
+                title={decision.model}
+                onchange={(event) =>
+                  (decision.model = (event.currentTarget as HTMLSelectElement).value)}
+              >
+                <option value="">Select a model</option>
+                {#each modelOptionsFor(decision.provider, decision.model) as model (model)}
+                  <option value={model}>{model}</option>
+                {/each}
+              </select>
+              <button
+                type="button"
+                class="ghost refresh"
+                disabled={!decision.enabled ||
+                  !decisionRow.provider ||
+                  !decisionRow.provider.baseUrl.trim() ||
+                  decisionRow.state?.status === "loading"}
+                onclick={() =>
+                  decisionRow.provider && loadModels(decisionRow.provider, true)}
+              >
+                {decisionRow.state?.status === "loading" ? "Loading…" : "Refresh"}
+              </button>
+            </div>
+          </label>
+          {#if decision.enabled}
+            {#if decisionRow.state?.status === "error"}
+              <div class="field-note error-note">
+                <span>Couldn't load models. Check the base URL and try refreshing.</span>
+                <details class="error-details">
+                  <summary>Details</summary>
+                  <span>{decisionRow.state.error}</span>
+                </details>
+              </div>
+            {:else if decisionRow.state?.status === "ready" && decisionRow.state.models.length === 0}
+              <p class="field-note">The server returned no models.</p>
+            {:else if !decisionRow.provider}
+              <p class="field-note">Choose a provider for the decision model.</p>
+            {/if}
+          {/if}
+        </div>
+        <p class="section-note">
+          Uses the selected provider's /v1/systemone decision endpoint.
+        </p>
+      </section>
+
+      <section class="section">
         <h3>Keyboard shortcuts</h3>
         <div class="shortcuts">
           <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Enter</kbd><span>Proofread</span></div>
@@ -627,6 +756,31 @@
     font-size: 13px;
     font-weight: 600;
     color: var(--text-muted);
+  }
+
+  .toggle-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--text);
+    cursor: pointer;
+  }
+
+  .toggle-row input {
+    width: 15px;
+    height: 15px;
+    padding: 0;
+    margin: 0;
+    accent-color: var(--accent);
+  }
+
+  .section-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.45;
   }
 
   .provider {

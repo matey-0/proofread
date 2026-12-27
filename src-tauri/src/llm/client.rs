@@ -1,8 +1,10 @@
-//! OpenAI-compatible HTTP client: model listing and SSE chat streaming.
+//! OpenAI-compatible HTTP client: model listing, SSE chat streaming and the
+//! optional FastFlowLM-style decision endpoint.
 //!
-//! Only `/v1/models` and `/v1/chat/completions` are used, so any compatible
-//! local server (ollama, FastFlowLM, llama.cpp, ...) works. User text is only
-//! ever sent to the provider's configured base URL.
+//! Chat uses `/v1/models` and `/v1/chat/completions`, so any compatible local
+//! server (ollama, FastFlowLM, llama.cpp, ...) works; the optional decision
+//! check uses `/v1/systemone`. User text is only ever sent to the provider's
+//! configured base URL.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -17,6 +19,7 @@ use super::stream::{ChatChunk, Cleanup, SseParser, clean_output, parse_chat_chun
 
 pub const MODELS_PATH: &str = "/v1/models";
 pub const CHAT_PATH: &str = "/v1/chat/completions";
+pub const SYSTEMONE_PATH: &str = "/v1/systemone";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmError {
@@ -98,6 +101,10 @@ pub fn chat_endpoint(base_url: &str) -> Result<String, LlmError> {
     endpoint(base_url, CHAT_PATH)
 }
 
+pub fn decision_endpoint(base_url: &str) -> Result<String, LlmError> {
+    endpoint(base_url, SYSTEMONE_PATH)
+}
+
 fn bearer_token(provider: &Provider) -> Option<&str> {
     provider
         .bearer_token
@@ -140,6 +147,7 @@ fn extract_error_message(body: &str) -> Option<String> {
             .and_then(Value::as_str)
             .or_else(|| value.get("error").and_then(Value::as_str))
             .or_else(|| value.get("message").and_then(Value::as_str))
+            .or_else(|| value.get("detail").and_then(Value::as_str))
     {
         let message = message.trim();
         if !message.is_empty() {
@@ -217,6 +225,48 @@ async fn read_body_idle(
     }
     String::from_utf8(bytes)
         .map_err(|error| LlmError::Malformed(format!("the response was not valid UTF-8: {error}")))
+}
+
+/// Ask a FastFlowLM-style decision endpoint (`POST /v1/systemone`) a batch of
+/// `noul` questions over `state`. Returns the raw JSON response body so the
+/// caller can parse `answers.<id>.noul` defensively.
+pub async fn decision(
+    provider: &Provider,
+    model: &str,
+    state: &str,
+    questions: Value,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<String, LlmError> {
+    if model.trim().is_empty() {
+        return Err(LlmError::InvalidConfig(
+            "No decision model is selected. Open settings and choose one.".to_owned(),
+        ));
+    }
+    let url = decision_endpoint(&provider.base_url)?;
+    let client = build_client(timeout)?;
+    let body = json!({
+        "model": model,
+        "state": state,
+        "questions": questions,
+    });
+    let request = send_bearer(client.post(&url).json(&body), provider);
+    let seconds = timeout.as_secs();
+
+    let sent = tokio::select! {
+        _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+        result = tokio::time::timeout(timeout, request.send()) => result,
+    };
+    let response = match sent {
+        Ok(result) => result.map_err(|error| map_send_error(error, &provider.base_url))?,
+        Err(_) => return Err(LlmError::Timeout(seconds)),
+    };
+    let status = response.status();
+    let body = read_body_idle(response, timeout, &provider.base_url, Some(cancel)).await?;
+    if !status.is_success() {
+        return Err(status_error(status, &body, false));
+    }
+    Ok(body)
 }
 
 /// Fetch the model ids from `GET {base}/v1/models`, preserving server order.
@@ -630,6 +680,10 @@ mod tests {
             chat_endpoint("http://localhost:11434/v1/").unwrap(),
             "http://localhost:11434/v1/chat/completions"
         );
+        assert_eq!(
+            decision_endpoint("http://localhost:52625/v1").unwrap(),
+            "http://localhost:52625/v1/systemone"
+        );
         assert!(chat_endpoint("").is_err());
         assert!(chat_endpoint("localhost:11434").is_err());
         let https = chat_endpoint("https://localhost:11434").unwrap_err();
@@ -702,6 +756,49 @@ mod tests {
             requests[0].header("authorization"),
             Some("Bearer secret-token")
         );
+    }
+
+    #[test]
+    fn decision_posts_state_and_questions_to_systemone() {
+        let server = MockServer::start(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/v1/systemone");
+            assert_eq!(
+                request.header("authorization"),
+                Some("Bearer decision-token")
+            );
+            let body = request.json();
+            assert_eq!(body["model"], "d1");
+            assert_eq!(body["state"], "context state");
+            assert_eq!(
+                body["questions"],
+                json!({
+                    "hunk-1": {
+                        "type": "noul",
+                        "instructions": "Is this change required?"
+                    }
+                })
+            );
+            ok(r#"{"model":"d1","answers":{"hunk-1":{"type":"noul","noul":0.25}},"usage":{}}"#)
+        });
+        let provider = provider_with(server.url(), Some("decision-token"));
+        let cancel = CancellationToken::new();
+        let response = tauri::async_runtime::block_on(decision(
+            &provider,
+            "d1",
+            "context state",
+            json!({
+                "hunk-1": {
+                    "type": "noul",
+                    "instructions": "Is this change required?"
+                }
+            }),
+            Duration::from_secs(2),
+            &cancel,
+        ))
+        .unwrap();
+        assert!(response.contains("\"noul\":0.25"), "{response}");
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[test]

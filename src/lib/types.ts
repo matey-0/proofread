@@ -32,13 +32,23 @@ suggestions: Array<SuggestionOption>,
  * True when the correction carries no text change: the linter flagged
  * the span but offered nothing to apply, so it shows as "needs review".
  */
-needsReview: boolean, };
+needsReview: boolean, 
+/**
+ * True when the optional decision check judged the change unnecessary:
+ * the UI starts the card rejected and tags it "optional".
+ */
+optional: boolean, };
 
 export type CorrectionLevel = "light" | "standard" | "comprehensive";
 
 export type CorrectionSeverity = "low" | "medium" | "high";
 
 export type CorrectionState = "pending" | "accepted" | "rejected";
+
+/**
+ * Optional decision-model check for LLM corrections. Off by default.
+ */
+export type DecisionModelConfig = { enabled: boolean, provider: string, model: string, };
 
 export type Diagnostic = { source: DiagnosticSource, start: number, end: number, category: Category, message: string, suggestions: Array<DiagnosticSuggestion>, severity: Severity, rule: string | null, };
 
@@ -71,7 +81,7 @@ export type LintResult = { diagnostics: Array<Diagnostic>, valeNotice: string | 
  */
 export type LlmEvent = { runId: number, kind: LlmEventKind, text: string | null, message: string | null, provider: string | null, model: string | null, chunkIndex: number | null, chunkTotal: number | null, firstTokenMs: number | null, totalMs: number | null, warning: string | null, diff: DiffResult | null, };
 
-export type LlmEventKind = "started" | "progress" | "snapshot" | "retry" | "done" | "error" | "cancelled";
+export type LlmEventKind = "started" | "progress" | "snapshot" | "retry" | "done" | "decisions" | "error" | "cancelled";
 
 export type LocalAnalysis = { repetition: RepetitionResult, statistics: Statistics, voice: VoiceStats, };
 
@@ -119,7 +129,7 @@ export type RepetitionSeverity = "low" | "medium" | "high";
 
 export type RepetitionVerdict = "intentional" | "distracting";
 
-export type Settings = { providers: Array<Provider>, modes: Modes, activePreset: string, activeMode: Mode, theme: Theme, valePath: string | null, requestTimeoutSec: number, };
+export type Settings = { providers: Array<Provider>, modes: Modes, decisionModel: DecisionModelConfig, activePreset: string, activeMode: Mode, theme: Theme, valePath: string | null, requestTimeoutSec: number, };
 
 export type Severity = "suggestion" | "warning" | "error";
 
