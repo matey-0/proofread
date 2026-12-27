@@ -7,7 +7,6 @@
   import OutputPane from "../components/OutputPane.svelte";
   import RightHeader from "../components/RightHeader.svelte";
   import SettingsDialog from "../components/SettingsDialog.svelte";
-  import StatusBar from "../components/StatusBar.svelte";
   import { app } from "$lib/stores/app.svelte";
   import type { LlmEvent, Mode } from "$lib/types";
 
@@ -223,10 +222,6 @@
       <AnalysisPanel />
     </div>
   </section>
-
-  <div class="status-row">
-    <StatusBar />
-  </div>
 </main>
 
 {#if app.settingsOpen}
@@ -238,7 +233,7 @@
     height: 100vh;
     display: grid;
     grid-template-columns: minmax(0, 1fr) 5px minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr);
     background: var(--bg);
   }
 
@@ -359,11 +354,5 @@
   .divider:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
-  }
-
-  .status-row {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    min-width: 0;
   }
 </style>
