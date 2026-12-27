@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { deriveActivity } from "$lib/activity";
   import { splitHighlights } from "$lib/analysis";
   import { CATEGORY_LABELS, splitForDiff } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
   import type { Correction, CorrectionState } from "$lib/types";
+  import ActivityIndicator from "./ActivityIndicator.svelte";
 
   type RenderSegment =
     | { kind: "equal"; text: string }
@@ -16,6 +18,32 @@
   let doneScroll: HTMLDivElement | undefined = $state();
   let exportMenuOpen = $state(false);
   let exportWrapEl: HTMLDivElement | undefined = $state();
+  let elapsed = $state(0);
+  let startedAt = 0;
+  let activeRunId: number | null = null;
+
+  const activity = $derived(deriveActivity(app.output, app.decisionStatus));
+
+  $effect(() => {
+    const runId = app.output.runId;
+    if (!activity.active) {
+      startedAt = 0;
+      activeRunId = null;
+      elapsed = 0;
+      return;
+    }
+    if (startedAt === 0 || activeRunId !== runId) {
+      activeRunId = runId;
+      startedAt = Date.now();
+      elapsed = 0;
+    }
+    const tick = () => {
+      elapsed = Math.floor((Date.now() - startedAt) / 1000);
+    };
+    tick();
+    const interval = setInterval(tick, 1000);
+    return () => clearInterval(interval);
+  });
 
   const segments = $derived.by<RenderSegment[]>(() =>
     splitForDiff(app.output.sourceText, app.output.corrections).map((segment) =>
@@ -185,13 +213,19 @@
     {#if stale}
       <p class="stale-banner" role="status">Text changed: re-run</p>
     {/if}
+    {#if activity.label}
+      <div class="activity-bar">
+        <ActivityIndicator
+          label={activity.label}
+          spinner={activity.spinner}
+          {elapsed}
+          title={activity.title}
+          tone={app.decisionStatus.state === "failed" ? "warning" : "normal"}
+        />
+      </div>
+    {/if}
 
     <div class="done-scroll" bind:this={doneScroll}>
-      {#if app.isDecisionChecking}
-        <p class="status-line decision-progress" role="status">
-          Checking corrections {Math.min((app.output.decisionIndex ?? 0) + 1, app.output.decisionTotal ?? 1)} of {app.output.decisionTotal}…
-        </p>
-      {/if}
       {#if app.outputView === "diff"}
         <div class="text diff-text {stale ? 'stale' : ''}">
           {#each segments as segment, i (segment.kind === "equal" ? `equal-${i}` : segment.correction.id)}
@@ -319,11 +353,14 @@
   </div>
 {:else}
   <div class="output">
-    {#if app.output.status === "streaming" && app.output.chunkTotal !== null && app.output.chunkTotal > 1}
-      <p class="status-line" role="status">Chunk {app.output.chunkIndex ?? 1} of {app.output.chunkTotal}</p>
-    {/if}
-    {#if app.output.status === "streaming" && app.output.retryNote}
-      <p class="status-line" role="status">Retrying: {app.output.retryNote}</p>
+    {#if activity.label}
+      <div class="activity-bar streaming-bar">
+        <ActivityIndicator
+          label={activity.label}
+          spinner={activity.spinner}
+          {elapsed}
+        />
+      </div>
     {/if}
 
     {#if app.output.status === "error"}
@@ -397,6 +434,13 @@
     height: 100%;
     overflow-y: auto;
     padding: 28px 32px;
+  }
+
+  .streaming-bar {
+    margin: -28px -32px 22px;
+    padding: 9px 32px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-raised);
   }
 
   .done-view {
@@ -483,6 +527,13 @@
     background: var(--bg-raised);
     color: var(--text-muted);
     font-size: 12px;
+    flex-shrink: 0;
+  }
+
+  .activity-bar {
+    padding: 8px 32px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-raised);
     flex-shrink: 0;
   }
 

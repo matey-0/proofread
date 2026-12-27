@@ -33,6 +33,8 @@ export interface OutputState {
   correctionStates: Record<string, CorrectionState>;
   selectedCorrectionId: string | null;
   runId: number | null;
+  /** True once the backend has emitted `started` (after Stage A linters). */
+  started: boolean;
   model: string | null;
   provider: string | null;
   chunkIndex: number | null;
@@ -57,6 +59,7 @@ export function emptyOutput(): OutputState {
     correctionStates: {},
     selectedCorrectionId: null,
     runId: null,
+    started: false,
     model: null,
     provider: null,
     chunkIndex: null,

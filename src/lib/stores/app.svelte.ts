@@ -207,8 +207,8 @@ export class AppStore {
   get isDecisionChecking(): boolean {
     return (
       this.output.status === "done" &&
-      this.output.decisionTotal !== null &&
-      this.output.decisionTotal > 0
+      (this.output.decisionTotal !== null ||
+        this.decisionStatus.state === "running")
     );
   }
 
@@ -1375,6 +1375,7 @@ export class AppStore {
         this.endpointHealth = "ok";
         this.output = {
           ...output,
+          started: true,
           provider: event.provider ?? output.provider,
           model: event.model ?? output.model,
         };
