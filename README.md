@@ -2,10 +2,10 @@
 
 > Alpha state currently; don't expect a polished product!
 
-This is a local-first, Linux desktop native, text proofreader. Designed to essentially be a clone of Kagi Proofread (via Kagi Translate), because I ran out of fair-use AI tokens. Proofread uses deterministic linters (Harper & Vale), plus local OpenAI-compatible LLMs for more complex changes. LLMs are completely optional, but "Standard" and "Best" proofreading modes will not work without them. 
+This is a local-first, Linux desktop native, text proofreader. Designed to essentially be a clone of Kagi Proofread's light editing mode & best quality mode, UK English (via Kagi Translate), because I ran out of fair-use AI tokens and that's the mode I use. Proofread uses deterministic linters (Harper & Vale), plus local OpenAI-compatible LLMs for more complex changes. 
 
 ## Models Tested 
-I mainly use the 'light' correction mode in 'best' editing mode. I use Gemma 4 26b via FastFlowLM, and d3:mini via FastFlowLM—so that's the (only) tested configuration. This will probably maybe work with other models well, but I can only say for certain that it works well with the models I have chosen here.  
+I use Gemma 4 26b via FastFlowLM, and d3:mini via FastFlowLM—so that's the (only) tested configuration. This will probably maybe work with other models well, but I can only say for certain that it works well with the models I have chosen here.  
 
 ## Requirements
 
