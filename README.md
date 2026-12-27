@@ -1,4 +1,7 @@
 # Proofread
+
+> Alpha state currently; don't expect a polished product!
+
 This is a local-first, Linux desktop native, text proofreader. Designed to essentially be a clone of Kagi Proofread (via Kagi Translate), because I ran out of fair-use AI tokens. Proofread uses deterministic linters (Harper & Vale), plus local OpenAI-compatible LLMs for more complex changes. LLMs are completely optional, but "Standard" and "Best" proofreading modes will not work without them. 
 
 ## Models Tested 
