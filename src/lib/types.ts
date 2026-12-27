@@ -37,7 +37,12 @@ needsReview: boolean,
  * True when the optional decision check judged the change unnecessary:
  * the UI starts the card rejected and tags it "optional".
  */
-optional: boolean, };
+optional: boolean,
+/**
+ * New linter diagnostics found on the corrected text (Best mode
+ * verification). Each string is the linter's message.
+ */
+warnings: Array<string>, };
 
 export type CorrectionLevel = "light" | "standard" | "comprehensive";
 

@@ -8,7 +8,7 @@ use ts_rs::TS;
 
 use crate::presets::Preset;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export, export_to = "types.ts", rename_all = "lowercase")]
 pub enum DiagnosticSource {
@@ -16,7 +16,7 @@ pub enum DiagnosticSource {
     Vale,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export, export_to = "types.ts", rename_all = "lowercase")]
 pub enum Category {

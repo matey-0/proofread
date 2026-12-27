@@ -493,6 +493,7 @@ pub async fn basic_proofread(
             suggestions: correction.suggestions,
             needs_review: correction.needs_review,
             optional: false,
+            warnings: Vec::new(),
         })
         .collect();
     Ok(BasicProofreadResult {
@@ -1097,6 +1098,46 @@ where
     })
 }
 
+/// Stage E (Best mode only): re-lint the corrected text and attach warnings to
+/// the correction that introduced each new diagnostic. Failure to lint never
+/// fails the proofread.
+async fn verify_best_mode(
+    preset: &Preset,
+    settings: &Settings,
+    original: &str,
+    corrected: &str,
+    original_diagnostics: &[Diagnostic],
+    diff_result: &mut DiffResult,
+) {
+    let verify_preset = preset.clone();
+    let verify_text = corrected.to_owned();
+    let vale_path = settings.vale_path.clone();
+    let verified = tauri::async_runtime::spawn_blocking(move || {
+        let config_dir = settings::config_dir().ok()?;
+        Some(
+            crate::lint::lint_text(
+                &config_dir,
+                &verify_text,
+                &verify_preset,
+                vale_path.as_deref(),
+            )
+            .diagnostics,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(corrected_diagnostics) = verified {
+        diff::attach_verification_warnings(
+            original,
+            corrected,
+            original_diagnostics,
+            &corrected_diagnostics,
+            &mut diff_result.corrections,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_proofread(
     app: AppHandle,
@@ -1162,12 +1203,25 @@ async fn run_proofread(
         Err(ProofreadFailure::Cancelled) => emit(LlmEvent::cancelled(run_id)),
         Err(ProofreadFailure::Error(message)) => emit(LlmEvent::error(run_id, message)),
         Ok(outcome) => {
-            let diff_result = diff::diff_corrections(
+            let mut diff_result = diff::diff_corrections(
                 &text,
                 &outcome.corrected,
                 &diagnostics,
                 preset.correction_level,
             );
+            // Stage E (Best only): re-lint the corrected text and flag newly
+            // introduced diagnostics on the corresponding correction cards.
+            if mode == Mode::Best && !cancel.is_cancelled() {
+                verify_best_mode(
+                    &preset,
+                    &settings,
+                    &text,
+                    &outcome.corrected,
+                    &diagnostics,
+                    &mut diff_result,
+                )
+                .await;
+            }
             emit(LlmEvent::done(
                 run_id,
                 outcome.first_token_ms,
@@ -1539,10 +1593,12 @@ mod tests {
         const INPUT: &str = "tiths is a typo-ridden sentcince with many errors. Also, did you know tht i have a laptop with a ryzen ai 9 hx 370 chip. it's decently cpool, and thats how this rproofreading software is working!!!!!! Wowee, what'a thing.";
         const CORRECTED: &str = "This is a typo-ridden sentence with many errors. Also, did you know that I have a laptop with a Ryzen AI 9 HX 370 chip? It's decently cool, and that's how this proofreading software is working!!!!!! Wowee, what a thing.";
 
-        let mut preset = Preset::default();
-        preset.correction_level = crate::presets::CorrectionLevel::Light;
-        preset.language = crate::presets::Language::EnGb;
-        preset.enable_vale = false;
+        let preset = Preset {
+            correction_level: crate::presets::CorrectionLevel::Light,
+            language: crate::presets::Language::EnGb,
+            enable_vale: false,
+            ..Preset::default()
+        };
 
         // Stage A: `tiths` is an unrecognised word, not a capitalisation fix.
         let diagnostics = crate::lint::harper::lint(INPUT, preset.language);
@@ -1623,6 +1679,47 @@ mod tests {
             &vec![diff::CorrectionState::Rejected; result.corrections.len()],
         );
         assert_eq!(rejected.as_bytes(), INPUT.as_bytes());
+    }
+
+    #[test]
+    fn best_mode_verification_flags_new_spelling_from_the_corrected_text() {
+        let preset = Preset {
+            language: crate::presets::Language::EnGb,
+            enable_vale: false,
+            ..Preset::default()
+        };
+        let settings = Settings {
+            vale_path: Some("/definitely/not/a/real/vale-binary".to_owned()),
+            ..Settings::default()
+        };
+
+        let original = "The colour is nice.";
+        let corrected = "The color is nice.";
+        let original_diagnostics =
+            crate::lint::harper::lint(original, crate::presets::Language::EnGb);
+        let mut diff_result = diff::diff_corrections(
+            original,
+            corrected,
+            &original_diagnostics,
+            preset.correction_level,
+        );
+        tauri::async_runtime::block_on(verify_best_mode(
+            &preset,
+            &settings,
+            original,
+            corrected,
+            &original_diagnostics,
+            &mut diff_result,
+        ));
+        assert_eq!(diff_result.corrections.len(), 1);
+        assert_eq!(diff_result.corrections[0].orig, "colour");
+        assert_eq!(diff_result.corrections[0].replacement, "color");
+        assert_eq!(diff_result.corrections[0].warnings.len(), 1, "{diff_result:?}");
+        assert!(
+            diff_result.corrections[0].warnings[0].contains("color"),
+            "{:?}",
+            diff_result.corrections[0].warnings
+        );
     }
 
     #[test]

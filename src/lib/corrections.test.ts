@@ -27,6 +27,7 @@ function correction(
     suggestions: [],
     needsReview: false,
     optional,
+    warnings: [],
   };
 }
 

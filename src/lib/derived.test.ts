@@ -52,6 +52,7 @@ const corrections: Correction[] = [
     suggestions: [],
     needsReview: false,
     optional: false,
+    warnings: [],
   },
   {
     id: "c2",
@@ -65,6 +66,7 @@ const corrections: Correction[] = [
     suggestions: [],
     needsReview: false,
     optional: false,
+    warnings: [],
   },
 ];
 

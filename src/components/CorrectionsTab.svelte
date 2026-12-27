@@ -426,6 +426,9 @@
               {#if item.correction.optional}
                 <span class="pill optional-pill">Optional</span>
               {/if}
+              {#if item.correction.warnings.length > 0}
+                <span class="pill warning-pill">Verify</span>
+              {/if}
               {#if item.state === "accepted"}
                 <span class="state-label">Accepted</span>
               {:else if item.state === "rejected"}
@@ -453,6 +456,9 @@
             {#if item.reason}
               <span class="reason">{item.reason}</span>
             {/if}
+            {#each item.correction.warnings as warning, index (index)}
+              <span class="warning" role="status">New lint issue: {warning}</span>
+            {/each}
           </button>
 
           {#if hasAlternatives(item.correction)}
@@ -936,6 +942,18 @@
 
   .pill.optional-pill {
     color: var(--accent);
+  }
+
+  .pill.warning-pill {
+    color: var(--lint-grammar);
+  }
+
+  .warning {
+    display: block;
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--lint-grammar);
   }
 
   .state-label {

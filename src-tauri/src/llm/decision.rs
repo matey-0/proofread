@@ -659,6 +659,7 @@ mod tests {
             suggestions: Vec::new(),
             needs_review: false,
             optional: false,
+            warnings: Vec::new(),
         }
     }
 

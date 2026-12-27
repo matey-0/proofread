@@ -72,6 +72,10 @@ pub struct Correction {
     /// the UI starts the card rejected and tags it "optional".
     #[serde(default)]
     pub optional: bool,
+    /// New linter diagnostics found on the corrected text (Best mode
+    /// verification). Each string is the linter's message.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1055,6 +1059,7 @@ pub fn diff_corrections(
             suggestions: Vec::new(),
             needs_review: false,
             optional: false,
+            warnings: Vec::new(),
         });
     }
 
@@ -1106,6 +1111,105 @@ pub fn resolve_output(
     output
 }
 
+fn normalize_typography(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '’' | '‘' => '\'',
+            '“' | '”' => '"',
+            '–' | '—' => '-',
+            other => other,
+        })
+        .collect()
+}
+
+/// Signature used to tell whether a diagnostic on the corrected text already
+/// existed in the original. Harper messages include the flagged word, so a new
+/// spelling finding produces a new message; Vale rules usually don't, so a
+/// shifted span with the same message is recognised as the same finding.
+fn verification_signature(diagnostic: &Diagnostic) -> (DiagnosticSource, Category, String) {
+    (
+        diagnostic.source,
+        diagnostic.category,
+        diagnostic.message.trim().to_owned(),
+    )
+}
+
+/// Stage E (Best mode): re-lint the corrected text and attach warnings to the
+/// correction whose replacement introduced each new diagnostic.
+///
+/// Diagnostics already present in the original are ignored, including when the
+/// same finding occurred multiple times. A warning is only attached when the
+/// new diagnostic overlaps the replacement span of a hunk in the corrected
+/// text, so warnings stay tied to the change that caused them.
+pub fn attach_verification_warnings(
+    original: &str,
+    corrected: &str,
+    original_diagnostics: &[Diagnostic],
+    corrected_diagnostics: &[Diagnostic],
+    corrections: &mut [Correction],
+) {
+    if corrections.is_empty() || corrected_diagnostics.is_empty() {
+        return;
+    }
+
+    // Rebuild the displayed output while recording each replacement's byte
+    // range in the corrected text.
+    let mut rebuilt = String::with_capacity(original.len());
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(corrections.len());
+    let mut cursor = 0usize;
+    for correction in corrections.iter() {
+        let start = utf16_to_byte(original, correction.orig_start);
+        let end = utf16_to_byte(original, correction.orig_end);
+        if start < cursor || end < start || end > original.len() {
+            return;
+        }
+        rebuilt.push_str(&original[cursor..start]);
+        let rep_start = rebuilt.len();
+        rebuilt.push_str(&correction.replacement);
+        ranges.push((rep_start, rebuilt.len()));
+        cursor = end;
+    }
+    rebuilt.push_str(&original[cursor..]);
+    if normalize_typography(&rebuilt) != normalize_typography(corrected) {
+        return;
+    }
+    let rebuilt_units: Vec<u16> = rebuilt.encode_utf16().collect();
+    let mut original_counts: std::collections::HashMap<
+        (DiagnosticSource, Category, String),
+        usize,
+    > = std::collections::HashMap::new();
+    for diagnostic in original_diagnostics {
+        *original_counts
+            .entry(verification_signature(diagnostic))
+            .or_insert(0) += 1;
+    }
+
+    for diagnostic in corrected_diagnostics {
+        if diagnostic.start >= diagnostic.end {
+            continue;
+        }
+        let signature = verification_signature(diagnostic);
+        match original_counts.get_mut(&signature) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                continue;
+            }
+            _ => {}
+        }
+        let d_start = diagnostic.start.min(rebuilt_units.len());
+        let d_end = diagnostic.end.clamp(d_start, rebuilt_units.len());
+        for (correction, (rep_start, rep_end)) in corrections.iter_mut().zip(ranges.iter()) {
+            let start = byte_to_utf16(&rebuilt, *rep_start);
+            let end = byte_to_utf16(&rebuilt, *rep_end);
+            if spans_overlap(start, end, d_start, d_end)
+                && !correction.warnings.iter().any(|w| w == &diagnostic.message)
+            {
+                correction.warnings.push(diagnostic.message.clone());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,17 +1236,6 @@ mod tests {
     fn utf16_slice(text: &str, start: usize, end: usize) -> String {
         let units: Vec<u16> = text.encode_utf16().collect();
         String::from_utf16(&units[start..end]).unwrap()
-    }
-
-    fn normalize_typography(text: &str) -> String {
-        text.chars()
-            .map(|ch| match ch {
-                '’' | '‘' => '\'',
-                '“' | '”' => '"',
-                '–' | '—' => '-',
-                other => other,
-            })
-            .collect()
     }
 
     fn assert_accept_all(name: &str, original: &str, corrected: &str, corrections: &[Correction]) {
@@ -1906,6 +1999,7 @@ mod tests {
             suggestions: correction.suggestions,
             needs_review: correction.needs_review,
             optional: false,
+            warnings: Vec::new(),
         }
     }
 
@@ -2135,6 +2229,122 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["This", "These"],
             "bare capitalisation of a misspelled word is never offered"
+        );
+    }
+
+    #[test]
+    fn verification_warns_only_on_new_diagnostics_and_attaches_to_the_causing_hunk() {
+        let original = "The colour is grey and teh sky is blue.";
+        let corrected = "The color is grey and the sky is blue.";
+        let original_diagnostics = vec![
+            lint_diagnostic(
+                DiagnosticSource::Harper,
+                19,
+                22,
+                Category::Spelling,
+                "Did you mean `the`?",
+                DiagnosticSeverity::Warning,
+                &[("the", "the")],
+            ),
+            lint_diagnostic(
+                DiagnosticSource::Vale,
+                0,
+                39,
+                Category::Style,
+                "Prefer plain language.",
+                DiagnosticSeverity::Suggestion,
+                &[],
+            ),
+        ];
+        let mut result = diff_corrections(
+            original,
+            corrected,
+            &original_diagnostics,
+            CorrectionLevel::Light,
+        );
+        // Harness check: both corrections are for the two changed words.
+        assert_eq!(result.corrections.len(), 2, "{:?}", result.corrections);
+        let color_byte = corrected.find("color").unwrap();
+        let corrected_diagnostics = vec![
+            lint_diagnostic(
+                DiagnosticSource::Harper,
+                byte_to_utf16(corrected, color_byte),
+                byte_to_utf16(corrected, color_byte + 5),
+                Category::Spelling,
+                "Did you mean `colour`?",
+                DiagnosticSeverity::Warning,
+                &[("colour", "colour")],
+            ),
+            lint_diagnostic(
+                DiagnosticSource::Vale,
+                0,
+                39,
+                Category::Style,
+                "Prefer plain language.",
+                DiagnosticSeverity::Suggestion,
+                &[],
+            ),
+        ];
+        attach_verification_warnings(
+            original,
+            corrected,
+            &original_diagnostics,
+            &corrected_diagnostics,
+            &mut result.corrections,
+        );
+        let color = result
+            .corrections
+            .iter()
+            .find(|c| c.replacement == "color")
+            .unwrap();
+        assert_eq!(color.warnings, vec!["Did you mean `colour`?"]);
+        let the = result
+            .corrections
+            .iter()
+            .find(|c| c.replacement == "the")
+            .unwrap();
+        assert!(the.warnings.is_empty(), "{:?}", the.warnings);
+    }
+
+    #[test]
+    fn verification_ignores_repeated_existing_diagnostics_and_handles_typography() {
+        let original = "It’s teh best.";
+        let corrected = "It's the best.";
+        let original_diagnostics = vec![lint_diagnostic(
+            DiagnosticSource::Harper,
+            5,
+            8,
+            Category::Spelling,
+            "Did you mean `the`?",
+            DiagnosticSeverity::Warning,
+            &[("the", "the")],
+        )];
+        let corrected_diagnostics = vec![lint_diagnostic(
+            DiagnosticSource::Harper,
+            5,
+            8,
+            Category::Spelling,
+            "Did you mean `the`?",
+            DiagnosticSeverity::Warning,
+            &[("the", "the")],
+        )];
+        let mut result = diff_corrections(
+            original,
+            corrected,
+            &original_diagnostics,
+            CorrectionLevel::Light,
+        );
+        attach_verification_warnings(
+            original,
+            corrected,
+            &original_diagnostics,
+            &corrected_diagnostics,
+            &mut result.corrections,
+        );
+        assert!(
+            result.corrections.iter().all(|c| c.warnings.is_empty()),
+            "{:?}",
+            result.corrections
         );
     }
 

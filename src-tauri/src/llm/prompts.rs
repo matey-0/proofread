@@ -1123,6 +1123,7 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 suggestions: Vec::new(),
                 needs_review: false,
                 optional: false,
+                warnings: Vec::new(),
             },
             Correction {
                 id: "c2".to_owned(),
@@ -1136,6 +1137,7 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 suggestions: Vec::new(),
                 needs_review: false,
                 optional: false,
+                warnings: Vec::new(),
             },
         ];
         let expected = "\
