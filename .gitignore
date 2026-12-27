@@ -62,9 +62,10 @@ yarn-error.log*
 *.temp
 *.bak
 
-# Large copyrighted samples (not redistributed)
+# don't want those in the public repo
 samples/readability/joyce.txt
 samples/readability/lolita.txt
+samples/eval/aif.txt
 
 # makepkg artifacts: tarballs, packages, and trees extracted into src/
 *.tar.gz
