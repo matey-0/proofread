@@ -8,6 +8,12 @@
   import RightHeader from "../components/RightHeader.svelte";
   import SettingsDialog from "../components/SettingsDialog.svelte";
   import { app } from "$lib/stores/app.svelte";
+  import {
+    MAX_SPLIT,
+    MIN_SPLIT,
+    clampSplit,
+    snapSplit,
+  } from "$lib/split";
   import type { LlmEvent, Mode } from "$lib/types";
 
   const modeShortcuts: Record<string, Mode> = {
@@ -19,25 +25,19 @@
   let unlisten: UnlistenFn | undefined;
   let disposed = false;
 
-  const MIN_SPLIT = 25;
-  const MAX_SPLIT = 75;
   let split = $state(50);
   const workspaceStyle = $derived(
     `grid-template-columns: minmax(0, ${split}fr) 5px minmax(0, ${100 - split}fr)`,
   );
 
-  function clampSplit(value: number): number {
-    return Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, value));
-  }
-
   function onDividerKeydown(event: KeyboardEvent): void {
     const step = event.shiftKey ? 10 : 2;
     if (event.key === "ArrowLeft") {
       event.preventDefault();
-      split = clampSplit(split - step);
+      split = snapSplit(split - step);
     } else if (event.key === "ArrowRight") {
       event.preventDefault();
-      split = clampSplit(split + step);
+      split = snapSplit(split + step);
     } else if (event.key === "Home") {
       event.preventDefault();
       split = MIN_SPLIT;
@@ -57,7 +57,8 @@
     divider.setPointerCapture(event.pointerId);
     const rect = workspace.getBoundingClientRect();
     const move = (pointerEvent: PointerEvent) => {
-      split = clampSplit(((pointerEvent.clientX - rect.left) / rect.width) * 100);
+      const percent = ((pointerEvent.clientX - rect.left) / rect.width) * 100;
+      split = snapSplit(percent);
     };
     const stop = () => {
       divider.removeEventListener("pointermove", move);
