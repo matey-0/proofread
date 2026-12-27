@@ -7,6 +7,20 @@ This is a local-first, Linux desktop native, text proofreader. Designed to essen
 ## Models Tested 
 I mainly use the 'light' correction mode in 'best' editing mode. I use Gemma 4 26b via FastFlowLM, and d3:mini via FastFlowLM—so that's the (only) tested configuration. This will probably maybe work with other models well, but I can only say for certain that it works well with the models I have chosen here.  
 
+## Requirements
+
+To build:
+
+- Rust (with Cargo), Node.js and pnpm
+- GTK 3, WebKitGTK 4.1 and librsvg, including development headers
+- A C toolchain (`base-devel` on Arch)
+
+Optional at runtime:
+
+- [Vale](https://vale.sh), for the extra style rules. The app runs without it.
+- An OpenAI-compatible LLM server, needed for Standard and Best modes.
+- A server with a `/v1/systemone` endpoint and a decision model, for the optional decision check in Best mode.
+
 ## Installation
 
 On Arch Linux, you can simply run `./install.sh`
