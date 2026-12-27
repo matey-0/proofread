@@ -2,7 +2,10 @@
 
 <img width="2400" height="1674" alt="image" src="https://github.com/user-attachments/assets/4931c396-abe8-4ee6-afe9-def8f7df92a7" />  
 
-This is a local-first, Linux desktop native, text proofreader. Designed to essentially be a clone of Kagi Proofread (via Kagi Translate), because I ran out of fair-use AI tokens. Proofread uses deterministic linters (Harper & Vale), plus local OpenAI-compatible LLMs for more complex changes. LLMs are completely optional, but "Standard" and "Best" proofreading modes will not work without them. I have only tested Gemma 4 26b personally, but other models should work well enough. 
+This is a local-first, Linux desktop native, text proofreader. Designed to essentially be a clone of Kagi Proofread (via Kagi Translate), because I ran out of fair-use AI tokens. Proofread uses deterministic linters (Harper & Vale), plus local OpenAI-compatible LLMs for more complex changes. LLMs are completely optional, but "Standard" and "Best" proofreading modes will not work without them. 
+
+## Models Tested 
+I mainly use the 'light' correction mode in 'best' editing mode. I use Gemma 4 26b via FastFlowLM, and d3:mini via FastFlowLM—so that's the (only) tested configuration. This will probably maybe work with other models well, but I can only say for certain that it works well with the models I have chosen here.  
 
 ## Installation
 
