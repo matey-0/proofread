@@ -655,7 +655,7 @@
           <span>Ask a decision model whether LLM changes are needed</span>
         </label>
         <p class="section-note">
-          Best mode only. Runs after proofreading on up to 40 eligible changes; changes it questions start rejected. Never checks capitalisation, punctuation, whitespace or typography, Harper spelling/grammar fixes, or small single-word typo fixes.
+          Best mode only. Runs after proofreading on every eligible change; changes it questions start rejected. Never checks capitalisation, punctuation, whitespace or typography, Harper spelling/grammar fixes, or small single-word typo fixes.
         </p>
         <div class="mode-row decision-row">
           <span class="mode-label">Decision</span>

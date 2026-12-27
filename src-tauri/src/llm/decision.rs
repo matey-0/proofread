@@ -1,10 +1,10 @@
 //! Optional decision-model check for LLM corrections.
 //!
-//! After the diff is shown in Best mode, up to [`MAX_DECISION_CHECKS`] eligible
-//! corrections are sent to the shared System One decision endpoint for the
-//! correction level's question. Changes in excluded categories, case,
-//! punctuation, whitespace or typography-only edits, Harper spelling/grammar
-//! fixes and small single-word typo fixes are never sent.
+//! After the diff is shown in Best mode, all eligible corrections are sent to
+//! the shared System One decision endpoint for the correction level's
+//! question. Changes in excluded categories, case, punctuation, whitespace or
+//! typography-only edits, Harper spelling/grammar fixes and small
+//! single-word typo fixes are never sent.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -24,9 +24,6 @@ use crate::settings::Provider;
 use super::client::{self, CancellationToken};
 use super::json;
 use super::prompts::{self, DecisionPromptItem};
-
-/// Maximum number of corrections checked in one proofread run.
-pub const MAX_DECISION_CHECKS: usize = 40;
 
 /// Light and Standard mark a correction optional below this probability.
 pub const REJECT_BELOW_THRESHOLD: f64 = 0.35;
@@ -399,8 +396,8 @@ fn candidate_for(
 }
 
 /// Indices into `corrections` selected for the decision check, in priority
-/// order: deletions, then insertions, then the longest changes. At most
-/// [`MAX_DECISION_CHECKS`] indices are returned.
+/// order: deletions, then insertions, then the longest changes. All eligible
+/// corrections are returned; the check is not capped.
 pub fn select_decision_indices(
     corrections: &[Correction],
     diagnostics: &[Diagnostic],
@@ -418,7 +415,6 @@ pub fn select_decision_indices(
             .then_with(|| b.span_words.cmp(&a.span_words))
             .then_with(|| a.index.cmp(&b.index))
     });
-    candidates.truncate(MAX_DECISION_CHECKS);
     candidates
         .into_iter()
         .map(|candidate| candidate.index)
@@ -801,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_prioritises_deletions_then_insertions_then_longest_changes_and_caps_at_40() {
+    fn selection_prioritises_deletions_then_insertions_then_longest_changes_without_cap() {
         let mut corrections = vec![
             correction(
                 "replacement-short",
@@ -826,7 +822,7 @@ mod tests {
             ));
         }
         let selected = select_decision_indices(&corrections, &[], CorrectionLevel::Light);
-        assert_eq!(selected.len(), MAX_DECISION_CHECKS);
+        assert_eq!(selected.len(), corrections.len());
         let first_ids: Vec<&str> = selected
             .iter()
             .take(6)
@@ -844,7 +840,7 @@ mod tests {
             ]
         );
         assert!(
-            !selected
+            selected
                 .iter()
                 .any(|index| corrections[*index].id == "bulk-44")
         );
