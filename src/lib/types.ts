@@ -50,6 +50,12 @@ export type CorrectionState = "pending" | "accepted" | "rejected";
  */
 export type DecisionModelConfig = { enabled: boolean, provider: string, model: string, };
 
+/**
+ * Result of the Settings Test button. `message` carries the server's own
+ * error text on failure, alongside a plain `explanation`.
+ */
+export type DecisionTestResult = { ok: boolean, model: string | null, elapsedMs: number | null, explanation: string | null, message: string | null, };
+
 export type Diagnostic = { source: DiagnosticSource, start: number, end: number, category: Category, message: string, suggestions: Array<DiagnosticSuggestion>, severity: Severity, rule: string | null, };
 
 export type DiagnosticSource = "harper" | "vale";
@@ -79,9 +85,9 @@ export type LintResult = { diagnostics: Array<Diagnostic>, valeNotice: string | 
 /**
  * Event sent to the UI on the `llm:event` channel during a proofread run.
  */
-export type LlmEvent = { runId: number, kind: LlmEventKind, text: string | null, message: string | null, provider: string | null, model: string | null, chunkIndex: number | null, chunkTotal: number | null, firstTokenMs: number | null, totalMs: number | null, warning: string | null, diff: DiffResult | null, };
+export type LlmEvent = { runId: number, kind: LlmEventKind, text: string | null, message: string | null, provider: string | null, model: string | null, chunkIndex: number | null, chunkTotal: number | null, decisionIndex: number | null, decisionTotal: number | null, decisionCount: number | null, decisionError: string | null, firstTokenMs: number | null, totalMs: number | null, warning: string | null, diff: DiffResult | null, };
 
-export type LlmEventKind = "started" | "progress" | "snapshot" | "retry" | "done" | "decisions" | "error" | "cancelled";
+export type LlmEventKind = "started" | "progress" | "snapshot" | "retry" | "done" | "decisions" | "decisionStatus" | "error" | "cancelled";
 
 export type LocalAnalysis = { repetition: RepetitionResult, statistics: Statistics, voice: VoiceStats, };
 

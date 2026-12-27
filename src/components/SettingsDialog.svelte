@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { listModels } from "$lib/api";
+  import { listModels, testDecisionModel } from "$lib/api";
+  import { decisionModelSuggestions, decisionTestText } from "$lib/decision";
   import { app } from "$lib/stores/app.svelte";
   import type {
     DecisionModelConfig,
+    DecisionTestResult,
     Mode,
     Provider,
     Settings,
@@ -64,6 +66,24 @@
   let modelStates = $state<Record<number, ModelState>>({});
   let saveError = $state<string | null>(null);
   let saving = $state(false);
+  let suggestionsOpen = $state(false);
+  let modelInputEl = $state<HTMLInputElement | undefined>();
+  let testRunning = $state(false);
+  let testElapsedSec = $state(0);
+  let testResult = $state<DecisionTestResult | null>(null);
+  let testRequestId = 0;
+  let testTimer: ReturnType<typeof setInterval> | undefined;
+
+  function invalidateTest(): void {
+    testRequestId += 1;
+    testRunning = false;
+    testResult = null;
+    testElapsedSec = 0;
+    if (testTimer !== undefined) {
+      clearInterval(testTimer);
+      testTimer = undefined;
+    }
+  }
 
   function messageOf(error: unknown): string {
     if (typeof error === "string") {
@@ -141,6 +161,7 @@
       void loadModels(provider);
     }
     return () => {
+      invalidateTest();
       previouslyFocused?.focus();
     };
   });
@@ -180,6 +201,61 @@
     state: modelStateForProvider(decision.provider),
   });
 
+  const decisionSuggestions = $derived(
+    decisionModelSuggestions(decisionRow.state?.models ?? [], decision.model),
+  );
+  const testDisplay = $derived(testResult ? decisionTestText(testResult) : null);
+
+  async function runDecisionTest(): Promise<void> {
+    const provider = decisionRow.provider;
+    const model = decision.model.trim();
+    if (!decision.enabled || !provider || !model || testRunning) {
+      return;
+    }
+    const requestId = ++testRequestId;
+    testRunning = true;
+    testResult = null;
+    testElapsedSec = 0;
+    testTimer = setInterval(() => {
+      testElapsedSec += 1;
+    }, 1000);
+    try {
+      const result = await testDecisionModel(
+        {
+          id: provider.id.trim() || "provider",
+          baseUrl: provider.baseUrl.trim(),
+          bearerToken: provider.bearerToken,
+        },
+        model,
+        // Decision models can take a couple of minutes to load on first use.
+        Math.max(requestTimeoutSec, 120),
+      );
+      if (requestId !== testRequestId) {
+        return;
+      }
+      testResult = result;
+    } catch (error) {
+      if (requestId !== testRequestId) {
+        return;
+      }
+      testResult = {
+        ok: false,
+        model: null,
+        elapsedMs: null,
+        explanation: messageOf(error),
+        message: null,
+      };
+    } finally {
+      if (requestId === testRequestId) {
+        testRunning = false;
+        if (testTimer !== undefined) {
+          clearInterval(testTimer);
+          testTimer = undefined;
+        }
+      }
+    }
+  }
+
   function modelStateForProvider(providerId: string): ModelState | null {
     const provider = providers.find((item) => item.id === providerId);
     if (!provider) {
@@ -204,6 +280,7 @@
 
   function chooseDecisionProvider(nextProviderId: string): void {
     const previous = decision.provider;
+    invalidateTest();
     decision.provider = nextProviderId;
     if (previous !== nextProviderId) {
       decision.model = "";
@@ -216,6 +293,7 @@
 
   function renameProvider(provider: DraftProvider, nextId: string): void {
     const previous = provider.id;
+    invalidateTest();
     provider.id = nextId;
     if (previous !== nextId) {
       for (const slot of ["standard", "best"] as const) {
@@ -233,6 +311,7 @@
     if (providers.length <= 1) {
       return;
     }
+    invalidateTest();
     providers = providers.filter((item) => item.key !== provider.key);
     const remainingKeys = Object.keys(modelStates)
       .map(Number)
@@ -276,6 +355,7 @@
     field: "id" | "baseUrl" | "bearerToken",
     value: string,
   ): void {
+    invalidateTest();
     if (field === "id") {
       renameProvider(provider, value);
     } else if (field === "baseUrl") {
@@ -566,15 +646,18 @@
           <input
             type="checkbox"
             checked={decision.enabled}
-            onchange={(event) =>
-              (decision.enabled = (event.currentTarget as HTMLInputElement).checked)}
+            onchange={(event) => {
+              decision.enabled = (event.currentTarget as HTMLInputElement).checked;
+              suggestionsOpen = false;
+              invalidateTest();
+            }}
           />
-          <span>Ask a decision model whether each change is required</span>
+          <span>Ask a decision model whether LLM changes are needed</span>
         </label>
         <p class="section-note">
-          Changes it marks optional start rejected. Harper spelling and grammar fixes are never marked optional.
+          Best mode only. Runs after proofreading on up to 40 eligible changes; changes it questions start rejected. Never checks capitalisation, punctuation, whitespace or typography, Harper spelling/grammar fixes, or small single-word typo fixes.
         </p>
-        <div class="mode-row">
+        <div class="mode-row decision-row">
           <span class="mode-label">Decision</span>
           <label>
             <span>Provider</span>
@@ -594,18 +677,95 @@
           <label class="model-field">
             <span>Model</span>
             <div class="model-picker">
-              <select
-                value={decision.model}
-                disabled={!decision.enabled}
-                title={decision.model}
-                onchange={(event) =>
-                  (decision.model = (event.currentTarget as HTMLSelectElement).value)}
-              >
-                <option value="">Select a model</option>
-                {#each modelOptionsFor(decision.provider, decision.model) as model (model)}
-                  <option value={model}>{model}</option>
-                {/each}
-              </select>
+              <div class="combo">
+                <input
+                  id="decision-model"
+                  bind:this={modelInputEl}
+                  type="text"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded={suggestionsOpen && decision.enabled}
+                  aria-controls="decision-model-suggestions"
+                  value={decision.model}
+                  disabled={!decision.enabled}
+                  placeholder="Type or choose a model"
+                  title={decision.model}
+                  autocomplete="off"
+                  spellcheck="false"
+                  oninput={(event) => {
+                    decision.model = (event.currentTarget as HTMLInputElement).value;
+                    invalidateTest();
+                    suggestionsOpen = true;
+                  }}
+                  onfocus={() => (suggestionsOpen = true)}
+                  onblur={(event) => {
+                    const next = event.relatedTarget as Node | null;
+                    if (!event.currentTarget.parentElement?.contains(next)) {
+                      suggestionsOpen = false;
+                    }
+                  }}
+                  onkeydown={(event) => {
+                    if (event.key === "Escape" && suggestionsOpen) {
+                      event.stopPropagation();
+                      suggestionsOpen = false;
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  class="combo-toggle"
+                  tabindex="-1"
+                  aria-label="Show model suggestions"
+                  disabled={!decision.enabled ||
+                    (decisionRow.state?.models.length ?? 0) === 0}
+                  onclick={() => {
+                    suggestionsOpen = !suggestionsOpen;
+                    modelInputEl?.focus();
+                  }}
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    width="12"
+                    height="12"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M6 9l6 6 6-6" />
+                  </svg>
+                </button>
+                {#if suggestionsOpen && decision.enabled}
+                  <ul
+                    id="decision-model-suggestions"
+                    class="suggestions"
+                    role="listbox"
+                    aria-label="Model suggestions"
+                  >
+                    {#each decisionSuggestions as suggestion (suggestion)}
+                      <li>
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={decision.model === suggestion}
+                          onclick={() => {
+                            decision.model = suggestion;
+                            invalidateTest();
+                            suggestionsOpen = false;
+                            modelInputEl?.focus();
+                          }}
+                        >
+                          {suggestion}
+                        </button>
+                      </li>
+                    {:else}
+                      <li class="empty">No suggestions — type the model name.</li>
+                    {/each}
+                  </ul>
+                {/if}
+              </div>
               <button
                 type="button"
                 class="ghost refresh"
@@ -618,9 +778,41 @@
               >
                 {decisionRow.state?.status === "loading" ? "Loading…" : "Refresh"}
               </button>
+              <button
+                type="button"
+                class="ghost test"
+                disabled={!decision.enabled ||
+                  !decisionRow.provider ||
+                  !decisionRow.provider.baseUrl.trim() ||
+                  !decision.model.trim() ||
+                  testRunning}
+                onclick={() => void runDecisionTest()}
+              >
+                {testRunning ? "Testing…" : "Test"}
+              </button>
             </div>
           </label>
           {#if decision.enabled}
+            {#if !decision.model.trim()}
+              <p class="field-note">
+                Enter a model name to run the check. Some servers don't list decision models, so you can type one.
+              </p>
+            {/if}
+            {#if testRunning}
+              <p class="field-note test-progress" role="status">
+                Testing {decision.model.trim()}…{testElapsedSec > 0
+                  ? ` ${testElapsedSec} s elapsed`
+                  : ""}
+                <span class="test-hint">The first load can take a couple of minutes.</span>
+              </p>
+            {:else if testDisplay}
+              <div class="field-note test-result {testDisplay.ok ? 'ok' : 'error'}" role="status">
+                <span>{testDisplay.headline}</span>
+                {#if testDisplay.detail}
+                  <span class="server-message">Server said: {testDisplay.detail}</span>
+                {/if}
+              </div>
+            {/if}
             {#if decisionRow.state?.status === "error"}
               <div class="field-note error-note">
                 <span>Couldn't load models. Check the base URL and try refreshing.</span>
@@ -630,14 +822,14 @@
                 </details>
               </div>
             {:else if decisionRow.state?.status === "ready" && decisionRow.state.models.length === 0}
-              <p class="field-note">The server returned no models.</p>
+              <p class="field-note">The server returned no models. Type the decision model name to test it.</p>
             {:else if !decisionRow.provider}
               <p class="field-note">Choose a provider for the decision model.</p>
             {/if}
           {/if}
         </div>
         <p class="section-note">
-          Uses the selected provider's /v1/systemone decision endpoint.
+          Uses the selected provider's /v1/systemone decision endpoint in Best mode.
         </p>
       </section>
 
@@ -835,6 +1027,10 @@
     align-items: end;
   }
 
+  .decision-row {
+    grid-template-columns: 76px minmax(0, 1fr) minmax(0, 2fr);
+  }
+
   .mode-label {
     font-size: 14px;
     padding-bottom: 6px;
@@ -843,10 +1039,88 @@
   .model-picker {
     display: flex;
     gap: 6px;
+    align-items: stretch;
   }
 
   .model-field {
     min-width: 0;
+  }
+
+  .combo {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .combo input {
+    padding-right: 26px;
+  }
+
+  .combo-toggle {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    border-radius: 4px;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .combo-toggle:hover:not(:disabled) {
+    color: var(--text);
+  }
+
+  .combo-toggle:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .suggestions {
+    position: absolute;
+    top: calc(100% + 2px);
+    left: 0;
+    right: 0;
+    z-index: 5;
+    margin: 0;
+    padding: 4px;
+    list-style: none;
+    max-height: 180px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-raised);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.3);
+  }
+
+  .suggestions button {
+    display: block;
+    width: 100%;
+    padding: 5px 8px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .suggestions button:hover,
+  .suggestions button[aria-selected="true"] {
+    background: var(--selection);
+  }
+
+  .suggestions .empty {
+    padding: 5px 8px;
+    font-size: 12px;
+    color: var(--text-muted);
   }
 
   .field-note {
@@ -875,6 +1149,27 @@
   .error-details span {
     white-space: pre-wrap;
     color: var(--text-muted);
+  }
+
+  .test-progress,
+  .test-result {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    white-space: pre-wrap;
+  }
+
+  .test-hint,
+  .server-message {
+    color: var(--text-muted);
+  }
+
+  .test-result.ok {
+    color: var(--text);
+  }
+
+  .test-result.error {
+    color: var(--danger);
   }
 
   .shortcuts {
@@ -981,8 +1276,13 @@
     align-self: end;
   }
 
-  .refresh {
+  .refresh,
+  .test {
     flex-shrink: 0;
+  }
+
+  .test {
+    min-width: 52px;
   }
 
   .close {
@@ -1012,7 +1312,8 @@
       grid-template-columns: 1fr;
     }
 
-    .mode-row {
+    .mode-row,
+    .decision-row {
       grid-template-columns: 1fr;
     }
 

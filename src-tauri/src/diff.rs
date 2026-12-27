@@ -109,9 +109,7 @@ pub struct LintCorrection {
 /// diagnostic is listed without being auto-applied.
 pub const MAX_SPELLING_EDIT_DISTANCE: usize = 3;
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
+fn edit_distance_chars(a: &[char], b: &[char]) -> usize {
     let mut previous: Vec<usize> = (0..=b.len()).collect();
     let mut current = vec![0usize; b.len() + 1];
     for i in 1..=a.len() {
@@ -123,6 +121,12 @@ fn edit_distance(a: &str, b: &str) -> usize {
         std::mem::swap(&mut previous, &mut current);
     }
     previous[b.len()]
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    edit_distance_chars(&a, &b)
 }
 
 fn spans_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
@@ -774,17 +778,80 @@ pub fn backed_by_harper_spelling_or_grammar(
     })
 }
 
-fn contains_word(text: &str) -> bool {
-    tokenize(text)
-        .iter()
-        .any(|token| token.kind == TokenKind::Word)
+/// Largest edit distance (in characters) between two single-word forms that
+/// the decision check treats as a typo fix rather than a wording change.
+pub const MAX_TYPO_EDIT_DISTANCE: usize = 2;
+
+fn normalized_chars(text: &str) -> Vec<char> {
+    text.chars()
+        .map(normalize_char)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
-fn count_words(text: &str) -> usize {
+pub(crate) fn count_words(text: &str) -> usize {
     tokenize(text)
         .iter()
         .filter(|token| token.kind == TokenKind::Word)
         .count()
+}
+
+fn word_sequence(text: &str) -> Vec<Vec<char>> {
+    let tokens = tokenize(text);
+    tokens
+        .iter()
+        .filter(|token| token.kind == TokenKind::Word)
+        .map(|token| normalized_chars(token.text))
+        .collect()
+}
+
+/// True when two slices contain the same words in the same order and differ
+/// only in casing, punctuation, whitespace or typographic glyphs.
+pub(crate) fn differs_only_in_case_punctuation_whitespace_or_typography(
+    orig: &str,
+    replacement: &str,
+) -> bool {
+    word_sequence(orig) == word_sequence(replacement)
+}
+
+fn non_whitespace_normalized_chars(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(normalize_char)
+        .collect()
+}
+
+/// True when the two slices differ only in spacing or typographic glyphs
+/// (quotes, apostrophes, dashes).
+pub(crate) fn differs_only_in_whitespace_or_typography(orig: &str, replacement: &str) -> bool {
+    non_whitespace_normalized_chars(orig) == non_whitespace_normalized_chars(replacement)
+}
+
+/// True when the change replaces one word with another using a small edit
+/// distance, such as a typo fix.
+pub(crate) fn is_single_word_typo_fix(orig: &str, replacement: &str) -> bool {
+    let old_words: Vec<String> = tokenize(orig)
+        .into_iter()
+        .filter(|token| token.kind == TokenKind::Word)
+        .map(|token| token.text.to_owned())
+        .collect();
+    let new_words: Vec<String> = tokenize(replacement)
+        .into_iter()
+        .filter(|token| token.kind == TokenKind::Word)
+        .map(|token| token.text.to_owned())
+        .collect();
+    if old_words.len() != 1 || new_words.len() != 1 {
+        return false;
+    }
+    let old = normalized_chars(&old_words[0]);
+    let new = normalized_chars(&new_words[0]);
+    edit_distance_chars(&old, &new) <= MAX_TYPO_EDIT_DISTANCE
+}
+
+fn contains_word(text: &str) -> bool {
+    tokenize(text)
+        .iter()
+        .any(|token| token.kind == TokenKind::Word)
 }
 
 fn category_for_hunk(orig: &str, replacement: &str, overlap: Option<&Diagnostic>) -> Category {
@@ -1956,5 +2023,41 @@ mod tests {
             style_advice[0].explanation,
             "The linter flagged this; no suggestion was offered."
         );
+    }
+
+    #[test]
+    fn decision_helpers_detect_whitespace_typography_and_small_typo_fixes() {
+        assert!(differs_only_in_whitespace_or_typography(
+            "  \"Hello\"",
+            " “Hello” "
+        ));
+        assert!(differs_only_in_whitespace_or_typography("can not", "cannot"));
+        assert!(differs_only_in_whitespace_or_typography("word—word", "word-word"));
+        assert!(!differs_only_in_whitespace_or_typography("Hello", "HELLO"));
+        assert!(!differs_only_in_whitespace_or_typography("cat", "canine"));
+        assert!(differs_only_in_case_punctuation_whitespace_or_typography(
+            "Hello, world!",
+            "hello world"
+        ));
+        assert!(differs_only_in_case_punctuation_whitespace_or_typography(
+            "word—word",
+            "Word-word"
+        ));
+        assert!(!differs_only_in_case_punctuation_whitespace_or_typography(
+            "cat", "canine"
+        ));
+        assert!(!differs_only_in_case_punctuation_whitespace_or_typography(
+            "alpha beta",
+            "alpha"
+        ));
+
+        assert!(is_single_word_typo_fix("teh", "the"));
+        assert!(is_single_word_typo_fix("“teh,”", "“the,”"));
+        assert!(is_single_word_typo_fix("Teh", "the"));
+        assert!(!is_single_word_typo_fix("cat", "dog"));
+        assert!(!is_single_word_typo_fix("cat", "canine"));
+        assert!(!is_single_word_typo_fix("alpha beta", "gamma delta"));
+        assert!(!is_single_word_typo_fix("", "word"));
+        assert_eq!(count_words("one two, 'three'"), 3);
     }
 }

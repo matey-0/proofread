@@ -308,8 +308,40 @@ pub fn parse_repetition_review(raw: &str) -> Result<Vec<RepetitionReviewVerdict>
     Ok(verdicts)
 }
 
-/// Parse `answers.<id>.noul` probabilities from a FastFlowLM decision
+/// Extract an error message from a System One error payload. The shared
+/// decision API uses `error` and `message`; servers may also wrap the error
+/// text in an `error` object.
+fn decision_error_detail(object: &Map<String, Value>) -> Option<String> {
+    let error = object.get("error").filter(|value| !value.is_null())?;
+    let code = error
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        });
+    let message = object
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    Some(match (code, message) {
+        (Some(code), Some(message)) => format!("{code}: {message}"),
+        (Some(code), None) => code.to_owned(),
+        (None, Some(message)) => message.to_owned(),
+        (None, None) => "unknown decision server error".to_owned(),
+    })
+}
+
+/// Parse `answers.<id>.noul` probabilities from a System One decision
 /// response. Every requested id must have a finite probability in `0..=1`.
+/// Only the fields defined by the shared API are inspected; extra fields such
+/// as `usage`, `confidence`, `probabilities`, `legend`, extra answers or
+/// provider-specific metadata are ignored.
 pub fn parse_decision_answers(
     raw: &str,
     expected_ids: &[&str],
@@ -320,22 +352,7 @@ pub fn parse_decision_answers(
         .as_object()
         .ok_or_else(|| "the decision response must be a JSON object".to_owned())?;
 
-    if let Some(error) = object.get("error").filter(|value| !value.is_null()) {
-        let code = error
-            .as_str()
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
-        let message = object
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
-        let detail = match (code, message) {
-            (Some(code), Some(message)) => format!("{code}: {message}"),
-            (Some(code), None) => code.to_owned(),
-            (None, Some(message)) => message.to_owned(),
-            (None, None) => "unknown decision server error".to_owned(),
-        };
+    if let Some(detail) = decision_error_detail(object) {
         return Err(format!("the decision server reported an error: {detail}"));
     }
 
@@ -354,6 +371,9 @@ pub fn parse_decision_answers(
             .get(*id)
             .and_then(Value::as_object)
             .ok_or_else(|| format!("the decision response is missing an answer for “{id}”"))?;
+        if let Some(detail) = decision_error_detail(answer) {
+            return Err(format!("the decision server reported an error: {detail}"));
+        }
         let raw_noul = answer
             .get("noul")
             .ok_or_else(|| format!("the decision answer for “{id}” is missing \"noul\""))?;
@@ -570,6 +590,45 @@ mod tests {
         assert_eq!(parsed.get("c1"), Some(&0.25));
         assert_eq!(parsed.get("c2"), Some(&0.75));
         assert!(parse_decision_answers(raw, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn decision_answers_ignore_extra_fields_and_unrequested_answers() {
+        // Ollama includes usage and `type`; FastFlowLM may omit `model`,
+        // include confidence/probabilities/legend and answer other questions.
+        let ollama = r#"{
+            "model":"nimble",
+            "answers":{
+                "c1":{"type":"noul","noul":0.25,"confidence":0.9},
+                "c2":{"type":"noul","noul":"0.75","confidence":0.1},
+                "other":{"type":"choice","choice":"bug","probabilities":{"bug":0.9}}
+            },
+            "usage":{"input_tokens":174,"output_tokens":1},
+            "server_extension":{"trace":"ignored"}
+        }"#;
+        let parsed = parse_decision_answers(ollama, &["c1", "c2"]).unwrap();
+        assert_eq!(parsed.get("c1"), Some(&0.25));
+        assert_eq!(parsed.get("c2"), Some(&0.75));
+
+        let flm = r#"{
+            "answers":{"c1":{"noul":0.4},"c2":{"type":"noul","noul":0.6,"extra":[1,2,3]}},
+            "usage":{"input_tokens":190,"output_tokens":0}
+        }"#;
+        let parsed = parse_decision_answers(flm, &["c1", "c2"]).unwrap();
+        assert_eq!(parsed.get("c1"), Some(&0.4));
+        assert_eq!(parsed.get("c2"), Some(&0.6));
+    }
+
+    #[test]
+    fn decision_answers_report_per_answer_and_wrapped_errors() {
+        let per_answer = r#"{"answers":{"c1":{"type":"error","error":"max_length_exceeded","message":"Too long."}}}"#;
+        let error = parse_decision_answers(per_answer, &["c1"]).unwrap_err();
+        assert!(error.contains("max_length_exceeded"), "{error}");
+        assert!(error.contains("Too long."), "{error}");
+
+        let wrapped = r#"{"error":{"message":"model 'llama3' is not a decision model"}}"#;
+        let error = parse_decision_answers(wrapped, &["c1"]).unwrap_err();
+        assert!(error.contains("not a decision model"), "{error}");
     }
 
     #[test]

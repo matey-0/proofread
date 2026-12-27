@@ -3,6 +3,7 @@ import type {
   AppConfig,
   BasicProofreadResult,
   Correction,
+  DecisionTestResult,
   ExplanationResult,
   LintResult,
   LocalAnalysis,
@@ -70,6 +71,18 @@ export function basicProofread(
 
 export function listModels(provider: Provider, timeoutSec: number): Promise<string[]> {
   return invoke<string[]>("list_models", { provider, timeoutSec });
+}
+
+export function testDecisionModel(
+  provider: Provider,
+  model: string,
+  timeoutSec: number,
+): Promise<DecisionTestResult> {
+  return invoke<DecisionTestResult>("test_decision_model", {
+    provider,
+    model,
+    timeoutSec,
+  });
 }
 
 export function startProofread(

@@ -37,6 +37,8 @@ export interface OutputState {
   provider: string | null;
   chunkIndex: number | null;
   chunkTotal: number | null;
+  decisionIndex: number | null;
+  decisionTotal: number | null;
   error: string | null;
   warning: string | null;
   retryNote: string | null;
@@ -59,6 +61,8 @@ export function emptyOutput(): OutputState {
     provider: null,
     chunkIndex: null,
     chunkTotal: null,
+    decisionIndex: null,
+    decisionTotal: null,
     error: null,
     warning: null,
     retryNote: null,
@@ -173,6 +177,11 @@ export function snapshotDerivedState(state: DerivedState): DerivedState | null {
   }
   return {
     ...state,
+    output: {
+      ...state.output,
+      decisionIndex: null,
+      decisionTotal: null,
+    },
     styleState: settle(state.styleState),
     readabilityState: settle(state.readabilityState),
     repetitionState: settle(state.repetitionState),

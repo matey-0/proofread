@@ -28,8 +28,8 @@ pub struct AppConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "lowercase")]
-#[ts(export, export_to = "types.ts", rename_all = "lowercase")]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
 pub enum LlmEventKind {
     Started,
     Progress,
@@ -37,6 +37,7 @@ pub enum LlmEventKind {
     Retry,
     Done,
     Decisions,
+    DecisionStatus,
     Error,
     Cancelled,
 }
@@ -54,6 +55,10 @@ pub struct LlmEvent {
     pub model: Option<String>,
     pub chunk_index: Option<u32>,
     pub chunk_total: Option<u32>,
+    pub decision_index: Option<u32>,
+    pub decision_total: Option<u32>,
+    pub decision_count: Option<u32>,
+    pub decision_error: Option<String>,
     pub first_token_ms: Option<u32>,
     pub total_ms: Option<u32>,
     pub warning: Option<String>,
@@ -71,6 +76,10 @@ impl LlmEvent {
             model: None,
             chunk_index: None,
             chunk_total: None,
+            decision_index: None,
+            decision_total: None,
+            decision_count: None,
+            decision_error: None,
             first_token_ms: None,
             total_ms: None,
             warning: None,
@@ -94,6 +103,22 @@ impl LlmEvent {
 
     fn progress(run_id: u32, index: u32, total: u32) -> Self {
         Self::new(run_id, LlmEventKind::Progress).with_chunk(index, total)
+    }
+
+    fn decision_progress(run_id: u32, completed: u32, total: u32) -> Self {
+        Self {
+            decision_index: Some(completed),
+            decision_total: Some(total),
+            ..Self::new(run_id, LlmEventKind::Progress)
+        }
+    }
+
+    fn decision_progress_end(run_id: u32) -> Self {
+        Self {
+            decision_index: Some(0),
+            decision_total: Some(0),
+            ..Self::new(run_id, LlmEventKind::Progress)
+        }
     }
 
     fn snapshot(run_id: u32, text: &str) -> Self {
@@ -140,6 +165,29 @@ impl LlmEvent {
         Self {
             diff: Some(diff),
             ..Self::new(run_id, LlmEventKind::Decisions)
+        }
+    }
+
+    /// Clear the decision check status when the check is off for this run.
+    fn decision_status_off(run_id: u32) -> Self {
+        Self::new(run_id, LlmEventKind::DecisionStatus)
+    }
+
+    /// Report how many changes the optional decision check examined.
+    fn decision_status(run_id: u32, checked: u32) -> Self {
+        Self {
+            decision_count: Some(checked),
+            ..Self::new(run_id, LlmEventKind::DecisionStatus)
+        }
+    }
+
+    /// Report why the optional decision check didn't run or failed, with the
+    /// server's own error message kept for the tooltip.
+    fn decision_status_failed(run_id: u32, explanation: String, server_message: String) -> Self {
+        Self {
+            message: Some(explanation),
+            decision_error: (!server_message.is_empty()).then_some(server_message),
+            ..Self::new(run_id, LlmEventKind::DecisionStatus)
         }
     }
 
@@ -301,46 +349,61 @@ fn mode_target(settings: &Settings, mode: Mode) -> Result<(Provider, String), St
     Ok((provider, model))
 }
 
-/// Resolve the optional decision-model configuration. Returns `None` when the
-/// check is off or its provider/model is not configured, so the proofread
-/// keeps its corrections unchanged.
-fn decision_target(settings: &Settings) -> Option<(Provider, String)> {
-    let decision = &settings.decision_model;
-    if !decision.enabled {
-        return None;
-    }
-    let provider = Provider::find(&settings.providers, &decision.provider)?.clone();
-    let model = decision.model.trim();
-    if model.is_empty() {
-        return None;
-    }
-    Some((provider, model.to_owned()))
+/// Why the optional decision check is active, inactive or misconfigured.
+#[derive(Debug)]
+pub enum DecisionTarget {
+    Off,
+    Unconfigured(&'static str),
+    Ready(Provider, String),
 }
 
-/// Run the optional decision check and return an updated diff only when at
-/// least one correction changed. Any failure leaves the original corrections
-/// untouched.
-async fn optional_decision_update(
+/// Resolve the optional decision-model configuration. The check only runs in
+/// Best mode when enabled and its provider/model is configured; any failure
+/// leaves the proofread's corrections unchanged.
+fn decision_target(settings: &Settings, mode: Mode) -> DecisionTarget {
+    if mode != Mode::Best || !settings.decision_model.enabled {
+        return DecisionTarget::Off;
+    }
+    let decision = &settings.decision_model;
+    let Some(provider) = Provider::find(&settings.providers, &decision.provider).cloned() else {
+        return DecisionTarget::Unconfigured("The decision provider isn't configured.");
+    };
+    let model = decision.model.trim();
+    if model.is_empty() {
+        return DecisionTarget::Unconfigured("No decision model is selected.");
+    }
+    DecisionTarget::Ready(provider, model.to_owned())
+}
+
+/// Run the optional decision check, reporting how many changes were checked
+/// and any plain-language failure reason for the status bar.
+#[allow(clippy::too_many_arguments)]
+async fn optional_decision_update<F>(
     provider: &Provider,
     model: &str,
     original: &str,
     diff_result: &DiffResult,
     diagnostics: &[Diagnostic],
+    level: crate::presets::CorrectionLevel,
     timeout: Duration,
     cancel: &CancellationToken,
-) -> Option<DiffResult> {
-    let updated = decision::check_optional_corrections(
+    on_progress: F,
+) -> Result<decision::DecisionCheckOutcome, decision::DecisionCheckFailure>
+where
+    F: FnMut(u32, u32) + Send,
+{
+    decision::check_optional_corrections_detailed(
         provider,
         model,
         original,
         diff_result,
         diagnostics,
+        level,
         timeout,
         cancel,
+        on_progress,
     )
     .await
-    .ok()?;
-    (updated != *diff_result).then_some(updated)
 }
 
 #[tauri::command]
@@ -543,6 +606,18 @@ pub async fn list_models(provider: Provider, timeout_sec: u32) -> Result<Vec<Str
     client::list_models(&provider, timeout)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Test a System One endpoint with one tiny yes/no request using the provider
+/// and model currently shown in Settings, saved or not.
+#[tauri::command]
+pub async fn test_decision_model(
+    provider: Provider,
+    model: String,
+    timeout_sec: u32,
+) -> Result<decision::DecisionTestResult, String> {
+    let timeout = Duration::from_secs(u64::from(timeout_sec.max(1)));
+    Ok(decision::probe_endpoint(&provider, &model, timeout, &CancellationToken::new()).await)
 }
 
 /// Compute all local analysis (repetition, statistics, readability and voice)
@@ -832,6 +907,7 @@ pub async fn start_proofread(
             model,
             preset,
             settings,
+            mode,
             text,
         )
         .await;
@@ -1030,6 +1106,7 @@ async fn run_proofread(
     model: String,
     preset: Preset,
     settings: Settings,
+    mode: Mode,
     text: String,
 ) {
     let mut emit = |event: LlmEvent| {
@@ -1067,7 +1144,6 @@ async fn run_proofread(
 
     emit(LlmEvent::started(run_id, &provider.id, &model));
 
-    let decision_check = decision_target(&settings);
     let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
     let result = proofread_chunks(
         &provider,
@@ -1100,21 +1176,56 @@ async fn run_proofread(
                 outcome.warning,
                 diff_result.clone(),
             ));
-            if let Some((decision_provider, decision_model)) = decision_check
-                && !cancel.is_cancelled()
-                && let Some(updated) = optional_decision_update(
-                    &decision_provider,
-                    &decision_model,
-                    &text,
-                    &diff_result,
-                    &diagnostics,
-                    timeout,
-                    &cancel,
-                )
-                .await
-                && !cancel.is_cancelled()
-            {
-                emit(LlmEvent::decisions(run_id, updated));
+            match decision_target(&settings, mode) {
+                DecisionTarget::Off => emit(LlmEvent::decision_status_off(run_id)),
+                DecisionTarget::Unconfigured(reason) => {
+                    emit(LlmEvent::decision_status_failed(
+                        run_id,
+                        reason.to_owned(),
+                        String::new(),
+                    ));
+                }
+                DecisionTarget::Ready(decision_provider, decision_model)
+                    if !cancel.is_cancelled() =>
+                {
+                    let mut progress_started = false;
+                    let outcome = optional_decision_update(
+                        &decision_provider,
+                        &decision_model,
+                        &text,
+                        &diff_result,
+                        &diagnostics,
+                        preset.correction_level,
+                        timeout,
+                        &cancel,
+                        |completed, total| {
+                            if total > 0 {
+                                progress_started = true;
+                                emit(LlmEvent::decision_progress(run_id, completed, total));
+                            }
+                        },
+                    )
+                    .await;
+                    if progress_started {
+                        emit(LlmEvent::decision_progress_end(run_id));
+                    }
+                    if !cancel.is_cancelled() {
+                        match outcome {
+                            Ok(result) => {
+                                emit(LlmEvent::decision_status(run_id, result.checked));
+                                if result.updated != diff_result {
+                                    emit(LlmEvent::decisions(run_id, result.updated));
+                                }
+                            }
+                            Err(failure) => emit(LlmEvent::decision_status_failed(
+                                run_id,
+                                failure.explanation,
+                                failure.message,
+                            )),
+                        }
+                    }
+                }
+                DecisionTarget::Ready(..) => {}
             }
         }
     }
@@ -1232,21 +1343,42 @@ mod tests {
     }
 
     #[test]
-    fn decision_target_is_off_by_default_and_requires_provider_and_model() {
+    fn decision_target_is_off_by_default_requires_provider_and_model_and_only_runs_in_best() {
         let mut settings = Settings::default();
-        assert!(decision_target(&settings).is_none());
+        assert!(matches!(
+            decision_target(&settings, Mode::Best),
+            DecisionTarget::Off
+        ));
 
         settings.decision_model.enabled = true;
-        assert!(decision_target(&settings).is_none());
+        assert!(matches!(
+            decision_target(&settings, Mode::Best),
+            DecisionTarget::Unconfigured("No decision model is selected.")
+        ));
 
         settings.decision_model.provider = "missing".to_owned();
         settings.decision_model.model = "d1".to_owned();
-        assert!(decision_target(&settings).is_none());
+        assert!(matches!(
+            decision_target(&settings, Mode::Best),
+            DecisionTarget::Unconfigured("The decision provider isn't configured.")
+        ));
 
         settings.decision_model.provider = "ollama".to_owned();
-        let (provider, model) = decision_target(&settings).unwrap();
-        assert_eq!(provider.id, "ollama");
-        assert_eq!(model, "d1");
+        match decision_target(&settings, Mode::Best) {
+            DecisionTarget::Ready(provider, model) => {
+                assert_eq!(provider.id, "ollama");
+                assert_eq!(model, "d1");
+            }
+            other => panic!("expected a ready decision target, got {other:?}"),
+        }
+        assert!(matches!(
+            decision_target(&settings, Mode::Standard),
+            DecisionTarget::Off
+        ));
+        assert!(matches!(
+            decision_target(&settings, Mode::Basic),
+            DecisionTarget::Off
+        ));
     }
 
     #[test]
@@ -1273,10 +1405,12 @@ mod tests {
             original,
             &diff_result,
             &[],
+            crate::presets::CorrectionLevel::Standard,
             Duration::from_secs(2),
             &CancellationToken::new(),
+            |_, _| {},
         ));
-        assert!(update.is_none());
+        assert!(update.is_err());
         assert!(
             diff_result
                 .corrections
@@ -1780,5 +1914,120 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("Couldn't read the repetition review"), "{error}");
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn test_decision_model_uses_unsaved_values_and_reports_returned_model_and_time() {
+        use crate::llm::mock_server::{MockResponse, MockServer};
+        use crate::llm::prompts::{PROBE_INSTRUCTIONS, PROBE_QUESTION_ID, PROBE_STATE};
+
+        let server = MockServer::start(|request| match request.path.as_str() {
+            "/v1/models" => MockResponse::json(200, r#"{"data":[{"id":"chat-only"}]}"#),
+            "/v1/systemone" => {
+                let body = request.json();
+                assert_eq!(body["model"], "typed-decision-model");
+                assert_eq!(body["state"], PROBE_STATE);
+                assert_eq!(
+                    body["questions"],
+                    serde_json::json!({
+                        PROBE_QUESTION_ID: { "type": "noul", "instructions": PROBE_INSTRUCTIONS }
+                    })
+                );
+                MockResponse::json(
+                    200,
+                    r#"{
+                        "model":"served-alias",
+                        "answers":{"check":{"type":"noul","noul":0.94,"confidence":0.7}},
+                        "usage":{"input_tokens":11,"output_tokens":0},
+                        "extra":"ignored"
+                    }"#,
+                )
+            }
+            other => panic!("unexpected path {other}"),
+        });
+        let provider = Provider {
+            id: "unsaved".to_owned(),
+            base_url: server.url(),
+            bearer_token: Some("token".to_owned()),
+        };
+        let models = tauri::async_runtime::block_on(list_models(provider.clone(), 2)).unwrap();
+        assert_eq!(models, vec!["chat-only".to_owned()]);
+
+        let result = tauri::async_runtime::block_on(test_decision_model(
+            provider,
+            "typed-decision-model".to_owned(),
+            2,
+        ))
+        .unwrap();
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.model.as_deref(), Some("served-alias"));
+        assert!(result.elapsed_ms.is_some());
+        assert_eq!(
+            server.requests()[1].header("authorization"),
+            Some("Bearer token")
+        );
+    }
+
+    #[test]
+    fn optional_decision_update_reports_checked_count_and_failure_explanation() {
+        use crate::llm::mock_server::{MockResponse, MockServer};
+
+        let original = "It is very good.";
+        let corrected = "It is good.";
+        let diff_result = diff::diff_corrections(
+            original,
+            corrected,
+            &[],
+            crate::presets::CorrectionLevel::Standard,
+        );
+        let server = MockServer::start(|_| {
+            MockResponse::json(
+                200,
+                r#"{"answers":{"hunk-1":{"type":"noul","noul":0.2,"confidence":0.8}},"usage":{"input_tokens":9,"output_tokens":0}}"#,
+            )
+        });
+        let provider = Provider {
+            id: "generic".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let outcome = tauri::async_runtime::block_on(optional_decision_update(
+            &provider,
+            "typed-model",
+            original,
+            &diff_result,
+            &[],
+            crate::presets::CorrectionLevel::Standard,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            |_, _| {},
+        ))
+        .unwrap();
+        assert_eq!(outcome.checked, 1);
+        assert!(outcome.updated.corrections[0].optional);
+
+        let server = MockServer::start(|_| MockResponse::json(404, r#"{"detail":"Not Found"}"#));
+        let provider = Provider {
+            id: "generic".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let failure = tauri::async_runtime::block_on(optional_decision_update(
+            &provider,
+            "typed-model",
+            original,
+            &diff_result,
+            &[],
+            crate::presets::CorrectionLevel::Standard,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            |_, _| {},
+        ))
+        .unwrap_err();
+        assert_eq!(
+            failure.explanation,
+            crate::llm::decision::DecisionFailure::NoEndpoint.explanation()
+        );
+        assert!(failure.message.contains("HTTP 404"), "{}", failure.message);
     }
 }

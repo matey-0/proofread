@@ -1,5 +1,5 @@
 //! OpenAI-compatible HTTP client: model listing, SSE chat streaming and the
-//! optional FastFlowLM-style decision endpoint.
+//! optional System One decision endpoint.
 //!
 //! Chat uses `/v1/models` and `/v1/chat/completions`, so any compatible local
 //! server (ollama, FastFlowLM, llama.cpp, ...) works; the optional decision
@@ -227,7 +227,7 @@ async fn read_body_idle(
         .map_err(|error| LlmError::Malformed(format!("the response was not valid UTF-8: {error}")))
 }
 
-/// Ask a FastFlowLM-style decision endpoint (`POST /v1/systemone`) a batch of
+/// Ask a System One decision endpoint (`POST /v1/systemone`) a batch of
 /// `noul` questions over `state`. Returns the raw JSON response body so the
 /// caller can parse `answers.<id>.noul` defensively.
 pub async fn decision(

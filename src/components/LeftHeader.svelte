@@ -101,6 +101,15 @@
       <button type="button" class="stop" onclick={() => app.stop()}>
         Stop
       </button>
+    {:else if app.isDecisionChecking}
+      <button
+        type="button"
+        class="stop"
+        onclick={() => app.stop()}
+        title="Stop the decision check"
+      >
+        Stop
+      </button>
     {/if}
 
     <div class="language-select" data-tauri-drag-region>

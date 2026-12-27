@@ -187,6 +187,11 @@
     {/if}
 
     <div class="done-scroll" bind:this={doneScroll}>
+      {#if app.isDecisionChecking}
+        <p class="status-line decision-progress" role="status">
+          Checking corrections {Math.min((app.output.decisionIndex ?? 0) + 1, app.output.decisionTotal ?? 1)} of {app.output.decisionTotal}…
+        </p>
+      {/if}
       {#if app.outputView === "diff"}
         <div class="text diff-text {stale ? 'stale' : ''}">
           {#each segments as segment, i (segment.kind === "equal" ? `equal-${i}` : segment.correction.id)}

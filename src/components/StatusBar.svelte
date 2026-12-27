@@ -1,5 +1,9 @@
 <script lang="ts">
+  import { decisionStatusLabel, decisionStatusTitle } from "$lib/decision";
   import { app } from "$lib/stores/app.svelte";
+
+  const decisionLabel = $derived(decisionStatusLabel(app.decisionStatus));
+  const decisionTitle = $derived(decisionStatusTitle(app.decisionStatus));
 
   const modelLabel = $derived(
     app.settings?.activeMode === "basic"
@@ -68,6 +72,13 @@
         <span class="count">{app.output.firstTokenMs} ms first · {app.output.totalMs} ms total</span>
       </span>
     {/if}
+    <span
+      class="item decision-item {app.decisionStatus.state === 'failed' ? 'failed' : ''}"
+      title={decisionTitle}
+    >
+      <span class="label">Decision</span>
+      <span class="value" role="status">{decisionLabel}</span>
+    </span>
   </div>
   <div class="status-group status-end">
     <button
@@ -127,6 +138,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     max-width: 320px;
+  }
+
+  .decision-item .value {
+    max-width: 280px;
+  }
+
+  .decision-item.failed .value {
+    color: var(--danger);
   }
 
   .health-item {

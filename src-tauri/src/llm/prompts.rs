@@ -356,8 +356,43 @@ pub fn build_explanation_user_message(corrections: &[Correction]) -> String {
     prompt
 }
 
-/// Exact question sent to the decision model for each correction.
-pub const DECISION_QUESTION: &str = "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.";
+/// Tiny yes/no probe sent by the Settings Test button. Uses only the fields
+/// shared by System One servers: `model`, `state` and one `noul` question.
+pub const PROBE_STATE: &str = "The sky is blue.";
+pub const PROBE_QUESTION_ID: &str = "check";
+pub const PROBE_INSTRUCTIONS: &str = "Is the sky blue?";
+
+/// Build the single `noul` question used by the Settings Test button.
+pub fn build_probe_questions() -> Value {
+    json!({
+        PROBE_QUESTION_ID: {
+            "type": "noul",
+            "instructions": PROBE_INSTRUCTIONS,
+        }
+    })
+}
+
+/// Decision question for the Light correction level.
+pub const LIGHT_DECISION_QUESTION: &str = "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.";
+
+/// Decision question for the Standard correction level.
+pub const STANDARD_DECISION_QUESTION: &str =
+    "Is the proposed version clearly easier to read while keeping the author's meaning and voice?";
+
+/// Decision question for the Comprehensive correction level.
+pub const COMPREHENSIVE_DECISION_QUESTION: &str =
+    "Does the proposed version change what the author means?";
+
+/// Backwards-compatible alias for the original single question.
+pub const DECISION_QUESTION: &str = LIGHT_DECISION_QUESTION;
+
+pub fn decision_question(level: CorrectionLevel) -> &'static str {
+    match level {
+        CorrectionLevel::Light => LIGHT_DECISION_QUESTION,
+        CorrectionLevel::Standard => STANDARD_DECISION_QUESTION,
+        CorrectionLevel::Comprehensive => COMPREHENSIVE_DECISION_QUESTION,
+    }
+}
 
 /// One correction's original and changed sentence context for the optional
 /// decision check.
@@ -369,7 +404,7 @@ pub struct DecisionPromptItem {
     pub changed_sentence: String,
 }
 
-/// JSON state sent to the FastFlowLM decision endpoint for a batch of changes.
+/// JSON state sent to the System One decision endpoint for a batch of changes.
 pub fn build_decision_state(items: &[DecisionPromptItem]) -> String {
     #[derive(Serialize)]
     struct DecisionState<'a> {
@@ -379,22 +414,23 @@ pub fn build_decision_state(items: &[DecisionPromptItem]) -> String {
         .unwrap_or_else(|_| "{\"changes\":[]}".to_owned())
 }
 
-/// Instructions for one `noul` decision question.
-pub fn decision_instructions(id: &str) -> String {
+/// Instructions for one `noul` decision question at the given correction level.
+pub fn decision_instructions(level: CorrectionLevel, id: &str) -> String {
     format!(
-        "{DECISION_QUESTION}\n\nJudge change “{id}” using its originalSentence and changedSentence in the state."
+        "{}\n\nJudge change “{id}” using its originalSentence and changedSentence in the state.",
+        decision_question(level)
     )
 }
 
-/// Build the `questions` map for the FastFlowLM decision endpoint.
-pub fn build_decision_questions(items: &[DecisionPromptItem]) -> Value {
+/// Build the `questions` map for the System One decision endpoint.
+pub fn build_decision_questions(items: &[DecisionPromptItem], level: CorrectionLevel) -> Value {
     let mut questions = serde_json::Map::new();
     for item in items {
         questions.insert(
             item.id.clone(),
             json!({
                 "type": "noul",
-                "instructions": decision_instructions(&item.id),
+                "instructions": decision_instructions(level, &item.id),
             }),
         );
     }
@@ -1039,10 +1075,18 @@ Hunks to explain:
     }
 
     #[test]
-    fn decision_prompt_snapshot_uses_exact_question_and_sentence_context() {
+    fn decision_prompt_snapshot_uses_level_questions_and_sentence_context() {
         assert_eq!(
             DECISION_QUESTION,
             "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference."
+        );
+        assert_eq!(
+            STANDARD_DECISION_QUESTION,
+            "Is the proposed version clearly easier to read while keeping the author's meaning and voice?"
+        );
+        assert_eq!(
+            COMPREHENSIVE_DECISION_QUESTION,
+            "Does the proposed version change what the author means?"
         );
         let items = vec![DecisionPromptItem {
             id: "hunk-1".to_owned(),
@@ -1054,11 +1098,31 @@ Hunks to explain:
             r#"{"changes":[{"id":"hunk-1","originalSentence":"This is teh best.","changedSentence":"This is the best."}]}"#
         );
         assert_eq!(
-            decision_instructions("hunk-1"),
+            decision_instructions(CorrectionLevel::Light, "hunk-1"),
             "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
         );
         assert_eq!(
-            build_decision_questions(&items),
+            decision_instructions(CorrectionLevel::Standard, "hunk-1"),
+            "Is the proposed version clearly easier to read while keeping the author's meaning and voice?\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
+        );
+        assert_eq!(
+            decision_instructions(CorrectionLevel::Comprehensive, "hunk-1"),
+            "Does the proposed version change what the author means?\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
+        );
+        assert_eq!(PROBE_STATE, "The sky is blue.");
+        assert_eq!(PROBE_QUESTION_ID, "check");
+        assert_eq!(PROBE_INSTRUCTIONS, "Is the sky blue?");
+        assert_eq!(
+            build_probe_questions(),
+            json!({
+                "check": {
+                    "type": "noul",
+                    "instructions": "Is the sky blue?"
+                }
+            })
+        );
+        assert_eq!(
+            build_decision_questions(&items, CorrectionLevel::Light),
             json!({
                 "hunk-1": {
                     "type": "noul",
@@ -1066,13 +1130,36 @@ Hunks to explain:
                 }
             })
         );
+        assert_eq!(
+            build_decision_questions(&items, CorrectionLevel::Standard),
+            json!({
+                "hunk-1": {
+                    "type": "noul",
+                    "instructions": "Is the proposed version clearly easier to read while keeping the author's meaning and voice?\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
+                }
+            })
+        );
+        assert_eq!(
+            build_decision_questions(&items, CorrectionLevel::Comprehensive),
+            json!({
+                "hunk-1": {
+                    "type": "noul",
+                    "instructions": "Does the proposed version change what the author means?\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
+                }
+            })
+        );
     }
 
     #[test]
     fn decision_prompt_contains_no_sample_text() {
-        assert_eq!(build_decision_questions(&[]), json!({}));
+        assert_eq!(
+            build_decision_questions(&[], CorrectionLevel::Light),
+            json!({})
+        );
         for sample_text in ["The Gadfly", "When I was little", "My dog is called Pip"] {
             assert!(!DECISION_QUESTION.contains(sample_text));
+            assert!(!STANDARD_DECISION_QUESTION.contains(sample_text));
+            assert!(!COMPREHENSIVE_DECISION_QUESTION.contains(sample_text));
         }
     }
 

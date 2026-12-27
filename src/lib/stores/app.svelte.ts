@@ -35,6 +35,7 @@ import {
   mergeDecisionStates,
   resolveOutput,
 } from "../corrections";
+import { emptyDecisionStatus, type DecisionStatus } from "../decision";
 import {
   DerivedStash,
   emptyDerivedState,
@@ -131,6 +132,7 @@ export class AppStore {
   repetitionState = $state<RepetitionAnalysisState>(emptyRepetitionState());
   repetitionCache = $state<Record<string, RepetitionResult>>({});
   explanation = $state<ExplanationState>(emptyExplanationState());
+  decisionStatus = $state<DecisionStatus>(emptyDecisionStatus());
   endpointHealth = $state<"unknown" | "checking" | "ok" | "error">("unknown");
   outputNotice = $state<string | null>(null);
   focusInputNonce = $state(0);
@@ -199,6 +201,15 @@ export class AppStore {
 
   get isStreaming(): boolean {
     return this.output.status === "streaming";
+  }
+
+  /** True while the post-diff optional decision check is running. */
+  get isDecisionChecking(): boolean {
+    return (
+      this.output.status === "done" &&
+      this.output.decisionTotal !== null &&
+      this.output.decisionTotal > 0
+    );
   }
 
   get activePresetSlug(): string {
@@ -475,7 +486,7 @@ export class AppStore {
     if (!basicPending) {
       this.derivedStash.save(this.captureDerivedState());
     }
-    if (this.output.status === "streaming") {
+    if (this.output.status === "streaming" || this.isDecisionChecking) {
       void stopProofread().catch(() => {});
     }
     this.cancelPendingAnalysisPasses();
@@ -483,6 +494,7 @@ export class AppStore {
     this.harperCount = 0;
     this.valeCount = 0;
     this.valeNotice = null;
+    this.decisionStatus = emptyDecisionStatus();
     this.error = null;
     this.clearOutputNotice();
   }
@@ -1114,10 +1126,17 @@ export class AppStore {
     const runIdAtStart = this.output.runId;
     settings.activeMode = mode;
     let stopped = false;
-    if (this.output.status === "streaming") {
+    if (this.output.status === "streaming" || this.isDecisionChecking) {
       try {
         await stopProofread();
         stopped = true;
+        if (this.output.runId === runIdAtStart && this.isDecisionChecking) {
+          this.output = {
+            ...this.output,
+            decisionIndex: null,
+            decisionTotal: null,
+          };
+        }
       } catch {
         // The old run is invalidated by switching modes either way.
       }
@@ -1150,6 +1169,7 @@ export class AppStore {
       this.cancelPendingAnalysisPasses();
       this.resetAnalysisState();
       this.derivedStash.clear();
+      this.decisionStatus = emptyDecisionStatus();
       this.output = emptyOutput();
       this.outputView = "diff";
     }
@@ -1221,6 +1241,7 @@ export class AppStore {
     this.requestLint();
     if (settings.activeMode === "basic") {
       this.resetAnalysisState();
+      this.decisionStatus = emptyDecisionStatus();
       const basicRunId = this.nextRunId++;
       const basicOutput = {
         ...emptyOutput(),
@@ -1265,6 +1286,7 @@ export class AppStore {
     }
 
     this.resetAnalysisState();
+    this.decisionStatus = emptyDecisionStatus();
     const runId = this.nextRunId++;
     const modeConfig =
       settings.activeMode === "standard" ? settings.modes.standard : settings.modes.best;
@@ -1292,32 +1314,40 @@ export class AppStore {
   }
 
   async stop(): Promise<void> {
-    if (this.output.status !== "streaming") {
+    const stoppingStream = this.output.status === "streaming";
+    if (!stoppingStream && !this.isDecisionChecking) {
       return;
     }
     const runId = this.output.runId;
+    this.decisionStatus = emptyDecisionStatus();
     try {
       const stopped = await stopProofread();
-      if (
-        stopped &&
-        this.output.status === "streaming" &&
-        this.output.runId === runId
-      ) {
+      if (stoppingStream && stopped && this.output.status === "streaming" && this.output.runId === runId) {
         this.output = {
           ...this.output,
           status: "cancelled",
           retryNote: null,
           chunkIndex: null,
           chunkTotal: null,
+          decisionIndex: null,
+          decisionTotal: null,
+        };
+      } else if (!stoppingStream && this.output.runId === runId) {
+        this.output = {
+          ...this.output,
+          decisionIndex: null,
+          decisionTotal: null,
         };
       }
     } catch (error) {
       if (this.output.runId === runId) {
         this.output = {
           ...this.output,
-          status: "error",
+          status: stoppingStream ? "error" : this.output.status,
           error: errorMessage(error),
           retryNote: null,
+          decisionIndex: null,
+          decisionTotal: null,
         };
       }
     }
@@ -1335,7 +1365,8 @@ export class AppStore {
       (event.kind === "started" ||
         event.kind === "progress" ||
         event.kind === "snapshot" ||
-        event.kind === "retry")
+        event.kind === "retry" ||
+        event.kind === "decisionStatus")
     ) {
       return;
     }
@@ -1349,6 +1380,33 @@ export class AppStore {
         };
         break;
       case "progress":
+        if (
+          event.decisionIndex !== null ||
+          event.decisionTotal !== null
+        ) {
+          const total = event.decisionTotal ?? 0;
+          this.output = total > 0
+            ? {
+                ...output,
+                decisionIndex: event.decisionIndex ?? 0,
+                decisionTotal: total,
+              }
+            : {
+                ...output,
+                decisionIndex: null,
+                decisionTotal: null,
+              };
+          if (total > 0) {
+            this.decisionStatus = {
+              state: "running",
+              checked: event.decisionIndex ?? 0,
+              total,
+              explanation: null,
+              detail: null,
+            };
+          }
+          break;
+        }
         if (event.chunkIndex !== null || event.chunkTotal !== null) {
           this.output = {
             ...output,
@@ -1397,11 +1455,18 @@ export class AppStore {
           retryNote: null,
           chunkIndex: null,
           chunkTotal: null,
+          decisionIndex: null,
+          decisionTotal: null,
           firstTokenMs: event.firstTokenMs ?? output.firstTokenMs,
           totalMs: event.totalMs ?? output.totalMs,
         };
         this.outputView = "diff";
         this.resetAnalysisState();
+        this.decisionStatus =
+          this.settings?.activeMode === "best" &&
+          this.settings.decisionModel.enabled
+            ? { state: "running", checked: 0, total: 0, explanation: null, detail: null }
+            : emptyDecisionStatus();
         void this.refreshLocalAnalysis();
         void this.requestExplanation();
         if (this.analysisTab === "style") {
@@ -1427,10 +1492,34 @@ export class AppStore {
             output.correctionStates,
             corrections,
           ),
+          decisionIndex: null,
+          decisionTotal: null,
         };
         break;
       }
+      case "decisionStatus":
+        if (event.decisionCount !== null) {
+          this.decisionStatus = {
+            state: "done",
+            checked: event.decisionCount,
+            total: event.decisionCount,
+            explanation: null,
+            detail: null,
+          };
+        } else if (event.message !== null) {
+          this.decisionStatus = {
+            state: "failed",
+            checked: 0,
+            total: 0,
+            explanation: event.message,
+            detail: event.decisionError,
+          };
+        } else {
+          this.decisionStatus = emptyDecisionStatus();
+        }
+        break;
       case "error":
+        this.decisionStatus = emptyDecisionStatus();
         this.output = {
           ...output,
           status: "error",
@@ -1439,16 +1528,21 @@ export class AppStore {
           retryNote: null,
           chunkIndex: null,
           chunkTotal: null,
+          decisionIndex: null,
+          decisionTotal: null,
         };
         void this.checkEndpointHealth();
         break;
       case "cancelled":
+        this.decisionStatus = emptyDecisionStatus();
         this.output = {
           ...output,
           status: "cancelled",
           retryNote: null,
           chunkIndex: null,
           chunkTotal: null,
+          decisionIndex: null,
+          decisionTotal: null,
         };
         break;
     }

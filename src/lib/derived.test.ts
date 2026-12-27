@@ -188,6 +188,8 @@ test("emptyDerivedState clears the output, corrections, analysis and highlights"
   assert.deepEqual(empty.output.corrections, []);
   assert.deepEqual(empty.output.correctionStates, {});
   assert.equal(empty.output.selectedCorrectionId, null);
+  assert.equal(empty.output.decisionIndex, null);
+  assert.equal(empty.output.decisionTotal, null);
   assert.equal(empty.output.firstTokenMs, null);
   assert.equal(empty.output.totalMs, null);
   assert.equal(empty.output.error, null);
@@ -203,6 +205,16 @@ test("emptyDerivedState clears the output, corrections, analysis and highlights"
   assert.equal(empty.repetitionState.status, "idle");
   assert.equal(empty.explanation.status, "idle");
   assert.equal(empty.lastProofreadText, null);
+});
+
+test("finished-run snapshots clear in-flight decision progress", () => {
+  const state = doneDerived("hello");
+  state.output.decisionIndex = 2;
+  state.output.decisionTotal = 5;
+  const snapshot = snapshotDerivedState(state);
+  assert.equal(snapshot?.output.decisionIndex, null);
+  assert.equal(snapshot?.output.decisionTotal, null);
+  assert.equal(state.output.decisionIndex, 2);
 });
 
 test("only finished runs are snapshotted", () => {

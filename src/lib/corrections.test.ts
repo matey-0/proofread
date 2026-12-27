@@ -67,3 +67,19 @@ test("decision updates reject pending optional cards but keep user choices", () 
     c4: "rejected",
   });
 });
+
+test("unchecked corrections stay applied after a decision update", () => {
+  const original = "teh cat";
+  const corrections = [
+    correction("checked", 0, 3, "teh", "the"),
+    correction("unchecked", 4, 7, "cat", "dog"),
+  ];
+  const states = initialCorrectionStates(corrections);
+  const merged = mergeDecisionStates(states, [
+    correction("checked", 0, 3, "teh", "the", true),
+    correction("unchecked", 4, 7, "cat", "dog"),
+  ]);
+  assert.equal(merged.checked, "rejected");
+  assert.equal(merged.unchecked, "pending");
+  assert.equal(resolveOutput(original, corrections, merged), "teh dog");
+});

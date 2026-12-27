@@ -75,15 +75,20 @@ Triggered by Ctrl+Enter, the Proofread button, or (linters only) a 300 ms deboun
 5. Severity: Spelling/Grammar → Medium, Punctuation/Capitalisation → Low, Style → Low; High only for Harper lints flagged as such or hunks that change meaning words in Comprehensive mode. Keep this a small lookup table in one file.
 6. Header shows `N corrections (+A/-R)`, where A and R are the added and removed word counts.
 
-**Optional decision check (Standard and Best, off by default, non-blocking)**
+**Optional decision check (Best only, off by default, non-blocking)**
 
-Controlled by `settings.decisionModel { enabled, provider, model }`; `enabled` is false by default.
+Controlled by `settings.decisionModel { enabled, provider, model }`; `enabled` is false by default. It never runs in Basic or Standard mode.
 
-1. After the Stage C diff is displayed, send each eligible correction to the selected provider's FastFlowLM-style decision endpoint `POST {base}/v1/systemone` (alias `/v1/decisions`; base URLs ending in `/v1` are not doubled). Skip `needsReview` cards. Never send or mark changes backed by a Harper `Spelling` or `Grammar` diagnostic; those can never be auto-rejected by this check.
-2. Request body: `{"model": "<configured model>", "state": "<JSON string>", "questions": { "<hunkId>": { "type": "noul", "instructions": "<decision question + context instruction>" } }}`. `state` is JSON `{"changes":[{"id","originalSentence","changedSentence"}]}` built from the original text and the sentence with the corrections applied. Prompt/state builders live in `llm/prompts.rs`; use the exact question: “Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.”
-3. Parse `answers.<id>.noul` (the probability of “yes”) defensively. Every requested id must have a finite value from 0 to 1. Non-2xx HTTP statuses, HTTP 200 error payloads (`{"type":"error","error":"...","message":"..."}`), malformed JSON and missing/invalid answers are failures.
-4. A score below the threshold (starts at `0.5`) sets `Correction.optional = true`. The UI starts that correction `rejected` and tags its card “Optional”; the original text stays in the output until the user accepts it. Scores at or above the threshold leave the correction pending.
-5. Non-blocking: corrections appear immediately from the normal `done` event. The decision check runs afterwards and emits a `decisions` event with the updated diff only when a correction changes. If the call fails, is cancelled, or its provider/model is not configured, no update is sent and corrections remain unchanged. A new proofread run cancels the previous decision check. Basic mode never runs this check.
+1. After the Stage C diff is displayed, choose at most 40 eligible corrections (rules 2–3). Skip `needsReview` cards. Never check changes categorised as `Capitalisation` or `Punctuation`, changes that differ only in whitespace or typography, changes backed by a Harper `Spelling` or `Grammar` diagnostic, or single-word typo fixes (a one-word replacement within edit distance `MAX_TYPO_EDIT_DISTANCE = 2`).
+2. Correction-level rules: Light checks all remaining word insertions, deletions and replacements; Standard checks only word deletions and changes spanning 3 or more words; Comprehensive checks only changes spanning 6 or more words. A change's span is the larger of its original and replacement word counts.
+3. Prioritise selected changes: deletions first, then insertions, then longest spans; ties keep document order. Unchecked corrections stay applied as normal cards and are never marked optional or rejected by this check.
+4. Check each selected correction with a separate `POST {base}/v1/systemone` request (alias `/v1/decisions`; base URLs ending in `/v1` are not doubled), in priority order. Any server implementing the shared System One API works (Ollama 0.35+, llama.cpp, LocalAI, FastFlowLM); never branch on provider name. Request body: `{"model": "<configured model>", "state": "<JSON string>", "questions": { "<hunkId>": { "type": "noul", "instructions": "<question + context instruction>" } }}`. `state` is JSON `{"changes":[{"id","originalSentence","changedSentence"}]}` built from the original text and the sentence with the corrections applied. Prompt/state builders live in `llm/prompts.rs`; use the exact level question:
+   - Light: “Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.”
+   - Standard: “Is the proposed version clearly easier to read while keeping the author's meaning and voice?”
+   - Comprehensive: “Does the proposed version change what the author means?”
+5. Parse only the fields defined by the shared System One API: `answers.<id>.noul` (the probability of “yes”) and `error`/`message` on error payloads, plus `model` for display only. Ignore extra fields (`usage`, `confidence`, `probabilities`, `legend`, extra answers, provider-specific metadata). Every requested id must have a finite `noul` from 0 to 1. Never require the returned `model` name to match the typed name exactly (some servers omit `model` or return an alias). Non-2xx HTTP statuses, HTTP 200 error payloads (`{"type":"error","error":"...","message":"..."}`, including per-answer errors), malformed JSON and missing/invalid answers are failures.
+6. Thresholds: Light and Standard set `Correction.optional = true` when the score is below `0.35`; Comprehensive sets it when the score is above `0.65`. Exactly `0.35` and `0.65` are left pending. Optional corrections start `rejected` in the UI and are tagged “Optional”; the original text stays in the output until the user accepts them. Other scored corrections stay pending/applied.
+7. Non-blocking, progress and cancellation: corrections appear immediately from the normal `done` event. The decision check runs afterwards, emitting progress events (`Checking corrections X of N…`) for each selected correction. Stop stays available for the whole check and cancels it between checks or mid-request; manual accept/reject choices made while it runs are preserved. A `decisionStatus` event reports how many changes were checked, or a plain failure reason (unreachable, no `/v1/systemone` endpoint, unknown or non-decision model, timeout, server error) for the status bar. If the check changes any correction, a `decisions` event sends the updated diff; a late result never overrides a manual choice. If the call fails, is cancelled, or its provider/model is not configured, no update is sent and corrections remain unchanged. A new proofread run cancels the previous decision check.
 
 **Basic mode (no LLM): lint corrections**
 
@@ -112,9 +117,13 @@ See section 8. Local analysis is always computed in pure Rust. The Style tab and
 | Standard | Harper + Vale | fast model, grounding on | no | small/fast model |
 | Best | Harper + Vale | larger model, grounding on | yes (Stage E) | best installed model |
 
-Basic mode runs `basic_proofread` (Harper + Vale via `lint_text`, then `build_lint_corrections`): it never needs a configured model and works with no LLM server running. Corrections it produces follow the Stage C card/diff semantics, with style advice shown in the Style tab and unsuggested or doubtful diagnostics shown as "needs review" cards.
+Basic mode runs `basic_proofread` (Harper + Vale via `lint_text`, then `build_lint_corrections`): it never needs a configured model and works with no LLM server running. Corrections it produces follow the Stage C card/diff semantics, with style advice shown in the Style tab and unsuggested or doubtful diagnostics shown as "needs review" cards. The optional decision-model check runs only in Best mode.
 
-Settings maps each mode to `{ provider, model, temperatureOverride? }`. Do not hardcode model names anywhere except the first-run defaults. First run MUST query `GET {base}/v1/models` and let the user pick from the list. Settings also stores `decisionModel: { enabled, provider, model }` for the optional post-diff check; `enabled` defaults to false and missing fields fall back to defaults. The Settings dialog exposes the toggle plus provider/model selectors using the configured providers.
+Settings maps each mode to `{ provider, model, temperatureOverride? }`. Do not hardcode model names anywhere except the first-run defaults. First run MUST query `GET {base}/v1/models` and let the user pick from the list. Settings also stores `decisionModel: { enabled, provider, model }` for the optional post-diff check; `enabled` defaults to false, `model` defaults to empty (no hardcoded decision model), and missing fields fall back to defaults.
+
+The Settings dialog exposes the decision toggle, a provider selector and an **editable Model combo box**: free text with suggestions from `GET {base}/v1/models`, never restricted to the list (some servers, such as FastFlowLM, serve the decision model only on `/v1/systemone/models` and omit it from `/v1/models`). When enabled with no model, say so beside the field. All decision fields and buttons are disabled when the checkbox is off.
+
+A **Test** button sends one tiny yes/no request (`POST {base}/v1/systemone`) using the provider and model currently on screen, saved or not. It shows progress (including elapsed seconds), then the returned model name and time taken, or the server's own error message plus a plain explanation: unreachable, no `/v1/systemone` endpoint, unknown or non-decision model, timeout, or server error. Use at least the configured `requestTimeoutSec` (120 s by default, idle-read timeouts) so a slow first model load is allowed, and never require the returned `model` name to match the typed name exactly.
 
 **Linter grounding** (toggle, default on): inject the Stage A diagnostics into the prompt as hints, not orders; the model judges each from context, ignores false positives and may choose its own fix when a suggestion is wrong, without breaking user context rules.
 
@@ -217,7 +226,7 @@ Fragments:
 
 **User message**: the raw text, wrapped in `<text>...</text>`; strip the tags from the response if the model echoes them.
 
-**Decision check prompt**: use the exact question “Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.” The request state supplies each hunk's `originalSentence` and `changedSentence`; each `noul` question's instructions repeat the exact question and tell the model to judge that change from the state. It must contain no sample text. Prompt/state builders in `llm/prompts.rs` have snapshot tests.
+**Decision check prompt**: each correction level has its own exact `noul` question (Light: “Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.”; Standard: “Is the proposed version clearly easier to read while keeping the author's meaning and voice?”; Comprehensive: “Does the proposed version change what the author means?”). The request state supplies each hunk's `originalSentence` and `changedSentence`; each `noul` question's instructions repeat the level's exact question and tell the model to judge that change from the state. It must contain no sample text. Prompt/state builders in `llm/prompts.rs` have snapshot tests for all three levels.
 
 **Explanation pass** uses `response_format: json_schema` when the server supports it, otherwise instructs “return JSON only” and parses defensively (strip fences, extract the first `{...}`). Schema:
 
@@ -295,7 +304,7 @@ Dark theme by default, follow system theme. Native window decorations are disabl
 
 **Left pane header**
 
-- Proofread button (and Stop while streaming).
+- Proofread button (and Stop while streaming or while the optional decision check runs).
 - Language selector (“English (UK)” with up/down chevron).
 - Icon buttons: Clear (✕, appears when text exists), Paste from clipboard, then a divider, then the Preset button (sliders icon with a star). The preset button shows a small dot or ✕ badge when a non-default preset is active.
 - Omit TTS, dictation and keyboard icons in v1.
@@ -326,6 +335,7 @@ Changes apply to the active preset immediately and mark it dirty. Re-run proofre
 
 - Shows the corrected text with the diff inline: removed text in red with strikethrough, added text in green. The Diff / Clean toggle lives in the right pane header's second row.
 - Streaming state: plain text with a subtle cursor, then it swaps to the diff view when Stage C completes.
+- While the optional decision check runs after the diff appears, the output shows `Checking corrections X of N…` without blocking accept/reject or Copy; Stop cancels the check.
 - Bottom toolbar in its own row below the scrollable output (never overlapping the output text): Copy (copies the clean corrected text, with accepted/rejected state applied), and Export (save as .txt or .md). No TTS.
 - Clicking a hunk in the output selects the matching correction card, and vice versa. Each hunk shows an accept/reject popover.
 
@@ -338,14 +348,14 @@ Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, 
 - *Repetition*: Repeated Words and Repeated Phrases lists with severity pills; reviewed items also show an intentional/distracting tag and reason. The tab badge counts only Medium/High items after adjustment.
 - *Statistics*: cards as in section 8. Reading level and Complexity Score show the LLM assessment with a subtle loading indicator, or the local formula tagged “estimate” in Basic mode and on failure (with a retry on failure).
 
-**Footer/status bar**: Harper count, Vale count, active model, last latency (ms to first token and total), endpoint health dot.
+**Footer/status bar**: Harper count, Vale count, active model, last latency (ms to first token and total), decision check status (off, checking progress, number of changes checked, or a plain failure reason with the server's message in the tooltip), endpoint health dot.
 
 **Keyboard shortcuts**: Ctrl+Enter proofread, Ctrl+Shift+V paste and proofread, Ctrl+Shift+C copy output, Ctrl+, settings, Alt+1/2/3 mode Basic/Standard/Best, Esc closes popover.
 
 ## 10. Accept / reject semantics
 
 - Each `Correction` has a state: `pending`, `accepted`, `rejected`.
-- A correction marked `optional` by the decision check starts `rejected` and shows an “Optional” tag. It behaves like any other card afterwards: accepting applies it, rejecting keeps the original, and undo returns it to pending. A late decision result never overrides a choice the user already made while it was in flight.
+- A correction marked `optional` by the decision check starts `rejected` and shows an “Optional” tag. It behaves like any other card afterwards: accepting applies it, rejecting keeps the original, and undo returns it to pending. Unchecked corrections keep their normal applied/pending state. A late decision result never overrides a choice the user already made while it was in flight.
 - The displayed output is computed as: original text with every `accepted` hunk replaced and every `pending` hunk replaced as well (matching Kagi, where the output shows the full corrected text), while `rejected` hunks keep the original. Reject all yields the original text; Accept all is the default.
 - Because all hunks reference offsets in the *original* text, never mutate offsets; rebuild the output string from the ordered hunk list on each state change. Add property tests: any combination of states yields valid text, and all-rejected equals the original.
 - Editing the input invalidates the corrections (grey them out, show “Text changed: re-run”) rather than trying to remap. This stale behaviour applies to ordinary edits that leave some text in the input.
@@ -355,7 +365,12 @@ Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, 
 ## 11. LLM client requirements
 
 - Endpoint: any OpenAI-compatible server (`/v1/chat/completions`, `/v1/models`). Defaults: ollama `http://localhost:11434`, llama.cpp `http://localhost:8080`. Allow custom base URL, optional bearer token, and several providers (the user has more than one local server). FastFlowLM's decision server defaults to `http://localhost:52625`; add it as a provider to use the optional check.
-- Optional decision check (`/v1/systemone`, off by default): `POST` `state` plus `questions` (each `{ "type": "noul", "instructions": "..." }`), parse `answers.<id>.noul` probabilities defensively, and treat non-2xx responses and HTTP 200 error payloads as failures that leave corrections unchanged.
+- Optional decision check (`/v1/systemone`, off by default, Best only): one request per selected correction with `POST` `model`, `state` plus `questions` (each `{ "type": "noul", "instructions": "..." }`), a level-specific question and threshold, progress/cancellation support, defensive parsing of `answers.<id>.noul`, and non-2xx responses or HTTP 200 error payloads treated as failures that leave corrections unchanged.
+- The shared System One request uses only `model` (string), `state` (non-empty string or JSON text) and `questions`. Responses are parsed only for `answers.<id>.noul` (number `0..=1`), `error`/`message` on error payloads and `model` for display. Documented server differences that the client tolerates without branching on provider name:
+  - Ollama 0.35+ requires `model`, returns `model`, `answers` and `usage`, and reports errors as `{"error":"..."}` (404 for missing model, 400 for unsupported model or runner).
+  - FastFlowLM accepts and ignores `model`, may omit `model` in the reply (d1), adds extra fields (`usage`, `confidence`, `probabilities`, `legend`, extra answers and question types), lists decision models on `GET /v1/systemone/models` rather than `/v1/models`, and reports validation errors as `{"detail":...}` (422) or HTTP 200 error answers (`{"type":"error","error":"max_length_exceeded","message":"..."}`).
+  - Therefore typed model names are always allowed, extra fields and extra answers are ignored, returned `model` names are never compared to the typed name, and HTTP status plus error text (not provider identity) determine the plain explanation shown for failures.
+- Settings Test button: `test_decision_model` sends one tiny yes/no System One request with the unsaved on-screen provider and model, returns `ok`, the returned model name (or typed fallback), elapsed time in ms, and on failure a plain explanation plus the server's own message.
 - Stream with SSE; support cancellation (a Stop button and starting a new run cancels the old one).
 - Disable thinking/reasoning output where the model supports it, and always strip `<think>...</think>` blocks from the response before diffing.
 - Timeouts and clear errors in the UI: endpoint unreachable, model not found, empty output, malformed JSON.
@@ -424,7 +439,8 @@ Use the following sample paragraph as a fixture (the Kagi screenshot text). With
 - Killing the LLM server mid-stream yields a clear error and leaves the input intact.
 - Statistics for the fixture are close to Kagi’s: about 191 words, 7 sentences, about 27 words per sentence, 3 long / 2 medium / 2 short sentences, average characters per word about 4.6.
 - Opening the Statistics tab in Standard or Best requests the LLM readability JSON at temperature 0 without blocking the other statistics; Basic mode and failed assessments keep the formula result labelled “estimate”.
-- The optional decision check is off by default. When enabled, it runs after corrections are shown, marks scores below 0.5 as rejected optional cards, never marks changes backed by Harper spelling or grammar findings optional, and leaves corrections unchanged when the decision call fails.
+- The optional decision check is off by default and only runs in Best mode. When enabled, it checks at most 40 eligible corrections one at a time with per-level questions and thresholds (Light/Standard reject below 0.35; Comprehensive reject above 0.65), never checks capitalisation, punctuation, whitespace/typography-only changes, Harper-backed spelling/grammar fixes or small single-word typo fixes, prioritises deletions then insertions then longest changes, shows progress with Stop cancellation, leaves unchecked cards applied, preserves manual accept/reject choices, and leaves corrections unchanged when the decision call fails. The status bar shows whether it ran, how many changes it checked, or why it failed.
+- The Decision model field in Settings accepts free text with suggestions from `/v1/models`, works when the decision model is absent from that list, disables all decision fields when the checkbox is off, and shows a note beside the field when enabled with no model. The Test button sends one tiny yes/no request using the unsaved on-screen values and shows the returned model name and time taken, or the server's own error message plus a plain explanation, tolerating slow first loads, extra response fields and returned model names that differ from the typed name.
 - Linter underlines appear within 200 ms of a 10,000-character paste.
 - UTF-16 offset tests pass with emoji, accented letters and curly quotes/dashes (the fixture uses ’ and —).
 

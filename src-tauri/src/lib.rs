@@ -26,6 +26,7 @@ pub fn run() {
             commands::list_presets,
             commands::lint,
             commands::list_models,
+            commands::test_decision_model,
             commands::analyze_text,
             commands::cancel_analysis,
             commands::run_style_analysis,
