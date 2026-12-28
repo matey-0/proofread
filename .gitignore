@@ -66,6 +66,7 @@ yarn-error.log*
 samples/readability/joyce.txt
 samples/readability/lolita.txt
 samples/eval/aif.txt
+samples/eval/out/
 
 # makepkg artifacts: tarballs, packages, and trees extracted into src/
 *.tar.gz

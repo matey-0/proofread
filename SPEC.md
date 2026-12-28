@@ -43,6 +43,7 @@ Rust core
  ├─ llm::prompts      system/user prompt builders, JSON schemas, decision prompt
  ├─ diff              word-level diff + hunk grouping + offset mapping
  ├─ analysis          repetition, statistics, readability estimate (pure Rust)
+ ├─ eval              sentence and paragraph comparison metrics for `samples/eval/`
  └─ settings          providers, single proofreading model, decision model, theme, context, toggles
 ```
 
@@ -336,13 +337,15 @@ proofread/
   flake.nix                 (optional dev shell: rust, node, pnpm, vale)
   src-tauri/
     Cargo.toml  tauri.conf.json
-    src/{main.rs, commands.rs, offsets.rs, settings.rs,
+    src/{main.rs, commands.rs, offsets.rs, settings.rs, eval.rs,
          lint/{mod.rs,harper.rs,vale.rs}, llm/{client.rs,decision.rs,prompts.rs,stream.rs},
          diff.rs, analysis/{repetition.rs,stats.rs,readability.rs,voice.rs}}
+    tests/{light_samples.rs, readability_samples.rs, eval_samples.rs}
   src/
     lib/{stores, api.ts, types.ts}
     components/{LeftHeader, RightHeader, OptionsPopover, InputPane, OutputPane,
                 CorrectionsTab, StyleTab, RepetitionTab, StatsTab, ActivityIndicator}.svelte
+  samples/
   tests/  fixtures/
 ```
 
@@ -362,10 +365,16 @@ If `vale` is not in the official repos on this machine, install it from the AUR 
 
 ## 15. Milestones for the agent
 
-Work one stage at a time as defined in `FOCUS.md`; after each stage run `cargo test`, `pnpm test:unit` and `pnpm check`, commit, report and stop.
+Work one stage at a time as defined in `PLAN.md`; after each stage run `cargo test`, `pnpm test:unit` and `pnpm check`, commit, report and stop. (The earlier app cutover to one fixed UK English Light behaviour is done.)
 
-1. **Stage 1 (complete)**: one fixed proofreading behaviour (UK English, Light rules), single proofreading provider/model, optional decision model, context and linter/grounding toggles in the options popover, legacy settings migration, and removal of modes, presets, language/formality/reading-level/writing-style/correction-level controls.
-2. **Later stages**: opt-in evaluation runner over `samples/eval/`, linter-grounding fixes for spelling, deterministic guards (protection, over-editing warning, verification rejection), and consistency notes plus a feedback log. See `FOCUS.md` for exact requirements.
+1. **Stage 1: Evaluation set and baseline (complete)**: opt-in `eval_samples` runner over `samples/eval/` uses the real pipeline (lint, chunked rewrite with retries, diff and verification), runs every case three times, writes every output to `samples/eval/out/` and records the baseline in `samples/eval/BASELINE.md`. Short cases are checked against expected results; `essay.txt` is compared with `essay.kagi.txt` as a reference, not an answer key, reporting sentences changed, overlap with Kagi's changes, paragraph breaks lost and time. The optional decision check is not run because it never changes the corrected text.
+2. **Stage 2: Stop linter guesses steering the model**: confirm why `tiths` becomes `Tithes` by logging what Harper suggested and what the prompt contained; for spelling findings give the model the flagged word only with no suggested replacement, while other findings stay hints it may ignore; compare with the baseline.
+3. **Stage 3: Copy-edit experiment**: script in `experiments/` with the app unchanged, comparing prompt variants on the whole evaluation set; list changes that look like new errors or changed meaning and let the user pick the winner.
+4. **Stage 4: Put the winner in the app**: chunk at paragraph boundaries, show progress, make Stop cancel everything, keep whitespace exact, report truncated replies as errors, and show one card per changed sentence with expandable edits.
+5. **Stage 5: Guards that suit copy editing**: start changes to numbers, URLs, email addresses, code or quotations rejected as protected; start changes that introduce a new linter finding rejected with a warning; replace the optional decision question with “Does the revised sentence change what the author means?”; no over-editing limit.
+6. **Stage 6: Consistency notes and feedback log**: note inconsistent term capitalisation or hyphenation without auto-changing it; optional off-by-default feedback log in `~/.config/proofread/feedback.jsonl` with a delete button and a note that it stores user text.
+
+Optional later ideas (disagreements between linters and the model, LanguageTool, GECToR, voice history) remain off by default and are only considered if they beat the baseline. See `PLAN.md` for full requirements.
 
 ## 16. Acceptance criteria
 

@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod commands;
 pub mod diff;
+pub mod eval;
 pub mod lint;
 pub mod llm;
 pub mod offsets;

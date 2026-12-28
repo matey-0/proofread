@@ -57,6 +57,14 @@ Opt-in readability evaluation against the configured model (tuning set and held-
 cargo test --manifest-path src-tauri/Cargo.toml --test readability_samples -- --ignored --nocapture
 ```
 
+Opt-in proofreading evaluation over `samples/eval/` using the real pipeline, three runs per case:
+
+```fish
+cargo test --manifest-path src-tauri/Cargo.toml --test eval_samples -- --ignored --nocapture
+```
+
+The runner covers the fixed short cases and every `samples/eval/*.txt` input; a matching `<name>.kagi.txt` is used as a reference, not an answer key. Every run's output and `report.md` are written to `samples/eval/out/` (override the directory with `PROOFREAD_EVAL_OUT_DIR`), reporting short-case pass/fail, sentences changed, Kagi overlap, paragraph breaks lost and time. The baseline is recorded in `samples/eval/BASELINE.md`. The optional decision check is not run because it never changes the corrected text.
+
 `pnpm test:rust` runs the Rust tests and regenerates `src/lib/types.ts` via ts-rs. Do not edit that file by hand.
 
 Config is plain JSON under `~/.config/proofread/` (`settings.json` and `vale/`). Missing files are created with defaults on load; malformed files are reported and left untouched. Legacy settings files and their active preset context/toggles migrate once into `settings.json`; old preset files are left untouched.

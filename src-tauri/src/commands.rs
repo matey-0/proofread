@@ -737,10 +737,47 @@ struct ProofreadOutcome {
     warning: Option<String>,
 }
 
+/// Result of the headless proofreading pipeline (Stages A, B, C and E).
 #[derive(Debug)]
-enum ProofreadFailure {
+pub struct ProofreadResult {
+    pub corrected: String,
+    pub diff: DiffResult,
+    pub diagnostics: Vec<Diagnostic>,
+    pub first_token_ms: u32,
+    pub total_ms: u32,
+    pub warning: Option<String>,
+    pub vale_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProofreadFailure {
     Cancelled,
     Error(String),
+}
+
+impl std::fmt::Display for ProofreadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProofreadFailure::Cancelled => write!(f, "Cancelled."),
+            ProofreadFailure::Error(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for ProofreadFailure {}
+
+async fn lint_for_proofread(settings: &Settings, text: &str) -> (Vec<Diagnostic>, Option<String>) {
+    let lint_settings = settings.clone();
+    let ground_text = text.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let config_dir = settings::config_dir().ok()?;
+        let result = crate::lint::lint_text(&config_dir, &ground_text, &lint_settings);
+        Some((result.diagnostics, result.vale_notice))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default()
 }
 
 fn elapsed_ms(started: Instant) -> u32 {
@@ -946,6 +983,72 @@ async fn verify_corrected_text(
     }
 }
 
+/// Run the real proofreading pipeline without a Tauri app handle: Stage A
+/// linting, Stage B chunked LLM rewrite with retries, Stage C diff and
+/// Stage E linter verification. The optional decision check is not included
+/// because it never changes the corrected text.
+#[allow(clippy::too_many_arguments)]
+pub async fn proofread_text<E>(
+    provider: &Provider,
+    model: &str,
+    settings: &Settings,
+    text: &str,
+    run_id: u32,
+    cancel: &CancellationToken,
+    emit: &mut E,
+) -> Result<ProofreadResult, ProofreadFailure>
+where
+    E: FnMut(LlmEvent) + Send,
+{
+    // Stage A always runs: its diagnostics ground the prompt when enabled
+    // and categorise Stage C hunks even when prompt grounding is off.
+    let (diagnostics, vale_notice) = lint_for_proofread(settings, text).await;
+
+    if cancel.is_cancelled() {
+        return Err(ProofreadFailure::Cancelled);
+    }
+
+    emit(LlmEvent::started(run_id, &provider.id, model));
+
+    let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
+    let outcome = proofread_chunks(
+        provider,
+        model,
+        text,
+        &diagnostics,
+        settings,
+        timeout,
+        cancel,
+        run_id,
+        emit,
+    )
+    .await?;
+
+    let mut diff_result = diff::diff_corrections(text, &outcome.corrected, &diagnostics);
+    // Re-lint the corrected text and flag newly introduced diagnostics on the
+    // corresponding correction cards.
+    if !cancel.is_cancelled() {
+        verify_corrected_text(
+            settings,
+            text,
+            &outcome.corrected,
+            &diagnostics,
+            &mut diff_result,
+        )
+        .await;
+    }
+
+    Ok(ProofreadResult {
+        corrected: outcome.corrected,
+        diff: diff_result,
+        diagnostics,
+        first_token_ms: outcome.first_token_ms,
+        total_ms: outcome.total_ms,
+        warning: outcome.warning,
+        vale_notice,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_proofread(
     app: AppHandle,
@@ -960,68 +1063,27 @@ async fn run_proofread(
         let _ = app.emit("llm:event", event);
     };
 
-    // Stage A always runs: its diagnostics ground the prompt when enabled
-    // and categorise Stage C hunks even when prompt grounding is off.
-    let diagnostics = {
-        let lint_settings = settings.clone();
-        let ground_text = text.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let config_dir = settings::config_dir().ok()?;
-            Some(crate::lint::lint_text(&config_dir, &ground_text, &lint_settings).diagnostics)
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-    };
-
-    if cancel.is_cancelled() {
-        emit(LlmEvent::cancelled(run_id));
-        return;
-    }
-
-    emit(LlmEvent::started(run_id, &provider.id, &model));
-
-    let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
-    let result = proofread_chunks(
-        &provider,
-        &model,
-        &text,
-        &diagnostics,
-        &settings,
-        timeout,
-        &cancel,
-        run_id,
-        &mut emit,
-    )
-    .await;
-
-    match result {
+    match proofread_text(&provider, &model, &settings, &text, run_id, &cancel, &mut emit).await {
         Err(ProofreadFailure::Cancelled) => emit(LlmEvent::cancelled(run_id)),
         Err(ProofreadFailure::Error(message)) => emit(LlmEvent::error(run_id, message)),
-        Ok(outcome) => {
-            let mut diff_result =
-                diff::diff_corrections(&text, &outcome.corrected, &diagnostics);
-            // Re-lint the corrected text and flag newly introduced diagnostics
-            // on the corresponding correction cards.
-            if !cancel.is_cancelled() {
-                verify_corrected_text(
-                    &settings,
-                    &text,
-                    &outcome.corrected,
-                    &diagnostics,
-                    &mut diff_result,
-                )
-                .await;
-            }
+        Ok(ProofreadResult {
+            corrected,
+            diff: diff_result,
+            diagnostics,
+            first_token_ms,
+            total_ms,
+            warning,
+            vale_notice: _,
+        }) => {
             emit(LlmEvent::done(
                 run_id,
-                outcome.first_token_ms,
-                outcome.total_ms,
-                outcome.corrected,
-                outcome.warning,
+                first_token_ms,
+                total_ms,
+                corrected,
+                warning,
                 diff_result.clone(),
             ));
+            let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
             match decision_target(&settings) {
                 DecisionTarget::Off => emit(LlmEvent::decision_status_off(run_id)),
                 DecisionTarget::Unconfigured(reason) => {
