@@ -209,7 +209,7 @@
       <article class="card stat-card">
         <div class="stat-head">
           <span class="stat-label">Flesch–Kincaid grade</span>
-          {#if app.readabilityState.status === "loading" && app.settings?.activeMode !== "basic"}
+          {#if app.readabilityState.status === "loading"}
             <span class="assessment-status" role="status">Assessing…</span>
           {/if}
         </div>
@@ -226,7 +226,7 @@
       </article>
     </div>
 
-    {#if app.readabilityState.status === "error" && app.settings?.activeMode !== "basic"}
+    {#if app.readabilityState.status === "error"}
       <div class="error-line readability-error" role="alert">
         <span>
           {app.readabilityState.error ?? "Readability assessment failed"}; showing

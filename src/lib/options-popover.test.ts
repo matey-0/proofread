@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { parse } from "svelte/compiler";
 
 const source = readFileSync(
-  new URL("../components/PresetPopover.svelte", import.meta.url),
+  new URL("../components/OptionsPopover.svelte", import.meta.url),
   "utf8",
 );
 
@@ -55,11 +55,7 @@ function staticText(template: unknown): string | null {
   return text;
 }
 
-// The Context textarea is backed by app.preset.context. Combining
-// bind:value with an oninput handler that updates the store creates two
-// sources of truth: Svelte's bind_value writes the stale bound value back
-// into the textarea after each keystroke, so typed text disappears.
-test("Context textarea stays one-way bound to the preset store", () => {
+test("Context textarea stays one-way bound to settings with a 500-character limit", () => {
   const ast = parse(source, { modern: true });
   const textareas: AstNode[] = [];
   walk(ast, (node) => {
@@ -94,11 +90,13 @@ test("Context textarea stays one-way bound to the preset store", () => {
     (attribute) => attribute.type === "Attribute" && attribute.name === "value",
   );
   assert.ok(valueAttribute, "Context textarea should have a one-way value attribute");
-  assert.equal(
-    (valueAttribute.value as AstNode).type,
-    "ExpressionTag",
-    "Context textarea value should be a reactive expression",
+
+  const maxlength = attributes.find(
+    (attribute) =>
+      attribute.type === "Attribute" && attribute.name === "maxlength",
   );
+  assert.ok(maxlength, "Context textarea must cap input at 500 characters");
+  assert.equal(staticText(maxlength.value), "500");
 
   const inputHandler = attributes.find(
     (attribute) =>
@@ -107,21 +105,36 @@ test("Context textarea stays one-way bound to the preset store", () => {
   );
   assert.ok(
     inputHandler,
-    "Context textarea should have an input handler that updates the preset store",
+    "Context textarea should have an input handler that updates settings",
   );
 });
 
-test("Preset popover omits Writing Style and Reading Level controls", () => {
+test("Options popover keeps only context and linter toggles", () => {
+  const expected = [
+    "Context",
+    "Use Harper",
+    "Use Vale",
+    "Use linter results to guide the rewrite",
+  ];
+  for (const label of expected) {
+    assert.ok(source.includes(label), `expected ${label}`);
+  }
   for (const removed of [
+    "Formality",
+    "Correction Level",
     "Writing Style",
     "Reading Level",
-    'type="range"',
-    "readingLevel",
-    "writingStyle",
+    "Language",
+    "Basic",
+    "Standard",
+    "Best",
+    "Presets",
+    "Save preset",
+    "Delete",
   ]) {
-    assert.ok(!source.includes(removed), `preset popover should not contain ${removed}`);
-  }
-  for (const kept of ["Formality", "Correction Level", "Context"]) {
-    assert.ok(source.includes(`<h3>${kept}</h3>`), `expected ${kept} section`);
+    assert.ok(
+      !source.includes(removed),
+      `options popover should not contain ${removed}`,
+    );
   }
 });

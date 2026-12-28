@@ -69,10 +69,7 @@ export function resolveOutput(
       continue;
     }
     output += original.slice(cursor, start);
-    if (
-      correction.needsReview ||
-      correctionState(states, correction.id) === "rejected"
-    ) {
+    if (correctionState(states, correction.id) === "rejected") {
       output += original.slice(start, end);
     } else {
       output += correction.replacement;

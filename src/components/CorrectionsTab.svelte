@@ -96,19 +96,6 @@
     return visible;
   });
 
-  /** True when the card offers linter suggestions to pick from. */
-  function hasAlternatives(correction: Correction): boolean {
-    return (
-      correction.suggestions.length > 1 ||
-      (correction.needsReview && correction.suggestions.length > 0)
-    );
-  }
-
-  /** Pick a different suggestion: swap the card's replacement. */
-  function pickSuggestion(correction: Correction, replacement: string): void {
-    app.pickCorrectionSuggestion(correction.id, replacement);
-  }
-
   $effect(() => {
     const id = app.output.selectedCorrectionId;
     if (!id || !listEl) {
@@ -172,7 +159,7 @@
 <svelte:window onpointerdown={onWindowPointerDown} onkeydown={onWindowKeydown} />
 
 <div class="corrections-tab">
-  {#if count > 0 && app.settings?.activeMode !== "basic"}
+  {#if count > 0}
     <div class="summary-box" aria-live="polite">
       <svg
         class="info-icon"
@@ -436,21 +423,16 @@
               {/if}
             </span>
             <span class="change">
-              {#if item.correction.needsReview}
-                <span class="needs-review-pill" role="status">Needs review</span>
-                <span class="before flagged">{item.correction.orig}</span>
+              {#if item.correction.orig.length > 0}
+                <del class="before">{item.correction.orig}</del>
               {:else}
-                {#if item.correction.orig.length > 0}
-                  <del class="before">{item.correction.orig}</del>
-                {:else}
-                  <span class="empty-change" aria-label="nothing">∅</span>
-                {/if}
-                <span class="arrow" aria-hidden="true">→</span>
-                {#if item.correction.replacement.length > 0}
-                  <ins class="after">{item.correction.replacement}</ins>
-                {:else}
-                  <span class="empty-change" aria-label="nothing">∅</span>
-                {/if}
+                <span class="empty-change" aria-label="nothing">∅</span>
+              {/if}
+              <span class="arrow" aria-hidden="true">→</span>
+              {#if item.correction.replacement.length > 0}
+                <ins class="after">{item.correction.replacement}</ins>
+              {:else}
+                <span class="empty-change" aria-label="nothing">∅</span>
               {/if}
             </span>
             {#if item.reason}
@@ -460,25 +442,6 @@
               <span class="warning" role="status">New lint issue: {warning}</span>
             {/each}
           </button>
-
-          {#if hasAlternatives(item.correction)}
-            <div class="suggestion-picker">
-              <span class="suggestion-label">Suggestions</span>
-              {#each item.correction.suggestions as suggestion, index (index)}
-                <button
-                  type="button"
-                  class="suggestion-option {item.correction.replacement === suggestion.replacement
-                    ? 'active'
-                    : ''}"
-                  aria-pressed={item.correction.replacement === suggestion.replacement}
-                  disabled={stale}
-                  onclick={() => pickSuggestion(item.correction, suggestion.replacement)}
-                >
-                  {suggestion.label}
-                </button>
-              {/each}
-            </div>
-          {/if}
 
           <div class="card-actions">
             <button
@@ -986,65 +949,6 @@
   .card.rejected .after {
     color: var(--text-muted);
     text-decoration: line-through;
-  }
-
-  .needs-review-pill {
-    display: inline-flex;
-    align-items: center;
-    height: 20px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--bg);
-    color: var(--lint-style);
-    font-size: 11px;
-    font-weight: 600;
-    margin-right: 6px;
-  }
-
-  .before.flagged {
-    color: var(--lint-style);
-    background: var(--bg);
-    text-decoration: underline dotted;
-    border-radius: 3px;
-  }
-
-  .suggestion-picker {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 5px;
-  }
-
-  .suggestion-label {
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .suggestion-option {
-    height: 22px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--bg-output);
-    color: var(--text);
-    font: inherit;
-    font-size: 11.5px;
-    cursor: pointer;
-  }
-
-  .suggestion-option:hover:not(:disabled) {
-    border-color: var(--accent);
-  }
-
-  .suggestion-option.active {
-    border-color: var(--accent);
-    color: var(--accent);
-  }
-
-  .suggestion-option:disabled {
-    opacity: 0.45;
-    cursor: default;
   }
 
   .arrow {

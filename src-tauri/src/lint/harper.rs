@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use harper_core::linting::{Lint, LintGroup, LintKind, Linter, Suggestion};
@@ -7,18 +6,8 @@ use harper_core::spell::{Dictionary, FstDictionary};
 use harper_core::{Dialect, Document};
 
 use crate::offsets::OffsetIndex;
-use crate::presets::Language;
 
 use super::{Category, Diagnostic, DiagnosticSource, DiagnosticSuggestion, Severity};
-
-pub fn dialect_for(language: Language) -> Dialect {
-    match language {
-        Language::EnGb => Dialect::British,
-        Language::EnUs => Dialect::American,
-        Language::EnCa => Dialect::Canadian,
-        Language::EnAu => Dialect::Australian,
-    }
-}
 
 pub fn category_for(kind: LintKind) -> Category {
     match kind {
@@ -76,12 +65,17 @@ fn suggestions_for(lint: &Lint, source: &[char]) -> Vec<DiagnosticSuggestion> {
     suggestions
 }
 
-/// Cached lint groups per dialect. Harper's lint group keeps per-chunk caches
-/// and costs several milliseconds to construct, so reusing one per language
-/// makes repeated linting much faster while typing.
-fn lint_groups() -> &'static Mutex<HashMap<Language, LintGroup>> {
-    static GROUPS: OnceLock<Mutex<HashMap<Language, LintGroup>>> = OnceLock::new();
-    GROUPS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Cached British lint group. Harper's lint group keeps per-chunk caches and
+/// costs several milliseconds to construct, so reusing it makes repeated
+/// linting much faster while typing.
+fn lint_group() -> &'static Mutex<LintGroup> {
+    static GROUP: OnceLock<Mutex<LintGroup>> = OnceLock::new();
+    GROUP.get_or_init(|| {
+        Mutex::new(LintGroup::new_curated(
+            FstDictionary::curated(),
+            Dialect::British,
+        ))
+    })
 }
 
 /// True when the lint only changes the first letter of the flagged word from
@@ -111,9 +105,8 @@ fn is_plain_first_letter_capitalisation(lint: &Lint, source: &[char]) -> bool {
 ///
 /// When a plain capitalisation lint flags a word missing from the curated
 /// dictionary, replace it with a suggestion-less `Spelling` lint so the word is
-/// reported as an unrecognised word rather than a capitalisation error. Basic
-/// mode then shows a needs-review card and the LLM is asked to infer the real
-/// word from context instead of echoing `Tiths`.
+/// reported as an unrecognised word rather than a capitalisation error. The LLM
+/// is asked to infer the real word from context instead of echoing `Tiths`.
 fn amend_blind_capitalisation(lints: &mut [Lint], source: &[char]) {
     let dictionary = FstDictionary::curated();
     for lint in lints.iter_mut() {
@@ -163,11 +156,11 @@ fn dedupe_and_order_lints(lints: &mut Vec<Lint>) {
     });
 }
 
-/// Lint plain text in-process with Harper.
+/// Lint plain text in-process with Harper using British English.
 ///
 /// Harper spans are character indices with an exclusive end; they are converted
 /// to UTF-16 code unit offsets here.
-pub fn lint(text: &str, language: Language) -> Vec<Diagnostic> {
+pub fn lint(text: &str) -> Vec<Diagnostic> {
     if text.trim().is_empty() {
         return Vec::new();
     }
@@ -176,12 +169,9 @@ pub fn lint(text: &str, language: Language) -> Vec<Diagnostic> {
     let offsets = OffsetIndex::new(text);
     let source_chars = document.get_source();
     let mut lints = {
-        let mut groups = lint_groups()
+        let mut group = lint_group()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let group = groups.entry(language).or_insert_with(|| {
-            LintGroup::new_curated(FstDictionary::curated(), dialect_for(language))
-        });
         group.lint(&document)
     };
     amend_blind_capitalisation(&mut lints, source_chars);
@@ -215,14 +205,6 @@ mod tests {
     }
 
     #[test]
-    fn dialect_follows_language() {
-        assert_eq!(dialect_for(Language::EnGb), Dialect::British);
-        assert_eq!(dialect_for(Language::EnUs), Dialect::American);
-        assert_eq!(dialect_for(Language::EnCa), Dialect::Canadian);
-        assert_eq!(dialect_for(Language::EnAu), Dialect::Australian);
-    }
-
-    #[test]
     fn categories_map_to_ui_buckets() {
         assert_eq!(category_for(LintKind::Spelling), Category::Spelling);
         assert_eq!(category_for(LintKind::Typo), Category::Spelling);
@@ -240,7 +222,7 @@ mod tests {
     #[test]
     fn lint_returns_utf16_offsets_for_emoji_and_combining_text() {
         let text = "😀 This is teh best.";
-        let diagnostics = lint(text, Language::EnGb);
+        let diagnostics = lint(text);
         let typo = diagnostics
             .iter()
             .find(|diagnostic| utf16_slice(text, diagnostic.start, diagnostic.end) == "teh")
@@ -256,7 +238,7 @@ mod tests {
         );
 
         let combining = "e\u{0301} teh dog.";
-        let diagnostics = lint(combining, Language::EnGb);
+        let diagnostics = lint(combining);
         let typo = diagnostics
             .iter()
             .find(|diagnostic| utf16_slice(combining, diagnostic.start, diagnostic.end) == "teh")
@@ -268,7 +250,7 @@ mod tests {
     #[test]
     fn curly_quotes_and_dashes_keep_offsets_aligned() {
         let text = "It’s a test — but we dont mind.";
-        let diagnostics = lint(text, Language::EnGb);
+        let diagnostics = lint(text);
         let typo = diagnostics
             .iter()
             .find(|diagnostic| utf16_slice(text, diagnostic.start, diagnostic.end) == "dont")
@@ -290,26 +272,20 @@ mod tests {
     }
 
     #[test]
-    fn dialect_changes_spelling_diagnostics() {
+    fn lint_uses_british_spelling() {
         let text = "The colour is nice.";
-        let british = lint(text, Language::EnGb);
-        assert!(british.iter().all(|diagnostic| utf16_slice(
+        let diagnostics = lint(text);
+        assert!(diagnostics.iter().all(|diagnostic| utf16_slice(
             text,
             diagnostic.start,
             diagnostic.end
         ) != "colour"));
-        let american = lint(text, Language::EnUs);
-        assert!(
-            american.iter().any(|diagnostic| {
-                utf16_slice(text, diagnostic.start, diagnostic.end) == "colour"
-            })
-        );
     }
 
     #[test]
     fn sentence_initial_non_word_is_reported_as_spelling_not_capitalisation() {
         let text = "tiths is a typo-ridden sentcince with many errors.";
-        let diagnostics = lint(text, Language::EnGb);
+        let diagnostics = lint(text);
         let first = diagnostics
             .iter()
             .find(|diagnostic| utf16_slice(text, diagnostic.start, diagnostic.end) == "tiths")
@@ -338,7 +314,7 @@ mod tests {
     #[test]
     fn sentence_initial_real_words_still_get_capitalisation() {
         let text = "hello world is a perfectly ordinary sentence with several words.";
-        let diagnostics = lint(text, Language::EnGb);
+        let diagnostics = lint(text);
         let capitalisation = diagnostics
             .iter()
             .find(|diagnostic| utf16_slice(text, diagnostic.start, diagnostic.end) == "hello")
@@ -347,7 +323,7 @@ mod tests {
         assert_eq!(capitalisation.suggestions[0].replacement, "Hello");
 
         for text in ["i have a laptop.", "npm is a package manager."] {
-            let diagnostics = lint(text, Language::EnGb);
+            let diagnostics = lint(text);
             assert!(
                 diagnostics.iter().all(|diagnostic| {
                     !(diagnostic.category == Category::Spelling
@@ -361,7 +337,7 @@ mod tests {
     #[test]
     fn overlapping_distinct_diagnostics_are_preserved() {
         let text = "tiths is a typo-ridden sentcince with many errors. Also, did you know tht i have a laptop with a ryzen ai 9 hx 370 chip. it's decently cpool, and thats how this rproofreading software is working!!!!!! Wowee, what'a thing.";
-        let diagnostics = lint(text, Language::EnGb);
+        let diagnostics = lint(text);
         let i = diagnostics
             .iter()
             .find(|diagnostic| utf16_slice(text, diagnostic.start, diagnostic.end) == "i")
@@ -388,7 +364,7 @@ mod tests {
     #[test]
     fn sample_text_produces_in_bounds_diagnostics() {
         let text = include_str!("../../../samples/sample1.txt");
-        let diagnostics = lint(text, Language::EnGb);
+        let diagnostics = lint(text);
         let utf16_len = text.encode_utf16().count();
         assert!(!diagnostics.is_empty());
         for diagnostic in diagnostics {

@@ -7,7 +7,6 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::presets::CorrectionLevel;
 
 /// Incremental Server-Sent Events parser.
 #[derive(Debug, Default)]
@@ -332,7 +331,7 @@ pub fn clean_output(raw: &str) -> Cleanup {
 }
 
 /// Why a completed response should be retried once with the stricter prompt.
-pub fn retry_reason(input: &str, cleaned: &Cleanup, level: CorrectionLevel) -> Option<String> {
+pub fn retry_reason(input: &str, cleaned: &Cleanup) -> Option<String> {
     if cleaned.text.trim().is_empty() {
         return None;
     }
@@ -349,11 +348,7 @@ pub fn retry_reason(input: &str, cleaned: &Cleanup, level: CorrectionLevel) -> O
     }
     let output_len = cleaned.text.chars().count();
     let change = (output_len as f64 - input_len as f64).abs() / input_len as f64;
-    let limit = match level {
-        CorrectionLevel::Light => 0.4,
-        CorrectionLevel::Standard | CorrectionLevel::Comprehensive => 1.2,
-    };
-    if change > limit {
+    if change > 0.4 {
         return Some("the response length was very different from the input".to_owned());
     }
     None
@@ -494,22 +489,15 @@ mod tests {
             text: text.to_owned(),
             ..Cleanup::default()
         };
+        assert_eq!(retry_reason("hello", &clean("hello")), None);
         assert_eq!(
-            retry_reason("hello", &clean("hello"), CorrectionLevel::Light),
-            None
-        );
-        assert_eq!(
-            retry_reason("hello", &clean("h"), CorrectionLevel::Light),
+            retry_reason("hello", &clean("h")),
             Some("the response length was very different from the input".to_owned())
-        );
-        assert_eq!(
-            retry_reason("hello", &clean("h"), CorrectionLevel::Standard),
-            None
         );
         let mut fenced = clean("hello");
         fenced.had_fence = true;
         assert_eq!(
-            retry_reason("hello", &fenced, CorrectionLevel::Light),
+            retry_reason("hello", &fenced),
             Some("the model wrapped the text in a code fence".to_owned())
         );
     }

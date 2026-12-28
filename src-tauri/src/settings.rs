@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
 pub const APP_DIR_NAME: &str = "proofread";
@@ -12,6 +12,13 @@ pub const SETTINGS_FILE: &str = "settings.json";
 pub const DEFAULT_PROVIDER_ID: &str = "ollama";
 /// Default LLM base URL shipped on first run.
 pub const DEFAULT_BASE_URL: &str = "http://localhost:11434";
+/// Default proofreading instructions sent with every request.
+pub const DEFAULT_CONTEXT: &str = "Use Oxford commas";
+/// Maximum number of characters the context box accepts.
+pub const MAX_CONTEXT_CHARS: usize = 500;
+
+const LEGACY_PRESETS_DIR: &str = "presets";
+const LEGACY_DEFAULT_PRESET: &str = "default-uk";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
 #[serde(rename_all = "lowercase")]
@@ -21,16 +28,6 @@ pub enum Theme {
     System,
     Light,
     Dark,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
-#[serde(rename_all = "lowercase")]
-#[ts(export, export_to = "types.ts", rename_all = "lowercase")]
-pub enum Mode {
-    Basic,
-    Standard,
-    #[default]
-    Best,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -61,31 +58,6 @@ impl Provider {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", default)]
-#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
-pub struct ModeConfig {
-    pub provider: String,
-    pub model: String,
-}
-
-impl Default for ModeConfig {
-    fn default() -> Self {
-        Self {
-            provider: DEFAULT_PROVIDER_ID.to_owned(),
-            model: String::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
-#[serde(default)]
-#[ts(export, export_to = "types.ts")]
-pub struct Modes {
-    pub standard: ModeConfig,
-    pub best: ModeConfig,
-}
-
 /// Optional decision-model check for LLM corrections. Off by default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", default)]
@@ -106,32 +78,105 @@ impl Default for DecisionModelConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "types.ts", rename_all = "camelCase")]
 pub struct Settings {
     pub providers: Vec<Provider>,
-    pub modes: Modes,
+    pub provider: String,
+    pub model: String,
     pub decision_model: DecisionModelConfig,
-    pub active_preset: String,
-    pub active_mode: Mode,
     pub theme: Theme,
     pub vale_path: Option<String>,
     pub request_timeout_sec: u32,
+    pub context: String,
+    pub enable_harper: bool,
+    pub enable_vale: bool,
+    pub ground_with_linters: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             providers: vec![Provider::default()],
-            modes: Modes::default(),
+            provider: DEFAULT_PROVIDER_ID.to_owned(),
+            model: String::new(),
             decision_model: DecisionModelConfig::default(),
-            active_preset: "default-uk".to_owned(),
-            active_mode: Mode::Best,
             theme: Theme::System,
             vale_path: None,
             request_timeout_sec: 120,
+            context: DEFAULT_CONTEXT.to_owned(),
+            enable_harper: true,
+            enable_vale: true,
+            ground_with_linters: true,
         }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LegacyModeConfig {
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LegacyModes {
+    standard: Option<LegacyModeConfig>,
+    best: Option<LegacyModeConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SettingsWire {
+    providers: Option<Vec<Provider>>,
+    provider: Option<String>,
+    model: Option<String>,
+    decision_model: Option<DecisionModelConfig>,
+    theme: Option<Theme>,
+    vale_path: Option<String>,
+    request_timeout_sec: Option<u32>,
+    context: Option<String>,
+    enable_harper: Option<bool>,
+    enable_vale: Option<bool>,
+    ground_with_linters: Option<bool>,
+    modes: Option<LegacyModes>,
+}
+
+impl<'de> Deserialize<'de> for Settings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = SettingsWire::deserialize(deserializer)?;
+        let defaults = Settings::default();
+        let legacy_best = wire.modes.as_ref().and_then(|modes| modes.best.as_ref());
+        let provider = wire
+            .provider
+            .or_else(|| legacy_best.and_then(|best| best.provider.clone()))
+            .unwrap_or(defaults.provider);
+        let model = wire
+            .model
+            .or_else(|| legacy_best.and_then(|best| best.model.clone()))
+            .unwrap_or(defaults.model);
+        Ok(Self {
+            providers: wire.providers.unwrap_or(defaults.providers),
+            provider,
+            model,
+            decision_model: wire.decision_model.unwrap_or(defaults.decision_model),
+            theme: wire.theme.unwrap_or(defaults.theme),
+            vale_path: wire.vale_path,
+            request_timeout_sec: wire
+                .request_timeout_sec
+                .unwrap_or(defaults.request_timeout_sec),
+            context: wire.context.unwrap_or(defaults.context),
+            enable_harper: wire.enable_harper.unwrap_or(defaults.enable_harper),
+            enable_vale: wire.enable_vale.unwrap_or(defaults.enable_vale),
+            ground_with_linters: wire
+                .ground_with_linters
+                .unwrap_or(defaults.ground_with_linters),
+        })
     }
 }
 
@@ -160,15 +205,93 @@ pub fn config_dir() -> Result<PathBuf, String> {
     resolve_config_dir(xdg.as_deref(), home.as_deref())
 }
 
+fn is_legacy_settings(value: &serde_json::Value) -> bool {
+    ["modes", "activeMode", "activePreset"]
+        .iter()
+        .any(|key| value.get(*key).is_some())
+}
+
+fn valid_legacy_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
+/// Copy the active preset's context and linter/grounding toggles into settings
+/// when migrating an old `settings.json`. Explicit new-format fields win.
+fn migrate_active_preset(
+    config_dir: &Path,
+    value: &serde_json::Value,
+    settings: &mut Settings,
+) {
+    let slug = value
+        .get("activePreset")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(LEGACY_DEFAULT_PRESET);
+    if !valid_legacy_slug(slug) {
+        return;
+    }
+    let path = config_dir
+        .join(LEGACY_PRESETS_DIR)
+        .join(format!("{slug}.json"));
+    let Ok(text) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(preset) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    let absent = |key: &str| value.get(key).is_none();
+    if absent("context")
+        && let Some(context) = preset.get("context").and_then(serde_json::Value::as_str)
+    {
+        settings.context = context.to_owned();
+    }
+    if absent("enableHarper")
+        && let Some(enabled) = preset
+            .get("enableHarper")
+            .and_then(serde_json::Value::as_bool)
+    {
+        settings.enable_harper = enabled;
+    }
+    if absent("enableVale")
+        && let Some(enabled) = preset
+            .get("enableVale")
+            .and_then(serde_json::Value::as_bool)
+    {
+        settings.enable_vale = enabled;
+    }
+    if absent("groundWithLinters")
+        && let Some(grounded) = preset
+            .get("groundWithLinters")
+            .and_then(serde_json::Value::as_bool)
+    {
+        settings.ground_with_linters = grounded;
+    }
+}
+
 /// Load `settings.json` from `config_dir`.
 ///
-/// Missing fields fall back to defaults. A missing file is created with the
-/// default settings. Malformed JSON returns an error and is never overwritten.
+/// Missing fields fall back to defaults. Old files that still contain modes or
+/// an active preset are migrated: the Best provider/model becomes the single
+/// proofreading target and the active preset's context and linter toggles move
+/// into settings. A missing file is created with the default settings.
+/// Malformed JSON returns an error and is never overwritten.
 pub fn load_settings(config_dir: &Path) -> Result<Settings, String> {
     let path = config_dir.join(SETTINGS_FILE);
     match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|error| format!("failed to parse {}: {error}", path.display())),
+        Ok(text) => {
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
+            let legacy = is_legacy_settings(&value);
+            let mut settings: Settings = serde_json::from_value(value.clone())
+                .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
+            if legacy {
+                migrate_active_preset(config_dir, &value, &mut settings);
+                save_settings(config_dir, &settings)?;
+            }
+            Ok(settings)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let settings = Settings::default();
             save_settings(config_dir, &settings)?;
@@ -201,20 +324,20 @@ mod tests {
             value,
             serde_json::json!({
                 "providers": [{ "id": "ollama", "baseUrl": "http://localhost:11434" }],
-                "modes": {
-                    "standard": { "provider": "ollama", "model": "" },
-                    "best": { "provider": "ollama", "model": "" }
-                },
+                "provider": "ollama",
+                "model": "",
                 "decisionModel": {
                     "enabled": false,
                     "provider": "ollama",
                     "model": ""
                 },
-                "activePreset": "default-uk",
-                "activeMode": "best",
                 "theme": "system",
                 "valePath": null,
-                "requestTimeoutSec": 120
+                "requestTimeoutSec": 120,
+                "context": "Use Oxford commas",
+                "enableHarper": true,
+                "enableVale": true,
+                "groundWithLinters": true
             })
         );
     }
@@ -237,8 +360,8 @@ mod tests {
             dir.join(SETTINGS_FILE),
             r#"{
                 "providers": [{ "id": "local", "baseUrl": "http://127.0.0.1:8080" }],
-                "modes": { "standard": { "provider": "local" } },
-                "activeMode": "standard",
+                "provider": "local",
+                "model": "qwen",
                 "theme": "dark",
                 "requestTimeoutSec": 45
             }"#,
@@ -254,15 +377,98 @@ mod tests {
                 bearer_token: None,
             }]
         );
-        assert_eq!(settings.modes.standard.provider, "local");
-        assert_eq!(settings.modes.standard.model, "");
-        assert_eq!(settings.modes.best, ModeConfig::default());
+        assert_eq!(settings.provider, "local");
+        assert_eq!(settings.model, "qwen");
         assert_eq!(settings.decision_model, DecisionModelConfig::default());
-        assert_eq!(settings.active_mode, Mode::Standard);
         assert_eq!(settings.theme, Theme::Dark);
         assert_eq!(settings.request_timeout_sec, 45);
-        assert_eq!(settings.active_preset, "default-uk");
         assert_eq!(settings.vale_path, None);
+        assert_eq!(settings.context, DEFAULT_CONTEXT);
+        assert!(settings.enable_harper);
+        assert!(settings.enable_vale);
+        assert!(settings.ground_with_linters);
+    }
+
+    #[test]
+    fn old_settings_migrate_best_target_and_active_preset_context_and_toggles() {
+        let dir = test_temp_dir("settings-legacy");
+        fs::create_dir_all(dir.join(LEGACY_PRESETS_DIR)).unwrap();
+        fs::write(
+            dir.join(LEGACY_PRESETS_DIR).join("custom-work.json"),
+            r#"{
+                "name": "Custom Work",
+                "language": "en-US",
+                "formality": "formal",
+                "readingLevel": "b1",
+                "writingStyle": "academic",
+                "correctionLevel": "standard",
+                "context": "Avoid contractions",
+                "enableHarper": false,
+                "enableVale": false,
+                "valeConfig": "vale/other.ini",
+                "groundWithLinters": false,
+                "temperature": 0.4
+            }"#,
+        )
+        .unwrap();
+        let original = r#"{
+            "providers": [{ "id": "local", "baseUrl": "http://127.0.0.1:8080" }],
+            "modes": {
+                "standard": { "provider": "local", "model": "fast" },
+                "best": { "provider": "local", "model": "best-model" }
+            },
+            "decisionModel": {
+                "enabled": true,
+                "provider": "local",
+                "model": "d1"
+            },
+            "activePreset": "custom-work",
+            "activeMode": "standard",
+            "theme": "dark",
+            "valePath": "/opt/vale",
+            "requestTimeoutSec": 45
+        }"#;
+        fs::write(dir.join(SETTINGS_FILE), original).unwrap();
+
+        let settings = load_settings(&dir).unwrap();
+        assert_eq!(settings.provider, "local");
+        assert_eq!(settings.model, "best-model");
+        assert_eq!(settings.context, "Avoid contractions");
+        assert!(!settings.enable_harper);
+        assert!(!settings.enable_vale);
+        assert!(!settings.ground_with_linters);
+        assert_eq!(settings.theme, Theme::Dark);
+        assert_eq!(settings.vale_path.as_deref(), Some("/opt/vale"));
+        assert_eq!(settings.request_timeout_sec, 45);
+        assert_eq!(settings.decision_model.model, "d1");
+        assert!(settings.decision_model.enabled);
+
+        // Migration is persisted so old preset files are not read again.
+        let saved = fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap();
+        assert!(!saved.contains("\"modes\""), "{saved}");
+        assert!(!saved.contains("activePreset"), "{saved}");
+        let reloaded = load_settings(&dir).unwrap();
+        assert_eq!(reloaded, settings);
+    }
+
+    #[test]
+    fn old_settings_without_preset_file_still_load_with_defaults() {
+        let dir = test_temp_dir("settings-legacy-missing-preset");
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{
+                "modes": { "best": { "provider": "ollama", "model": "old-best" } },
+                "activePreset": "missing",
+                "activeMode": "best"
+            }"#,
+        )
+        .unwrap();
+        let settings = load_settings(&dir).unwrap();
+        assert_eq!(settings.model, "old-best");
+        assert_eq!(settings.context, DEFAULT_CONTEXT);
+        assert!(settings.enable_harper);
+        assert!(settings.enable_vale);
+        assert!(settings.ground_with_linters);
     }
 
     #[test]
@@ -284,7 +490,10 @@ mod tests {
         let dir = test_temp_dir("settings-roundtrip");
         let mut settings = Settings::default();
         settings.theme = Theme::Light;
-        settings.modes.best.provider = "custom".to_owned();
+        settings.provider = "custom".to_owned();
+        settings.model = "qwen".to_owned();
+        settings.context = "Use serial commas".to_owned();
+        settings.enable_vale = false;
         settings.decision_model = DecisionModelConfig {
             enabled: true,
             provider: "custom".to_owned(),

@@ -7,8 +7,7 @@ use std::time::Duration;
 
 use proofread_lib::llm::client::{self, CancellationToken};
 use proofread_lib::llm::prompts;
-use proofread_lib::presets::{CorrectionLevel, Preset};
-use proofread_lib::settings::{self, Mode, Provider, Settings};
+use proofread_lib::settings::{self, Provider, Settings};
 
 struct TypoCase {
     input: &'static str,
@@ -45,57 +44,40 @@ const STYLISH_CASES: &[&str] = &[
     "Every day, the same bench. The same river. The same silence.",
 ];
 
-fn target_for_mode(settings: &Settings, mode: Mode) -> Option<(Provider, String, Mode)> {
-    let config = match mode {
-        Mode::Basic => return None,
-        Mode::Standard => &settings.modes.standard,
-        Mode::Best => &settings.modes.best,
-    };
-    let model = config.model.trim();
+fn configured_target(settings: &Settings) -> Result<(Provider, String), String> {
+    let model = settings.model.trim();
     if model.is_empty() {
-        return None;
+        return Err(
+            "no model is configured; set one in ~/.config/proofread/settings.json".to_owned(),
+        );
     }
-    let provider = Provider::find(&settings.providers, &config.provider)?.clone();
-    Some((provider, model.to_owned(), mode))
-}
-
-fn configured_target(settings: &Settings) -> Result<(Provider, String, Mode), String> {
-    for mode in [settings.active_mode, Mode::Best, Mode::Standard] {
-        if let Some(target) = target_for_mode(settings, mode) {
-            return Ok(target);
-        }
-    }
-    Err(
-        "no Standard or Best model is configured; set one in ~/.config/proofread/settings.json"
-            .to_owned(),
-    )
-}
-
-fn light_preset() -> Preset {
-    let mut preset = Preset::default();
-    preset.correction_level = CorrectionLevel::Light;
-    preset.context.clear();
-    preset.ground_with_linters = false;
-    preset
+    let provider = Provider::find(&settings.providers, &settings.provider)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "provider {:?} is not configured; update ~/.config/proofread/settings.json",
+                settings.provider
+            )
+        })?;
+    Ok((provider, model.to_owned()))
 }
 
 fn proofread(
     provider: &Provider,
     model: &str,
     settings: &Settings,
-    preset: &Preset,
     text: &str,
 ) -> Result<String, String> {
     let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
     let cancel = CancellationToken::new();
-    let system_prompt = prompts::build_system_prompt(preset, text, &[]);
+    let system_prompt = prompts::build_system_prompt("", false, text, &[]);
     let user_message = prompts::build_user_message(text);
     let outcome = tauri::async_runtime::block_on(client::stream_chat(
         provider,
         model,
         &system_prompt,
         &user_message,
-        prompts::temperature_for(preset),
+        prompts::PROOFREAD_TEMPERATURE,
         timeout,
         &cancel,
         |_| {},
@@ -109,18 +91,17 @@ fn proofread(
 fn light_fixes_typos_and_leaves_stylish_text_unchanged() {
     let config_dir = settings::config_dir().expect("config dir");
     let settings = settings::load_settings(&config_dir).expect("settings");
-    let (provider, model, mode) = configured_target(&settings).expect("configured model");
-    let preset = light_preset();
+    let (provider, model) = configured_target(&settings).expect("configured model");
 
     println!(
-        "Light cases using provider {} model {} mode {:?}",
-        provider.id, model, mode
+        "Light cases using provider {} model {}",
+        provider.id, model
     );
 
     let mut failures = Vec::new();
 
     for case in TYPO_CASES {
-        match proofread(&provider, &model, &settings, &preset, case.input) {
+        match proofread(&provider, &model, &settings, case.input) {
             Ok(actual) if actual == case.expected => {
                 println!("ok typo     | {:?}", case.input);
             }
@@ -144,7 +125,7 @@ fn light_fixes_typos_and_leaves_stylish_text_unchanged() {
     }
 
     for &text in STYLISH_CASES {
-        match proofread(&provider, &model, &settings, &preset, text) {
+        match proofread(&provider, &model, &settings, text) {
             Ok(actual) if actual == text => {
                 println!("ok stylish  | {text:?}");
             }

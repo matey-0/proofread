@@ -17,7 +17,6 @@ use crate::lint::{
     Category, Diagnostic, DiagnosticSource, Severity as DiagnosticSeverity,
 };
 use crate::offsets::{byte_to_utf16, utf16_to_byte};
-use crate::presets::CorrectionLevel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
@@ -37,16 +36,6 @@ pub enum CorrectionState {
     Rejected,
 }
 
-/// One replacement the linters offered for a span. `Basic`-mode correction
-/// cards show these so a different suggestion can be picked from the card.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
-pub struct SuggestionOption {
-    pub label: String,
-    pub replacement: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "types.ts", rename_all = "camelCase")]
@@ -59,21 +48,12 @@ pub struct Correction {
     pub category: Category,
     pub severity: CorrectionSeverity,
     pub explanation: Option<String>,
-    /// Linter diagnostics behind this correction, in preference order. The
-    /// first replacement equals the linter's top suggestion. `None` for
-    /// corrections produced by diffing LLM output.
-    #[serde(default)]
-    pub suggestions: Vec<SuggestionOption>,
-    /// True when the correction carries no text change: the linter flagged
-    /// the span but offered nothing to apply, so it shows as "needs review".
-    #[serde(default)]
-    pub needs_review: bool,
     /// True when the optional decision check judged the change unnecessary:
     /// the UI starts the card rejected and tags it "optional".
     #[serde(default)]
     pub optional: bool,
-    /// New linter diagnostics found on the corrected text (Best mode
-    /// verification). Each string is the linter's message.
+    /// New linter diagnostics found on the corrected text. Each string is the
+    /// linter's message.
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -86,32 +66,6 @@ pub struct DiffResult {
     pub added_words: usize,
     pub removed_words: usize,
 }
-
-/// A correction built from linter diagnostics with no LLM involved.
-///
-/// `needs_review` cards carry an empty replacement: the linter flagged the
-/// span but offered nothing to apply, so accepting does not change the text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
-pub struct LintCorrection {
-    pub id: String,
-    pub orig_start: usize,
-    pub orig_end: usize,
-    pub orig: String,
-    pub replacement: String,
-    pub category: Category,
-    pub severity: CorrectionSeverity,
-    pub explanation: String,
-    pub needs_review: bool,
-    pub suggestions: Vec<SuggestionOption>,
-}
-
-/// Largest edit distance (in characters) between a spelling diagnostic's
-/// flagged text and its top suggestion that still counts as a trustworthy
-/// fix. Suggestions further from the word are treated as doubtful and the
-/// diagnostic is listed without being auto-applied.
-pub const MAX_SPELLING_EDIT_DISTANCE: usize = 3;
 
 fn edit_distance_chars(a: &[char], b: &[char]) -> usize {
     let mut previous: Vec<usize> = (0..=b.len()).collect();
@@ -127,12 +81,6 @@ fn edit_distance_chars(a: &[char], b: &[char]) -> usize {
     previous[b.len()]
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    edit_distance_chars(&a, &b)
-}
-
 fn spans_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
     if a_start == a_end {
         b_start <= a_start && a_start < b_end
@@ -141,34 +89,6 @@ fn spans_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> 
     } else {
         a_start < b_end && b_start < a_end
     }
-}
-
-fn suggestion_options(diagnostic: &Diagnostic) -> Vec<SuggestionOption> {
-    diagnostic
-        .suggestions
-        .iter()
-        .map(|suggestion| SuggestionOption {
-            label: suggestion.label.clone(),
-            replacement: suggestion.replacement.clone(),
-        })
-        .collect()
-}
-
-/// Pick the replacement a diagnostic should auto-apply, or `None` when it
-/// must only be listed ("needs review" or doubtful spelling).
-fn auto_replacement(
-    diagnostic: &Diagnostic,
-    flagged: &str,
-) -> Option<String> {
-    let suggestions = suggestion_options(diagnostic);
-    let top = suggestions.first()?;
-    if diagnostic.category == Category::Spelling && top.replacement != flagged {
-        let distance = edit_distance(flagged, &top.replacement);
-        if distance > MAX_SPELLING_EDIT_DISTANCE {
-            return None;
-        }
-    }
-    Some(top.replacement.clone())
 }
 
 /// Harper beats Vale when two fixes overlap.
@@ -212,204 +132,6 @@ where
     })
 }
 
-fn correction_severity(diagnostic: &Diagnostic) -> CorrectionSeverity {
-    match diagnostic.severity {
-        DiagnosticSeverity::Error => CorrectionSeverity::High,
-        DiagnosticSeverity::Warning => base_severity_for(diagnostic.category),
-        DiagnosticSeverity::Suggestion => CorrectionSeverity::Low,
-    }
-}
-
-fn needs_review_message(diagnostic: &Diagnostic) -> String {
-    if diagnostic.message.trim().is_empty() {
-        "The linter flagged this; no suggestion was offered.".to_owned()
-    } else {
-        diagnostic.message.clone()
-    }
-}
-
-fn lint_correction(
-    id: String,
-    diagnostic: &Diagnostic,
-    flagged: String,
-    replacement: String,
-    explanation: String,
-    suggestions: Vec<SuggestionOption>,
-    needs_review: bool,
-) -> LintCorrection {
-    LintCorrection {
-        id,
-        orig_start: diagnostic.start,
-        orig_end: diagnostic.end,
-        orig: flagged,
-        replacement,
-        category: diagnostic.category,
-        severity: correction_severity(diagnostic),
-        explanation,
-        needs_review,
-        suggestions,
-    }
-}
-
-/// Build Basic-mode corrections from Harper and Vale diagnostics without any
-/// LLM.
-///
-/// Policy: spelling, grammar, punctuation and capitalisation diagnostics with
-/// a concrete suggestion auto-apply its top suggestion; diagnostics with no
-/// suggestion (or spelling suggestions that are a large edit away from the
-/// flagged word) become "needs review" corrections; style advice is never
-/// auto-applied and is returned separately for the Style tab. Overlapping
-/// corrections keep one only — Harper beats Vale even when Vale starts first
-/// — so the returned corrections cover disjoint spans in document order:
-/// rejecting all of them yields the original text byte-for-byte.
-///
-/// Returns `(corrections, style_advice)`.
-pub fn build_lint_corrections(
-    original: &str,
-    diagnostics: &[Diagnostic],
-) -> (Vec<LintCorrection>, Vec<LintCorrection>) {
-    // Group overlapping non-style diagnostics on the same span into one card,
-    // keeping the highest-ranking diagnostic's category and explanation while
-    // merging all of their suggestions. Style advice is listed separately and
-    // never blocks a concrete fix.
-    let mut order: Vec<usize> = (0..diagnostics.len()).collect();
-    order.sort_by(|&a, &b| {
-        let da = &diagnostics[a];
-        let db = &diagnostics[b];
-        diagnostic_rank(da)
-            .cmp(&diagnostic_rank(db))
-            .then_with(|| da.start.cmp(&db.start))
-            .then_with(|| db.end.cmp(&da.end))
-            .then_with(|| a.cmp(&b))
-    });
-
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut style_advice: Vec<LintCorrection> = Vec::new();
-
-    for index in order {
-        let diagnostic = &diagnostics[index];
-        if diagnostic.start >= diagnostic.end {
-            continue;
-        }
-        if diagnostic.category == Category::Style {
-            let id = format!("lint-{}", index + 1);
-            let flagged = utf16_slice(original, diagnostic.start, diagnostic.end);
-            style_advice.push(lint_correction(
-                id,
-                diagnostic,
-                flagged,
-                String::new(),
-                needs_review_message(diagnostic),
-                suggestion_options(diagnostic),
-                true,
-            ));
-            continue;
-        }
-        if let Some(group) = groups.iter_mut().find(|group| {
-            group.iter().any(|&other| {
-                spans_overlap(
-                    diagnostics[other].start,
-                    diagnostics[other].end,
-                    diagnostic.start,
-                    diagnostic.end,
-                )
-            })
-        }) {
-            group.push(index);
-        } else {
-            groups.push(vec![index]);
-        }
-    }
-
-    let mut corrections: Vec<LintCorrection> = Vec::new();
-    for group in groups {
-        let primary_index = *group
-            .iter()
-            .min_by_key(|&&index| {
-                (
-                    diagnostic_rank(&diagnostics[index]),
-                    std::cmp::Reverse(diagnostics[index].end),
-                    index,
-                )
-            })
-            .expect("group is non-empty");
-        let diagnostic = &diagnostics[primary_index];
-        let id = format!("lint-{}", primary_index + 1);
-        let flagged = utf16_slice(original, diagnostic.start, diagnostic.end);
-
-        let has_substantive = group.iter().any(|&index| {
-            matches!(
-                diagnostics[index].category,
-                Category::Spelling | Category::Grammar
-            )
-        });
-        let mut suggestions: Vec<SuggestionOption> = Vec::new();
-        let mut replacement: Option<String> = None;
-        let mut by_rank: Vec<usize> = group.clone();
-        by_rank.sort_by_key(|&index| {
-            (
-                diagnostic_rank(&diagnostics[index]),
-                std::cmp::Reverse(diagnostics[index].end),
-                index,
-            )
-        });
-        for &index in &by_rank {
-            let member = &diagnostics[index];
-            // A bare capitalisation or punctuation hint on a word flagged as
-            // misspelled is never a valid fix.
-            if has_substantive
-                && !matches!(
-                    member.category,
-                    Category::Spelling | Category::Grammar
-                )
-            {
-                continue;
-            }
-            if replacement.is_none() {
-                replacement = auto_replacement(member, &flagged);
-            }
-            for option in suggestion_options(member) {
-                if !suggestions.iter().any(|existing| {
-                    existing.replacement == option.replacement && existing.label == option.label
-                }) {
-                    suggestions.push(option);
-                }
-            }
-        }
-
-        let needs_review = replacement.is_none();
-        corrections.push(lint_correction(
-            id,
-            diagnostic,
-            flagged,
-            replacement.unwrap_or_default(),
-            needs_review_message(diagnostic),
-            suggestions,
-            needs_review,
-        ));
-    }
-
-    corrections.sort_by(|a, b| {
-        a.orig_start
-            .cmp(&b.orig_start)
-            .then_with(|| a.orig_end.cmp(&b.orig_end))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    style_advice.sort_by(|a, b| {
-        a.orig_start
-            .cmp(&b.orig_start)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    (corrections, style_advice)
-}
-
-fn utf16_slice(text: &str, start: usize, end: usize) -> String {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let start = start.min(units.len());
-    let end = end.clamp(start, units.len());
-    String::from_utf16(&units[start..end]).unwrap_or_default()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TokenKind {
     Word,
@@ -431,7 +153,7 @@ struct Token<'a> {
 /// Keep category/severity policy in this one place. Diagnostic categories win
 /// when a hunk overlaps a linter diagnostic; otherwise simple hunk heuristics
 /// apply. Severity is Low/Medium by category, with High reserved for linter
-/// errors and word-changing hunks in Comprehensive mode.
+/// errors.
 fn base_severity_for(category: Category) -> CorrectionSeverity {
     match category {
         Category::Spelling | Category::Grammar => CorrectionSeverity::Medium,
@@ -441,13 +163,8 @@ fn base_severity_for(category: Category) -> CorrectionSeverity {
     }
 }
 
-fn severity_for(
-    category: Category,
-    flagged_high: bool,
-    level: CorrectionLevel,
-    changes_word: bool,
-) -> CorrectionSeverity {
-    if flagged_high || (level == CorrectionLevel::Comprehensive && changes_word) {
+fn severity_for(category: Category, flagged_high: bool) -> CorrectionSeverity {
+    if flagged_high {
         CorrectionSeverity::High
     } else {
         base_severity_for(category)
@@ -996,7 +713,6 @@ pub fn diff_corrections(
     original: &str,
     corrected: &str,
     diagnostics: &[Diagnostic],
-    level: CorrectionLevel,
 ) -> DiffResult {
     let old_tokens = tokenize(original);
     let new_tokens = tokenize(corrected);
@@ -1041,8 +757,7 @@ pub fn diff_corrections(
         let flagged_high = overlap
             .iter()
             .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error);
-        let changes_word = contains_word(&orig) || contains_word(&replacement);
-        let severity = severity_for(category, flagged_high, level, changes_word);
+        let severity = severity_for(category, flagged_high);
 
         added_words += count_words(&replacement);
         removed_words += count_words(&orig);
@@ -1056,8 +771,6 @@ pub fn diff_corrections(
             category,
             severity,
             explanation: None,
-            suggestions: Vec::new(),
-            needs_review: false,
             optional: false,
             warnings: Vec::new(),
         });
@@ -1095,14 +808,9 @@ pub fn resolve_output(
             .unwrap_or(CorrectionState::Pending);
         match state {
             CorrectionState::Rejected => output.push_str(&original[start..end]),
-            CorrectionState::Pending | CorrectionState::Accepted
-                if !correction.needs_review =>
-            {
+            CorrectionState::Pending | CorrectionState::Accepted => {
                 output.push_str(&correction.replacement);
             }
-            // Needs-review cards carry no replacement; accepting or leaving
-            // them pending must never change the text.
-            _ => output.push_str(&original[start..end]),
         }
         cursor = end;
     }
@@ -1134,7 +842,7 @@ fn verification_signature(diagnostic: &Diagnostic) -> (DiagnosticSource, Categor
     )
 }
 
-/// Stage E (Best mode): re-lint the corrected text and attach warnings to the
+/// Re-lint the corrected text and attach warnings to the
 /// correction whose replacement introduced each new diagnostic.
 ///
 /// Diagnostics already present in the original are ignored, including when the
@@ -1214,7 +922,6 @@ pub fn attach_verification_warnings(
 mod tests {
     use super::*;
     use crate::lint::{DiagnosticSource, DiagnosticSuggestion};
-    use crate::presets::Preset;
 
     fn diagnostic(start: usize, end: usize, category: Category) -> Diagnostic {
         Diagnostic {
@@ -1340,7 +1047,7 @@ mod tests {
     fn typography_only_changes_are_ignored_and_keep_original_glyphs() {
         let original = "It’s “fine” — really, isn’t it?";
         let corrected = "It's \"fine\" - really, isn't it?";
-        let result = diff_corrections(original, corrected, &[], CorrectionLevel::Standard);
+        let result = diff_corrections(original, corrected, &[]);
         assert!(result.corrections.is_empty(), "{:?}", result.corrections);
         assert_eq!(resolve_output(original, &result.corrections, &[]), original);
     }
@@ -1349,7 +1056,7 @@ mod tests {
     fn line_ending_only_changes_are_ignored() {
         let original = "Line one\r\nLine two\rLine three\n";
         let corrected = "Line one\nLine two\nLine three\n";
-        let result = diff_corrections(original, corrected, &[], CorrectionLevel::Standard);
+        let result = diff_corrections(original, corrected, &[]);
         assert!(result.corrections.is_empty(), "{:?}", result.corrections);
         assert_eq!(resolve_output(original, &result.corrections, &[]), original);
     }
@@ -1358,7 +1065,7 @@ mod tests {
     fn typography_equal_tokens_keep_original_glyphs_around_a_real_change() {
         let original = "It’s teh “best” — really";
         let corrected = "It's the \"best\" - really";
-        let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
+        let result = diff_corrections(original, corrected, &[]);
         assert_eq!(result.corrections.len(), 1, "{:?}", result.corrections);
         let correction = &result.corrections[0];
         assert_eq!(correction.orig, "teh");
@@ -1377,7 +1084,7 @@ mod tests {
     fn regression_typography_flattening_preserves_original_outside_real_change() {
         let original = "It’s “fine” — really, isn’t it? The edit’s here — done.";
         let corrected = "It's \"fine\" - really, isn't it? The edit is here - done.";
-        let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
+        let result = diff_corrections(original, corrected, &[]);
         assert_eq!(result.corrections.len(), 1, "{:?}", result.corrections);
         let correction = &result.corrections[0];
         assert_eq!(correction.orig, "edit’s");
@@ -1405,7 +1112,7 @@ mod tests {
     fn inserted_straight_quotes_follow_curly_document_typography() {
         let original = "It’s “okay”: teh.";
         let corrected = "It's \"okay\": \"the\".";
-        let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
+        let result = diff_corrections(original, corrected, &[]);
         assert_eq!(result.corrections.len(), 1, "{:?}", result.corrections);
         let correction = &result.corrections[0];
         assert_eq!(correction.orig, "teh.");
@@ -1422,7 +1129,7 @@ mod tests {
     fn corrections_have_utf16_offsets_in_the_original() {
         let original = "😀 I’d even now not be considered a person — really.";
         let corrected = "😀 I wouldn’t even now be considered a person - really.";
-        let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
+        let result = diff_corrections(original, corrected, &[]);
         assert!(!result.corrections.is_empty());
         for correction in &result.corrections {
             assert_eq!(
@@ -1446,7 +1153,6 @@ mod tests {
             "laptpop anyways",
             "laptop anyway",
             &[],
-            CorrectionLevel::Standard,
         );
         assert_eq!(result.corrections.len(), 2, "{:?}", result.corrections);
         assert_eq!(result.corrections[0].orig, "laptpop");
@@ -1478,7 +1184,6 @@ mod tests {
             "ryzen asi",
             "Ryzen AI",
             &diagnostics,
-            CorrectionLevel::Standard,
         );
         assert_eq!(result.corrections.len(), 1, "{:?}", result.corrections);
         let correction = &result.corrections[0];
@@ -1487,7 +1192,7 @@ mod tests {
         assert_eq!((correction.orig_start, correction.orig_end), (0, 9));
         assert_eq!(correction.category, Category::Spelling);
 
-        let split = diff_corrections("ryzen asi", "Ryzen AI", &[], CorrectionLevel::Standard);
+        let split = diff_corrections("ryzen asi", "Ryzen AI", &[]);
         assert_eq!(split.corrections.len(), 2, "{:?}", split.corrections);
         assert_eq!(split.corrections[0].orig, "ryzen");
         assert_eq!(split.corrections[0].replacement, "Ryzen");
@@ -1502,7 +1207,6 @@ mod tests {
             "ryzen asi",
             "Ryzen AI",
             &separate_diagnostics,
-            CorrectionLevel::Standard,
         );
         assert_eq!(separate.corrections.len(), 2, "{:?}", separate.corrections);
     }
@@ -1511,7 +1215,7 @@ mod tests {
     fn hunks_separated_by_an_unchanged_word_stay_separate() {
         let original = "one two three";
         let corrected = "uno two tres";
-        let result = diff_corrections(original, corrected, &[], CorrectionLevel::Standard);
+        let result = diff_corrections(original, corrected, &[]);
         assert_eq!(result.corrections.len(), 2, "{:?}", result.corrections);
         assert_eq!(result.corrections[0].orig, "one");
         assert_eq!(result.corrections[0].replacement, "uno");
@@ -1525,7 +1229,7 @@ mod tests {
     fn insertions_and_deletions_roundtrip() {
         let original = "Hello brave world.";
         let corrected = "Hello world.";
-        let deletion = diff_corrections(original, corrected, &[], CorrectionLevel::Standard);
+        let deletion = diff_corrections(original, corrected, &[]);
         assert_eq!(
             resolve_output(
                 original,
@@ -1542,7 +1246,7 @@ mod tests {
                 .all(|c| c.replacement.is_empty())
         );
 
-        let insertion = diff_corrections(corrected, original, &[], CorrectionLevel::Standard);
+        let insertion = diff_corrections(corrected, original, &[]);
         assert_eq!(
             resolve_output(
                 corrected,
@@ -1562,7 +1266,7 @@ mod tests {
         let original = "This is teh best, really";
         let corrected = "This is the best; really";
         let diagnostics = vec![diagnostic(8, 11, Category::Spelling)];
-        let result = diff_corrections(original, corrected, &diagnostics, CorrectionLevel::Standard);
+        let result = diff_corrections(original, corrected, &diagnostics);
         assert_eq!(result.corrections.len(), 2, "{:?}", result.corrections);
         assert_eq!(result.corrections[0].category, Category::Spelling);
         assert_eq!(result.corrections[0].severity, CorrectionSeverity::Medium);
@@ -1570,7 +1274,7 @@ mod tests {
         assert_eq!(result.corrections[1].severity, CorrectionSeverity::Low);
 
         let capitalization =
-            diff_corrections("hello world", "Hello world", &[], CorrectionLevel::Standard);
+            diff_corrections("hello world", "Hello world", &[]);
         assert_eq!(capitalization.corrections.len(), 1);
         assert_eq!(
             capitalization.corrections[0].category,
@@ -1585,7 +1289,6 @@ mod tests {
             "hello world",
             "Hello world",
             &[diagnostic(0, 5, Category::Punctuation)],
-            CorrectionLevel::Standard,
         );
         assert_eq!(capitalised_overlap.corrections.len(), 1);
         assert_eq!(
@@ -1597,7 +1300,6 @@ mod tests {
             "This is very good",
             "This is good",
             &[],
-            CorrectionLevel::Standard,
         );
         assert_eq!(style.corrections.len(), 1);
         assert_eq!(style.corrections[0].category, Category::Style);
@@ -1605,36 +1307,10 @@ mod tests {
 
         let mut flagged = diagnostic(0, 4, Category::Style);
         flagged.severity = DiagnosticSeverity::Error;
-        let high = diff_corrections("Good text", "Bad text", &[flagged], CorrectionLevel::Light);
+        let high = diff_corrections("Good text", "Bad text", &[flagged]);
         assert_eq!(high.corrections[0].category, Category::Style);
         assert_eq!(high.corrections[0].severity, CorrectionSeverity::High);
 
-        let comprehensive = diff_corrections(
-            "This is good",
-            "This is fine",
-            &[],
-            CorrectionLevel::Comprehensive,
-        );
-        assert_eq!(
-            comprehensive.corrections[0].severity,
-            CorrectionSeverity::High
-        );
-
-        let comprehensive_punct = diff_corrections(
-            "This is good,",
-            "This is good;",
-            &[],
-            CorrectionLevel::Comprehensive,
-        );
-        assert_eq!(comprehensive_punct.corrections.len(), 1);
-        assert_eq!(
-            comprehensive_punct.corrections[0].category,
-            Category::Punctuation
-        );
-        assert_eq!(
-            comprehensive_punct.corrections[0].severity,
-            CorrectionSeverity::Low
-        );
     }
 
     const FIXTURES: &[(&str, &str, &str)] = &[
@@ -1656,9 +1332,18 @@ mod tests {
     ];
 
     #[test]
+    fn fixture_counts_match_the_light_rules() {
+        let (_, original, corrected) = FIXTURES[2];
+        let result = diff_corrections(original, corrected, &[]);
+        assert_eq!(result.corrections.len(), 4, "{:?}", result.corrections);
+        assert_eq!(result.added_words, 2);
+        assert_eq!(result.removed_words, 2);
+    }
+
+    #[test]
     fn fixture_corrections_have_original_offsets_and_reject_cleanly() {
         for (name, original, corrected) in FIXTURES {
-            let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
+            let result = diff_corrections(original, corrected, &[]);
             assert!(
                 !result.corrections.is_empty(),
                 "{name} should have corrections"
@@ -1684,7 +1369,7 @@ mod tests {
     #[test]
     fn fixture_sample3_matches_the_acceptance_examples() {
         let (_, original, corrected) = FIXTURES[2];
-        let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
+        let result = diff_corrections(original, corrected, &[]);
         assert!(
             result
                 .corrections
@@ -1764,7 +1449,7 @@ mod tests {
     #[test]
     fn property_every_state_combination_is_valid_text() {
         for (name, original, corrected) in FIXTURES {
-            let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
+            let result = diff_corrections(original, corrected, &[]);
             let count = result.corrections.len();
             if count <= EXHAUSTIVE_HUNK_LIMIT {
                 let combinations = 3usize.pow(count as u32);
@@ -1804,7 +1489,7 @@ mod tests {
 
         let original = "a b c d e";
         let corrected = "x y c z e";
-        let result = diff_corrections(original, corrected, &[], CorrectionLevel::Standard);
+        let result = diff_corrections(original, corrected, &[]);
         let count = result.corrections.len();
         let combinations = 3usize.pow(count as u32);
         for code in 0..combinations {
@@ -1830,7 +1515,7 @@ mod tests {
     #[test]
     fn property_all_rejected_equals_original_byte_for_byte() {
         for (name, original, corrected) in FIXTURES {
-            let result = diff_corrections(original, corrected, &[], CorrectionLevel::Light);
+            let result = diff_corrections(original, corrected, &[]);
             assert_accept_all(name, original, corrected, &result.corrections);
             let rejected = resolve_output(
                 original,
@@ -1843,7 +1528,7 @@ mod tests {
 
     #[test]
     fn pending_is_the_default_state() {
-        let result = diff_corrections("teh cat", "the cat", &[], CorrectionLevel::Standard);
+        let result = diff_corrections("teh cat", "the cat", &[]);
         assert_eq!(result.corrections.len(), 1);
         let pending = resolve_output("teh cat", &result.corrections, &[]);
         let accepted = resolve_output(
@@ -1853,58 +1538,6 @@ mod tests {
         );
         assert_eq!(pending, accepted);
         assert_eq!(pending, "the cat");
-    }
-
-    #[test]
-    fn default_preset_level_is_used_for_fixture_counts() {
-        let preset = Preset::default();
-        let (_, original, corrected) = FIXTURES[2];
-        let result = diff_corrections(original, corrected, &[], preset.correction_level);
-        assert_eq!(result.corrections.len(), 4, "{:?}", result.corrections);
-        assert_eq!(result.added_words, 2);
-        assert_eq!(result.removed_words, 2);
-    }
-
-    #[test]
-    fn correction_levels_behave_on_the_fixtures() {
-        for (name, original, corrected) in FIXTURES {
-            for level in [
-                CorrectionLevel::Light,
-                CorrectionLevel::Standard,
-                CorrectionLevel::Comprehensive,
-            ] {
-                let result = diff_corrections(original, corrected, &[], level);
-                assert_accept_all(name, original, corrected, &result.corrections);
-                let rejected = resolve_output(
-                    original,
-                    &result.corrections,
-                    &states(result.corrections.len(), CorrectionState::Rejected),
-                );
-                assert_eq!(rejected.as_bytes(), original.as_bytes(), "{name} {level:?}");
-                if level != CorrectionLevel::Comprehensive {
-                    assert!(
-                        result
-                            .corrections
-                            .iter()
-                            .all(|c| c.severity != CorrectionSeverity::High),
-                        "{name} {level:?}: {:?}",
-                        result.corrections
-                    );
-                }
-            }
-        }
-
-        let (_, original, corrected) = FIXTURES[2];
-        let comprehensive =
-            diff_corrections(original, corrected, &[], CorrectionLevel::Comprehensive);
-        assert!(
-            comprehensive
-                .corrections
-                .iter()
-                .any(|c| c.severity == CorrectionSeverity::High),
-            "{:?}",
-            comprehensive.corrections
-        );
     }
 
     fn lint_diagnostic(
@@ -1932,195 +1565,6 @@ mod tests {
             severity,
             rule: None,
         }
-    }
-
-    /// A typo-filled paragraph with deterministic diagnostics: a Harper typo,
-    /// a Harper capitalisation fix, a Vale grammar fix, a Vale style suggestion
-    /// and an unsuggested Vale diagnostic.
-    const TYPO_PARAGRAPH: &str =
-        "This paragraph has several typos and a misspelled word that need review.";
-
-    fn typo_diagnostics() -> Vec<Diagnostic> {
-        // "paragraph has several typos" — Harper flags the misspelling.
-        let typo_start = TYPO_PARAGRAPH.find("typo").unwrap();
-        let mut diagnostics = vec![lint_diagnostic(
-            DiagnosticSource::Harper,
-            typo_start,
-            typo_start + 4,
-            Category::Spelling,
-            "Did you mean \"typos\"?",
-            DiagnosticSeverity::Warning,
-            &[("typos", "typos")],
-        )];
-        // "capitalisation" — Vale flags and offers a fix.
-        let capitalisation = lint_diagnostic(
-            DiagnosticSource::Vale,
-            17,
-            24,
-            Category::Punctuation,
-            "Capitalize the heading.",
-            DiagnosticSeverity::Error,
-            &[("Capitalisation", "Capitalisation")],
-        );
-        diagnostics.push(capitalisation);
-        // A Vale style suggestion and an unsuggested diagnostic.
-        diagnostics.push(lint_diagnostic(
-            DiagnosticSource::Vale,
-            25,
-            30,
-            Category::Style,
-            "Weak word.",
-            DiagnosticSeverity::Suggestion,
-            &[("replace", "substitute")],
-        ));
-        diagnostics.push(lint_diagnostic(
-            DiagnosticSource::Vale,
-            31,
-            36,
-            Category::Grammar,
-            "Review this phrase.",
-            DiagnosticSeverity::Warning,
-            &[],
-        ));
-        diagnostics.sort_by_key(|diagnostic| (diagnostic.start, diagnostic.end));
-        diagnostics
-    }
-
-    fn as_correction(correction: LintCorrection) -> Correction {
-        Correction {
-            id: correction.id,
-            orig_start: correction.orig_start,
-            orig_end: correction.orig_end,
-            orig: correction.orig,
-            replacement: correction.replacement,
-            category: correction.category,
-            severity: correction.severity,
-            explanation: Some(correction.explanation),
-            suggestions: correction.suggestions,
-            needs_review: correction.needs_review,
-            optional: false,
-            warnings: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn build_lint_corrections_auto_applies_and_lists_everything() {
-        let (corrections, style_advice) = build_lint_corrections(TYPO_PARAGRAPH, &typo_diagnostics());
-        assert_eq!(corrections.len(), 3, "{corrections:?}");
-        assert_eq!(style_advice.len(), 1, "{style_advice:?}");
-        // Auto-applied: the Harper typo fix (spelling) and Vale capitalisation
-        // fix; both carry their top suggestion.
-        let applyable: Vec<_> = corrections
-            .iter()
-            .filter(|c| !c.needs_review)
-            .collect();
-        assert_eq!(applyable.len(), 2, "{corrections:?}");
-        assert!(applyable.iter().all(|c| !c.suggestions.is_empty()));
-        assert!(applyable.iter().all(|c| c.replacement == c.suggestions[0].replacement));
-        // Listed as needs review: the unsuggested Vale diagnostic.
-        let review: Vec<_> = corrections.iter().filter(|c| c.needs_review).collect();
-        assert_eq!(review.len(), 1, "{corrections:?}");
-        assert_eq!(review[0].replacement, "");
-        // Style advice is returned separately and never auto-applied.
-        assert_eq!(style_advice[0].category, Category::Style);
-        assert!(style_advice[0].needs_review);
-        assert_eq!(style_advice[0].replacement, "");
-        // Disjoint spans in document order.
-        for pair in corrections.windows(2) {
-            assert!(pair[0].orig_end <= pair[1].orig_start, "{corrections:?}");
-        }
-        for correction in corrections.iter().chain(style_advice.iter()) {
-            assert!(correction.orig_start <= correction.orig_end);
-        }
-    }
-
-    #[test]
-    fn build_lint_corrections_harper_wins_overlapping_fixes() {
-        // Two diagnostics on the same span: Harper first, Vale second.
-        let diagnostics = vec![
-            lint_diagnostic(
-                DiagnosticSource::Harper,
-                0,
-                4,
-                Category::Spelling,
-                "Spelling.",
-                DiagnosticSeverity::Warning,
-                &[("word", "word")],
-            ),
-            lint_diagnostic(
-                DiagnosticSource::Vale,
-                0,
-                4,
-                Category::Grammar,
-                "Grammar.",
-                DiagnosticSeverity::Warning,
-                &[("phrase", "phrase")],
-            ),
-        ];
-        let (corrections, style_advice) = build_lint_corrections("word more", &diagnostics);
-        assert_eq!(corrections.len(), 1, "{corrections:?}");
-        assert_eq!(corrections[0].replacement, "word");
-        assert!(style_advice.is_empty());
-    }
-
-    #[test]
-    fn build_lint_corrections_harper_wins_even_when_vale_starts_first() {
-        // Vale's span starts earlier and arrives first, but Harper overlaps it.
-        let diagnostics = vec![
-            lint_diagnostic(
-                DiagnosticSource::Vale,
-                0,
-                5,
-                Category::Grammar,
-                "Grammar.",
-                DiagnosticSeverity::Warning,
-                &[("VALE", "VALE")],
-            ),
-            lint_diagnostic(
-                DiagnosticSource::Harper,
-                3,
-                7,
-                Category::Grammar,
-                "Grammar.",
-                DiagnosticSeverity::Warning,
-                &[("HARPER", "HARPER")],
-            ),
-        ];
-        let (corrections, _) = build_lint_corrections("word more", &diagnostics);
-        assert_eq!(corrections.len(), 1, "{corrections:?}");
-        assert_eq!(corrections[0].replacement, "HARPER");
-        assert_eq!((corrections[0].orig_start, corrections[0].orig_end), (3, 7));
-    }
-
-    #[test]
-    fn build_lint_corrections_style_does_not_block_fixes() {
-        // A wide style span overlaps a concrete fix from the same linter and
-        // starts earlier, but style advice must not suppress the fix.
-        let diagnostics = vec![
-            lint_diagnostic(
-                DiagnosticSource::Vale,
-                0,
-                8,
-                Category::Style,
-                "Wordy.",
-                DiagnosticSeverity::Suggestion,
-                &[("shorten", "short")],
-            ),
-            lint_diagnostic(
-                DiagnosticSource::Vale,
-                0,
-                3,
-                Category::Grammar,
-                "Grammar.",
-                DiagnosticSeverity::Warning,
-                &[("THE", "THE")],
-            ),
-        ];
-        let (corrections, style_advice) = build_lint_corrections("teh word", &diagnostics);
-        assert_eq!(corrections.len(), 1, "{corrections:?}");
-        assert_eq!(corrections[0].replacement, "THE");
-        assert_eq!(style_advice.len(), 1);
-        assert_eq!(style_advice[0].category, Category::Style);
     }
 
     #[test]
@@ -2156,7 +1600,7 @@ mod tests {
                 &[("sentence", "sentence")],
             ),
         ];
-        let result = diff_corrections(original, corrected, &diagnostics, CorrectionLevel::Light);
+        let result = diff_corrections(original, corrected, &diagnostics);
         let first = result
             .corrections
             .iter()
@@ -2166,70 +1610,6 @@ mod tests {
         assert_eq!(first.category, Category::Spelling);
         assert_eq!(first.severity, CorrectionSeverity::Medium);
         assert_accept_all("first-word-spelling", original, corrected, &result.corrections);
-    }
-
-    #[test]
-    fn basic_mode_does_not_auto_apply_a_bare_capitalisation_of_a_non_word() {
-        let original = "tiths is a typo-ridden sentcince with many errors. Also, did you know tht i have a laptop with a ryzen ai 9 hx 370 chip. it's decently cpool, and thats how this rproofreading software is working!!!!!! Wowee, what'a thing.";
-        let diagnostics = crate::lint::harper::lint(original, crate::presets::Language::EnGb);
-        let (lint_corrections, _) = build_lint_corrections(original, &diagnostics);
-        let tiths = lint_corrections
-            .iter()
-            .find(|correction| correction.orig == "tiths")
-            .expect("expected a Basic-mode card for 'tiths'");
-        assert_eq!(tiths.category, Category::Spelling);
-        assert!(tiths.needs_review, "{tiths:?}");
-        assert_eq!(tiths.replacement, "", "must not auto-apply 'Tiths'");
-
-        let corrections: Vec<Correction> = lint_corrections
-            .into_iter()
-            .map(as_correction)
-            .collect();
-        let rejected = resolve_output(
-            original,
-            &corrections,
-            &states(corrections.len(), CorrectionState::Rejected),
-        );
-        assert_eq!(rejected.as_bytes(), original.as_bytes());
-    }
-
-    #[test]
-    fn overlapping_lint_cards_merge_suggestions_and_keep_substantive_category() {
-        let original = "tiths is a sentence.";
-        let diagnostics = vec![
-            lint_diagnostic(
-                DiagnosticSource::Harper,
-                0,
-                5,
-                Category::Capitalisation,
-                "Start with a capital letter",
-                DiagnosticSeverity::Suggestion,
-                &[("Tiths", "Tiths")],
-            ),
-            lint_diagnostic(
-                DiagnosticSource::Harper,
-                0,
-                5,
-                Category::Spelling,
-                "Not a recognised word",
-                DiagnosticSeverity::Warning,
-                &[("This", "This"), ("These", "These")],
-            ),
-        ];
-        let (corrections, _) = build_lint_corrections(original, &diagnostics);
-        assert_eq!(corrections.len(), 1, "{corrections:?}");
-        assert_eq!(corrections[0].category, Category::Spelling);
-        assert_eq!(corrections[0].replacement, "");
-        assert!(corrections[0].needs_review);
-        assert_eq!(
-            corrections[0]
-                .suggestions
-                .iter()
-                .map(|option| option.replacement.as_str())
-                .collect::<Vec<_>>(),
-            vec!["This", "These"],
-            "bare capitalisation of a misspelled word is never offered"
-        );
     }
 
     #[test]
@@ -2260,7 +1640,6 @@ mod tests {
             original,
             corrected,
             &original_diagnostics,
-            CorrectionLevel::Light,
         );
         // Harness check: both corrections are for the two changed words.
         assert_eq!(result.corrections.len(), 2, "{:?}", result.corrections);
@@ -2332,7 +1711,6 @@ mod tests {
             original,
             corrected,
             &original_diagnostics,
-            CorrectionLevel::Light,
         );
         attach_verification_warnings(
             original,
@@ -2345,117 +1723,6 @@ mod tests {
             result.corrections.iter().all(|c| c.warnings.is_empty()),
             "{:?}",
             result.corrections
-        );
-    }
-
-    #[test]
-    fn build_lint_corrections_doubtful_spelling_is_listed_not_applied() {
-        // A spelling suggestion far from the flagged word (edit distance > 3).
-        let diagnostics = vec![lint_diagnostic(
-            DiagnosticSource::Harper,
-            0,
-            4,
-            Category::Spelling,
-            "Spelling.",
-            DiagnosticSeverity::Warning,
-            &[("completely-different-word", "completely-different-word")],
-        )];
-        let (corrections, style_advice) = build_lint_corrections("word more", &diagnostics);
-        assert!(style_advice.is_empty());
-        assert_eq!(corrections.len(), 1);
-        assert!(corrections[0].needs_review);
-        assert_eq!(corrections[0].replacement, "");
-        // Its suggestions are still offered so the card can pick one.
-        assert_eq!(
-            corrections[0].suggestions[0].replacement,
-            "completely-different-word"
-        );
-    }
-
-    #[test]
-    fn all_rejected_lint_corrections_equal_the_original() {
-        let (lint_corrections, _) = build_lint_corrections(TYPO_PARAGRAPH, &typo_diagnostics());
-        let corrections: Vec<Correction> = lint_corrections
-            .into_iter()
-            .map(as_correction)
-            .collect();
-        let rejected = resolve_output(
-            TYPO_PARAGRAPH,
-            &corrections,
-            &states(corrections.len(), CorrectionState::Rejected),
-        );
-        assert_eq!(rejected.as_bytes(), TYPO_PARAGRAPH.as_bytes());
-    }
-
-    #[test]
-    fn needs_review_corrections_keep_original_text_in_every_state() {
-        let (lint_corrections, _) = build_lint_corrections(
-            "teh word",
-            &[lint_diagnostic(
-                DiagnosticSource::Harper,
-                0,
-                3,
-                Category::Spelling,
-                "Spelling.",
-                DiagnosticSeverity::Warning,
-                &[],
-            )],
-        );
-        let corrections: Vec<Correction> = lint_corrections
-            .into_iter()
-            .map(as_correction)
-            .collect();
-        assert_eq!(corrections.len(), 1);
-        assert!(corrections[0].needs_review);
-        for state in [CorrectionState::Pending, CorrectionState::Accepted] {
-            let output = resolve_output("teh word", &corrections, &[state]);
-            assert_eq!(output.as_bytes(), b"teh word", "{state:?}");
-        }
-    }
-
-    #[test]
-    fn needs_review_cards_keep_no_suggestions_and_show_the_message() {
-        let (corrections, style_advice) = build_lint_corrections(
-            "teh word",
-            &[lint_diagnostic(
-                DiagnosticSource::Harper,
-                0,
-                3,
-                Category::Spelling,
-                "Spelling.",
-                DiagnosticSeverity::Warning,
-                &[],
-            )],
-        );
-        assert!(style_advice.is_empty());
-        assert_eq!(corrections.len(), 1);
-        assert!(corrections[0].needs_review);
-        assert_eq!(corrections[0].orig, "teh");
-        assert_eq!(corrections[0].explanation, "Spelling.");
-        assert!(corrections[0].suggestions.is_empty());
-    }
-
-    #[test]
-    fn empty_message_falls_back_to_needs_review_text() {
-        // Style diagnostics go to `style_advice`; an empty message falls back
-        // to the needs-review text there.
-        let (corrections, style_advice) = build_lint_corrections(
-            "teh word",
-            &[lint_diagnostic(
-                DiagnosticSource::Harper,
-                0,
-                3,
-                Category::Style,
-                "",
-                DiagnosticSeverity::Suggestion,
-                &[("the", "the")],
-            )],
-        );
-        assert!(corrections.is_empty());
-        assert_eq!(style_advice.len(), 1);
-        assert_eq!(
-            style_advice[0].explanation,
-            "The linter flagged this; no suggestion was offered."
         );
     }
 

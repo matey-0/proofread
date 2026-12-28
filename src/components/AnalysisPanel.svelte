@@ -28,10 +28,9 @@
       ).length ?? 0),
   );
 
-  // Badges summarise what each tab holds: corrections to review, available
-  // style cards (voice consistency plus the on-demand tone analysis),
-  // Medium/High repeated items after any LLM review and the four primary
-  // statistics cards.
+  // Badges summarise what each tab holds: corrections to review, style
+  // cards (voice consistency plus any finished tone analysis), Medium/High
+  // repeated items after any LLM review and the four primary statistics cards.
   const tabs = $derived<TabInfo[]>([
     {
       id: "corrections",
@@ -43,9 +42,7 @@
       id: "style",
       label: "Style",
       count:
-        (app.analysis ? 1 : 0) +
-        (app.styleState.status === "done" ? 1 : 0) +
-        app.styleAdvice.length,
+        (app.analysis ? 1 : 0) + (app.styleState.status === "done" ? 1 : 0),
       title: "Style",
     },
     {

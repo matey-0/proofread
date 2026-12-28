@@ -2,13 +2,6 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { formatSummary } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
-  import type { Mode } from "$lib/types";
-
-  const modes: { value: Mode; label: string; shortcut: string }[] = [
-    { value: "basic", label: "Basic", shortcut: "Alt+1" },
-    { value: "standard", label: "Standard", shortcut: "Alt+2" },
-    { value: "best", label: "Best", shortcut: "Alt+3" },
-  ];
 
   const summary = $derived(
     formatSummary(
@@ -31,25 +24,6 @@
 
 <header class="pane-header right-header" data-tauri-drag-region>
   <div class="header-row" data-tauri-drag-region>
-    <div
-      class="mode-selector"
-      role="group"
-      aria-label="Mode"
-      data-tauri-drag-region
-    >
-      {#each modes as mode (mode.value)}
-        <button
-          type="button"
-          class={app.settings?.activeMode === mode.value ? "mode active" : "mode"}
-          aria-pressed={app.settings?.activeMode === mode.value}
-          title={`${mode.label} (${mode.shortcut})`}
-          onclick={() => app.setMode(mode.value)}
-        >
-          {mode.label}
-        </button>
-      {/each}
-    </div>
-
     <div class="header-actions" data-tauri-drag-region>
       <button
         type="button"
@@ -159,37 +133,6 @@
     height: 18px;
     margin: 0 4px;
     background: var(--border);
-  }
-
-  .mode-selector {
-    display: inline-flex;
-    padding: 2px;
-    border-radius: 7px;
-    background: var(--bg-raised);
-    border: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-
-  .mode {
-    height: 26px;
-    padding: 0 12px;
-    border: none;
-    border-radius: 5px;
-    background: transparent;
-    color: var(--text-muted);
-    font: inherit;
-    font-size: 13px;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .mode:hover {
-    color: var(--text);
-  }
-
-  .mode.active {
-    background: var(--selection);
-    color: var(--text);
   }
 
   .icon-button {

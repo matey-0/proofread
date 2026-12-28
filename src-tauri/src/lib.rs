@@ -4,7 +4,6 @@ pub mod diff;
 pub mod lint;
 pub mod llm;
 pub mod offsets;
-pub mod presets;
 pub mod settings;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -18,12 +17,6 @@ pub fn run() {
             commands::load_config,
             commands::load_settings,
             commands::save_settings,
-            commands::load_preset,
-            commands::save_preset,
-            commands::save_preset_as,
-            commands::rename_preset,
-            commands::delete_preset,
-            commands::list_presets,
             commands::lint,
             commands::list_models,
             commands::test_decision_model,
@@ -35,7 +28,6 @@ pub fn run() {
             commands::run_explanation,
             commands::start_proofread,
             commands::stop_proofread,
-            commands::basic_proofread,
             commands::write_export_file,
         ])
         .run(tauri::generate_context!())

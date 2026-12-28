@@ -49,8 +49,6 @@ const corrections: Correction[] = [
     category: "spelling",
     severity: "medium",
     explanation: null,
-    suggestions: [],
-    needsReview: false,
     optional: false,
     warnings: [],
   },
@@ -63,8 +61,6 @@ const corrections: Correction[] = [
     category: "style",
     severity: "low",
     explanation: null,
-    suggestions: [],
-    needsReview: false,
     optional: false,
     warnings: [],
   },
@@ -128,20 +124,6 @@ function doneDerived(sourceText: string): DerivedState {
       error: null,
       key: "style-key",
     },
-    styleAdvice: [
-      {
-        id: "s1",
-        origStart: 0,
-        origEnd: 3,
-        orig: "teh",
-        replacement: "the",
-        category: "spelling",
-        severity: "medium",
-        explanation: "Typo.",
-        needsReview: false,
-        suggestions: [{ label: "the", replacement: "the" }],
-      },
-    ],
     readabilityState: {
       status: "done",
       data: { level: "high", score: 55 },
@@ -201,7 +183,6 @@ test("emptyDerivedState clears the output, corrections, analysis and highlights"
   assert.equal(empty.originalStats, null);
   assert.equal(empty.analysisError, null);
   assert.equal(empty.selectedRepetition, null);
-  assert.deepEqual(empty.styleAdvice, []);
   assert.equal(empty.styleState.status, "idle");
   assert.equal(empty.readabilityState.status, "idle");
   assert.equal(empty.repetitionState.status, "idle");
@@ -246,7 +227,6 @@ test("emptying and restoring returns the finished results in full", () => {
   assert.equal(cleared.output.corrections.length, 0);
   assert.equal(cleared.analysis, null);
   assert.equal(cleared.selectedRepetition, null);
-  assert.equal(cleared.styleAdvice.length, 0);
   assert.equal(cleared.lastProofreadText, null);
 
   // Undo brings the proofread text back exactly, so the snapshot is restored.
@@ -269,7 +249,6 @@ test("emptying and restoring returns the finished results in full", () => {
   });
   assert.equal(state.output.firstTokenMs, 120);
   assert.equal(state.output.totalMs, 940);
-  assert.deepEqual(state.styleAdvice, original.styleAdvice);
   assert.equal(state.styleState.status, "done");
   assert.equal(state.readabilityState.status, "done");
   assert.equal(state.repetitionState.status, "done");

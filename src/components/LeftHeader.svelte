@@ -1,46 +1,22 @@
 <script lang="ts">
   import { app } from "$lib/stores/app.svelte";
-  import type { Language } from "$lib/types";
-  import PresetPopover from "./PresetPopover.svelte";
+  import OptionsPopover from "./OptionsPopover.svelte";
 
-  const languages: { value: Language; label: string }[] = [
-    { value: "en-GB", label: "English (UK)" },
-    { value: "en-US", label: "English (US)" },
-    { value: "en-CA", label: "English (Canada)" },
-    { value: "en-AU", label: "English (Australia)" },
-  ];
-
-  let presetAnchor = $state<HTMLDivElement | undefined>();
+  let optionsAnchor = $state<HTMLDivElement | undefined>();
   let clearArmed = $state(false);
   let clearTimer: ReturnType<typeof setTimeout> | undefined;
 
   const proofreadDisabled = $derived(
-    app.inputText.trim().length === 0 || !app.settings || !app.preset,
+    app.inputText.trim().length === 0 || !app.settings,
   );
-  const presetLabel = $derived(
-    app.preset
-      ? `Presets – ${app.preset.name}${
-          app.presetDirty
-            ? " (unsaved changes)"
-            : !app.isDefaultPreset
-              ? " (custom preset)"
-              : ""
-        }`
-      : "Presets",
-  );
-
-  function chooseLanguage(event: Event): void {
-    const language = (event.currentTarget as HTMLSelectElement).value as Language;
-    app.updatePreset({ language });
-  }
 
   function onWindowPointerDown(event: PointerEvent): void {
-    if (!app.presetPopoverOpen || !presetAnchor) {
+    if (!app.optionsPopoverOpen || !optionsAnchor) {
       return;
     }
     const target = event.target as Node | null;
-    if (target && !presetAnchor.contains(target)) {
-      app.closePresetPopover();
+    if (target && !optionsAnchor.contains(target)) {
+      app.closeOptionsPopover();
     }
   }
 
@@ -112,33 +88,6 @@
       </button>
     {/if}
 
-    <div class="language-select" data-tauri-drag-region>
-      <select
-        aria-label="Language"
-        value={app.preset?.language ?? "en-GB"}
-        onchange={chooseLanguage}
-        disabled={!app.preset}
-      >
-        {#each languages as option (option.value)}
-          <option value={option.value}>{option.label}</option>
-        {/each}
-      </select>
-      <svg
-        class="language-chevron"
-        viewBox="0 0 24 24"
-        width="14"
-        height="14"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.75"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-      >
-        <path d="m6 9 6 6 6-6" />
-      </svg>
-    </div>
-
     {#if app.inputText.length > 0}
       {#if clearArmed}
         <button
@@ -200,18 +149,18 @@
 
     <div class="header-divider" aria-hidden="true" data-tauri-drag-region></div>
 
-    <div class="preset-anchor" bind:this={presetAnchor}>
+    <div class="options-anchor" bind:this={optionsAnchor}>
       <button
         type="button"
-        class={app.presetPopoverOpen
-          ? "icon-button preset-button active"
-          : "icon-button preset-button"}
+        class={app.optionsPopoverOpen
+          ? "icon-button options-button active"
+          : "icon-button options-button"}
         aria-haspopup="dialog"
-        aria-expanded={app.presetPopoverOpen}
-        aria-label={presetLabel}
-        title={presetLabel}
-        onclick={() => app.togglePresetPopover()}
-        disabled={!app.preset}
+        aria-expanded={app.optionsPopoverOpen}
+        aria-label="Proofreading options"
+        title="Proofreading options"
+        onclick={() => app.toggleOptionsPopover()}
+        disabled={!app.settings}
       >
         <svg
           viewBox="0 0 24 24"
@@ -233,18 +182,10 @@
           <path d="M3 20h5" />
           <path d="M12 20h9" />
           <circle cx="10" cy="20" r="2" />
-          <path
-            d="M20 2.5l.6 1.2 1.3.2-.95.9.23 1.3-1.18-.6-1.18.6.23-1.3-.95-.9 1.3-.2z"
-            fill="currentColor"
-            stroke="none"
-          />
         </svg>
-        {#if !app.isDefaultPreset || app.presetDirty}
-          <span class="preset-badge" aria-hidden="true"></span>
-        {/if}
       </button>
-      {#if app.presetPopoverOpen}
-        <PresetPopover />
+      {#if app.optionsPopoverOpen}
+        <OptionsPopover />
       {/if}
     </div>
   </div>
@@ -270,9 +211,8 @@
 
   .header-row > :global(button),
   .primary-wrap,
-  .language-select,
   .header-divider,
-  .preset-anchor {
+  .options-anchor {
     flex-shrink: 0;
   }
 
@@ -297,78 +237,24 @@
     background: var(--diff-del-bg);
   }
 
-  .language-select {
-    position: relative;
-    display: flex;
-    align-items: center;
-    min-width: 0;
-  }
-
-  .language-select select {
-    height: 30px;
-    padding: 0 24px 0 8px;
-    appearance: none;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: 13px;
-    cursor: pointer;
-  }
-
-  .language-select select:hover:not(:disabled) {
-    background: var(--bg-raised);
-    border-color: var(--border);
-  }
-
-  .language-select select:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-
-  .language-select select:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }
-
-  .language-chevron {
-    position: absolute;
-    right: 7px;
-    top: 50%;
-    transform: translateY(-50%);
-    color: var(--text-muted);
-    pointer-events: none;
-  }
-
   .header-divider {
     width: 1px;
     height: 20px;
     background: var(--border);
   }
 
-  .preset-anchor {
+  .options-anchor {
     position: relative;
   }
 
-  .preset-button {
+  .options-button {
     position: relative;
   }
 
-  .preset-button.active {
+  .options-button.active {
     color: var(--text);
     background: var(--bg-raised);
     border-color: var(--border);
-  }
-
-  .preset-badge {
-    position: absolute;
-    top: 4px;
-    right: 4px;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--accent);
   }
 
   .primary {

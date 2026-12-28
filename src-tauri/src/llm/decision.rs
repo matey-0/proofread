@@ -1,10 +1,9 @@
 //! Optional decision-model check for LLM corrections.
 //!
-//! After the diff is shown in Best mode, all eligible corrections are sent to
-//! the shared System One decision endpoint for the correction level's
-//! question. Changes in excluded categories, case, punctuation, whitespace or
-//! typography-only edits, Harper spelling/grammar fixes and small
-//! single-word typo fixes are never sent.
+//! After the diff is shown, all eligible corrections are sent to the shared
+//! System One decision endpoint with the Light question. Changes in excluded
+//! categories, case, punctuation, whitespace or typography-only edits, Harper
+//! spelling/grammar fixes and small single-word typo fixes are never sent.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -18,18 +17,14 @@ use crate::analysis::stats::sentence_spans;
 use crate::diff::{self, Correction, DiffResult};
 use crate::lint::{Category, Diagnostic};
 use crate::offsets::utf16_to_byte;
-use crate::presets::CorrectionLevel;
 use crate::settings::Provider;
 
 use super::client::{self, CancellationToken};
 use super::json;
 use super::prompts::{self, DecisionPromptItem};
 
-/// Light and Standard mark a correction optional below this probability.
+/// Mark a correction optional below this probability.
 pub const REJECT_BELOW_THRESHOLD: f64 = 0.35;
-
-/// Comprehensive marks a correction optional above this probability.
-pub const REJECT_ABOVE_THRESHOLD: f64 = 0.65;
 
 /// Plain-language failure reasons, derived from HTTP status and error text
 /// rather than from the provider's name.
@@ -303,9 +298,6 @@ fn rewrite_sentence(original: &str, range: &Range<usize>, corrections: &[Correct
     let mut output = String::new();
     let mut cursor = range.start;
     for correction in corrections {
-        if correction.needs_review {
-            continue;
-        }
         let start = utf16_to_byte(original, correction.orig_start);
         let end = utf16_to_byte(original, correction.orig_end);
         let applies = if start == end {
@@ -347,23 +339,11 @@ fn classify_change(orig: &str, replacement: &str) -> Option<(ChangeKind, usize)>
     Some((kind, old_words.max(new_words)))
 }
 
-fn level_allows(level: CorrectionLevel, kind: ChangeKind, span_words: usize) -> bool {
-    match level {
-        CorrectionLevel::Light => true,
-        CorrectionLevel::Standard => kind == ChangeKind::Deletion || span_words >= 3,
-        CorrectionLevel::Comprehensive => span_words >= 6,
-    }
-}
-
 fn candidate_for(
     index: usize,
     correction: &Correction,
     diagnostics: &[Diagnostic],
-    level: CorrectionLevel,
 ) -> Option<DecisionCandidate> {
-    if correction.needs_review {
-        return None;
-    }
     if matches!(
         correction.category,
         Category::Capitalisation | Category::Punctuation
@@ -385,9 +365,6 @@ fn candidate_for(
         return None;
     }
     let (kind, span_words) = classify_change(&correction.orig, &correction.replacement)?;
-    if !level_allows(level, kind, span_words) {
-        return None;
-    }
     Some(DecisionCandidate {
         index,
         kind,
@@ -401,12 +378,11 @@ fn candidate_for(
 pub fn select_decision_indices(
     corrections: &[Correction],
     diagnostics: &[Diagnostic],
-    level: CorrectionLevel,
 ) -> Vec<usize> {
     let mut candidates: Vec<DecisionCandidate> = corrections
         .iter()
         .enumerate()
-        .filter_map(|(index, correction)| candidate_for(index, correction, diagnostics, level))
+        .filter_map(|(index, correction)| candidate_for(index, correction, diagnostics))
         .collect();
     candidates.sort_by(|a, b| {
         a.kind
@@ -449,10 +425,9 @@ pub fn build_decision_items(
     original: &str,
     corrections: &[Correction],
     diagnostics: &[Diagnostic],
-    level: CorrectionLevel,
 ) -> Vec<DecisionPromptItem> {
     let sentences = sentence_spans(original);
-    select_decision_indices(corrections, diagnostics, level)
+    select_decision_indices(corrections, diagnostics)
         .into_iter()
         .filter_map(|index| {
             let correction = &corrections[index];
@@ -464,24 +439,17 @@ pub fn build_decision_items(
 }
 
 /// Whether a decided probability should mark the correction optional and
-/// rejected for the given correction level.
-pub fn should_mark_optional(level: CorrectionLevel, score: f64) -> bool {
-    match level {
-        CorrectionLevel::Light | CorrectionLevel::Standard => score < REJECT_BELOW_THRESHOLD,
-        CorrectionLevel::Comprehensive => score > REJECT_ABOVE_THRESHOLD,
-    }
+/// rejected.
+pub fn should_mark_optional(score: f64) -> bool {
+    score < REJECT_BELOW_THRESHOLD
 }
 
-/// Mark corrections whose score fails the level's policy as optional.
-pub fn apply_decision_answers(
-    corrections: &mut [Correction],
-    answers: &HashMap<String, f64>,
-    level: CorrectionLevel,
-) {
+/// Mark corrections whose score falls below the Light threshold as optional.
+pub fn apply_decision_answers(corrections: &mut [Correction], answers: &HashMap<String, f64>) {
     for correction in corrections {
         if answers
             .get(&correction.id)
-            .is_some_and(|score| should_mark_optional(level, *score))
+            .is_some_and(|score| should_mark_optional(*score))
         {
             correction.optional = true;
         }
@@ -500,7 +468,6 @@ pub async fn check_optional_corrections_detailed<F>(
     original: &str,
     diff_result: &DiffResult,
     diagnostics: &[Diagnostic],
-    level: CorrectionLevel,
     timeout: Duration,
     cancel: &CancellationToken,
     mut on_progress: F,
@@ -508,7 +475,7 @@ pub async fn check_optional_corrections_detailed<F>(
 where
     F: FnMut(u32, u32) + Send,
 {
-    let selected = select_decision_indices(&diff_result.corrections, diagnostics, level);
+    let selected = select_decision_indices(&diff_result.corrections, diagnostics);
     if selected.is_empty() {
         return Ok(DecisionCheckOutcome {
             checked: 0,
@@ -545,7 +512,7 @@ where
             });
         }
         let state = prompts::build_decision_state(std::slice::from_ref(item));
-        let questions = prompts::build_decision_questions(std::slice::from_ref(item), level);
+        let questions = prompts::build_decision_questions(std::slice::from_ref(item));
         let raw = client::decision(provider, model, &state, questions, timeout, cancel)
             .await
             .map_err(|error| DecisionCheckFailure {
@@ -566,7 +533,7 @@ where
     }
 
     let mut updated = diff_result.clone();
-    apply_decision_answers(&mut updated.corrections, &answers, level);
+    apply_decision_answers(&mut updated.corrections, &answers);
     Ok(DecisionCheckOutcome {
         checked: total,
         updated,
@@ -581,7 +548,6 @@ pub async fn check_optional_corrections<F>(
     original: &str,
     diff_result: &DiffResult,
     diagnostics: &[Diagnostic],
-    level: CorrectionLevel,
     timeout: Duration,
     cancel: &CancellationToken,
     on_progress: F,
@@ -595,7 +561,6 @@ where
         original,
         diff_result,
         diagnostics,
-        level,
         timeout,
         cancel,
         on_progress,
@@ -618,7 +583,6 @@ mod tests {
     use crate::lint::{DiagnosticSource, Severity};
     use crate::llm::mock_server::{MockResponse, MockServer};
     use crate::llm::prompts::{PROBE_INSTRUCTIONS, PROBE_QUESTION_ID, PROBE_STATE};
-    use crate::presets::CorrectionLevel;
     use serde_json::json;
 
     fn diagnostic(
@@ -656,8 +620,6 @@ mod tests {
             category,
             severity: CorrectionSeverity::Low,
             explanation: None,
-            suggestions: Vec::new(),
-            needs_review: false,
             optional: false,
             warnings: Vec::new(),
         }
@@ -684,12 +646,11 @@ mod tests {
             Category::Spelling,
         )];
         let result =
-            diff::diff_corrections(original, corrected, &diagnostics, CorrectionLevel::Standard);
+            diff::diff_corrections(original, corrected, &diagnostics);
         let items = build_decision_items(
             original,
             &result.corrections,
             &diagnostics,
-            CorrectionLevel::Standard,
         );
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(items[0].id, "hunk-2");
@@ -715,7 +676,7 @@ mod tests {
             diagnostic(DiagnosticSource::Vale, 26, 31, Category::Grammar),
         ];
         let ids: Vec<String> =
-            build_decision_items(original, &corrections, &diagnostics, CorrectionLevel::Light)
+            build_decision_items(original, &corrections, &diagnostics)
                 .into_iter()
                 .map(|item| item.id)
                 .collect();
@@ -746,55 +707,11 @@ mod tests {
             correction("word-change", 13, 16, "cat", "canine"),
             correction("phrase", 13, 16, "cat", "feline animal"),
         ];
-        let ids: Vec<String> = select_decision_indices(&corrections, &[], CorrectionLevel::Light)
+        let ids: Vec<String> = select_decision_indices(&corrections, &[])
             .into_iter()
             .map(|index| corrections[index].id.clone())
             .collect();
         assert_eq!(ids, vec!["phrase", "word-change"]);
-    }
-
-    #[test]
-    fn level_rules_limit_light_standard_and_comprehensive_changes() {
-        let corrections = vec![
-            correction("delete-one", 0, 1, "alpha", ""),
-            correction("insert-two", 0, 1, "", "alpha beta"),
-            correction("replace-two", 0, 1, "alpha beta", "gamma delta"),
-            correction(
-                "replace-three",
-                0,
-                1,
-                "alpha beta gamma",
-                "delta epsilon zeta",
-            ),
-            correction("delete-six", 0, 1, "a b c d e f", ""),
-            correction("replace-six", 0, 1, "a b c d e f", "g h i j k l"),
-        ];
-
-        let light = select_decision_indices(&corrections, &[], CorrectionLevel::Light);
-        assert_eq!(light, vec![4, 0, 1, 5, 3, 2]);
-
-        let standard = select_decision_indices(&corrections, &[], CorrectionLevel::Standard);
-        let standard_ids: Vec<&str> = standard
-            .iter()
-            .map(|index| corrections[*index].id.as_str())
-            .collect();
-        assert!(standard_ids.contains(&"delete-one"));
-        assert!(standard_ids.contains(&"delete-six"));
-        assert!(standard_ids.contains(&"replace-three"));
-        assert!(standard_ids.contains(&"replace-six"));
-        assert!(!standard_ids.contains(&"insert-two"));
-        assert!(!standard_ids.contains(&"replace-two"));
-
-        let comprehensive =
-            select_decision_indices(&corrections, &[], CorrectionLevel::Comprehensive);
-        let comprehensive_ids: Vec<&str> = comprehensive
-            .iter()
-            .map(|index| corrections[*index].id.as_str())
-            .collect();
-        assert!(comprehensive_ids.contains(&"delete-six"));
-        assert!(comprehensive_ids.contains(&"replace-six"));
-        assert!(!comprehensive_ids.contains(&"delete-one"));
-        assert!(!comprehensive_ids.contains(&"replace-three"));
     }
 
     #[test]
@@ -822,7 +739,7 @@ mod tests {
                 &format!("different{index}"),
             ));
         }
-        let selected = select_decision_indices(&corrections, &[], CorrectionLevel::Light);
+        let selected = select_decision_indices(&corrections, &[]);
         assert_eq!(selected.len(), corrections.len());
         let first_ids: Vec<&str> = selected
             .iter()
@@ -848,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn thresholds_depend_on_correction_level() {
+    fn threshold_marks_optional_only_below_light_threshold() {
         let mut corrections = vec![
             correction("below", 0, 1, "a b c", "d e f"),
             correction("at-low", 0, 1, "a b c", "d e f"),
@@ -861,24 +778,13 @@ mod tests {
             ("at-high".to_owned(), 0.65),
             ("above".to_owned(), 0.66),
         ]);
-        for level in [CorrectionLevel::Light, CorrectionLevel::Standard] {
-            for correction in &mut corrections {
-                correction.optional = false;
-            }
-            apply_decision_answers(&mut corrections, &answers, level);
-            assert!(corrections[0].optional);
-            assert!(!corrections[1].optional);
-            assert!(!corrections[2].optional);
-            assert!(!corrections[3].optional);
-        }
-        for correction in &mut corrections {
-            correction.optional = false;
-        }
-        apply_decision_answers(&mut corrections, &answers, CorrectionLevel::Comprehensive);
-        assert!(!corrections[0].optional);
+        apply_decision_answers(&mut corrections, &answers);
+        assert!(corrections[0].optional);
         assert!(!corrections[1].optional);
         assert!(!corrections[2].optional);
-        assert!(corrections[3].optional);
+        assert!(!corrections[3].optional);
+        assert!(should_mark_optional(0.349));
+        assert!(!should_mark_optional(0.35));
     }
 
     #[test]
@@ -910,7 +816,7 @@ mod tests {
             assert_eq!(questions[&id]["type"], "noul");
             assert_eq!(
                 questions[&id]["instructions"],
-                prompts::decision_instructions(CorrectionLevel::Standard, &id)
+                prompts::decision_instructions(&id)
             );
             let score = if id == "hunk-1" { 0.2 } else { 0.8 };
             MockResponse::json(
@@ -932,7 +838,6 @@ mod tests {
             original,
             &diff_result,
             &diagnostics,
-            CorrectionLevel::Standard,
             Duration::from_secs(2),
             &CancellationToken::new(),
             |completed, total| progress.push((completed, total)),
@@ -986,7 +891,6 @@ mod tests {
             original,
             &diff_result,
             &[],
-            CorrectionLevel::Standard,
             Duration::from_secs(2),
             &cancel,
             |completed, total| {
@@ -1002,59 +906,11 @@ mod tests {
     }
 
     #[test]
-    fn check_optional_corrections_uses_comprehensive_question_and_threshold() {
-        let original = "One two three four five six.";
-        let corrections = vec![correction(
-            "hunk-1",
-            0,
-            27,
-            "One two three four five six",
-            "Six five four three two one",
-        )];
-        let diff_result = DiffResult {
-            corrections,
-            added_words: 6,
-            removed_words: 6,
-        };
-        let server = MockServer::start(|request| {
-            let body = request.json();
-            let questions = body["questions"].as_object().unwrap();
-            assert_eq!(
-                questions["hunk-1"]["instructions"],
-                prompts::decision_instructions(CorrectionLevel::Comprehensive, "hunk-1")
-            );
-            MockResponse::json(
-                200,
-                r#"{"model":"d1","answers":{"hunk-1":{"type":"noul","noul":0.66}},"usage":{}}"#,
-            )
-        });
-        let provider = Provider {
-            id: "decision".to_owned(),
-            base_url: server.url(),
-            bearer_token: None,
-        };
-        let updated = tauri::async_runtime::block_on(check_optional_corrections(
-            &provider,
-            "d1",
-            original,
-            &diff_result,
-            &[],
-            CorrectionLevel::Comprehensive,
-            Duration::from_secs(2),
-            &CancellationToken::new(),
-            |_, _| {},
-        ))
-        .unwrap();
-        assert!(updated.corrections[0].optional);
-        assert_eq!(server.requests().len(), 1);
-    }
-
-    #[test]
     fn check_optional_corrections_returns_errors_for_http_and_payload_failures() {
         let original = "It is very good.";
         let corrected = "It is good.";
         let diff_result =
-            diff::diff_corrections(original, corrected, &[], CorrectionLevel::Standard);
+            diff::diff_corrections(original, corrected, &[]);
         for response in [
             MockResponse::json(422, r#"{"detail":"questions must not be empty"}"#),
             MockResponse::json(
@@ -1075,7 +931,6 @@ mod tests {
                 original,
                 &diff_result,
                 &[],
-                CorrectionLevel::Standard,
                 Duration::from_secs(2),
                 &CancellationToken::new(),
                 |_, _| {},
@@ -1356,7 +1211,7 @@ mod tests {
         let original = "It is very good.";
         let corrected = "It is good.";
         let diff_result =
-            diff::diff_corrections(original, corrected, &[], CorrectionLevel::Standard);
+            diff::diff_corrections(original, corrected, &[]);
         let server = MockServer::start(|request| {
             let body = request.json();
             let state: serde_json::Value =
@@ -1383,7 +1238,6 @@ mod tests {
             original,
             &diff_result,
             &[],
-            CorrectionLevel::Standard,
             Duration::from_secs(2),
             &CancellationToken::new(),
             |_, _| {},

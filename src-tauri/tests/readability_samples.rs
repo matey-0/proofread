@@ -12,7 +12,7 @@ use std::time::Duration;
 use proofread_lib::llm::client::{self, CancellationToken};
 use proofread_lib::llm::json::{self, ReadabilityAssessment};
 use proofread_lib::llm::prompts;
-use proofread_lib::settings::{self, Mode, Provider, Settings};
+use proofread_lib::settings::{self, Provider, Settings};
 
 struct Expected {
     level: String,
@@ -56,30 +56,22 @@ fn read_expected(dir: &Path) -> Result<Vec<(String, Expected)>, String> {
     Ok(rows)
 }
 
-fn target_for_mode(settings: &Settings, mode: Mode) -> Option<(Provider, String, Mode)> {
-    let config = match mode {
-        Mode::Basic => return None,
-        Mode::Standard => &settings.modes.standard,
-        Mode::Best => &settings.modes.best,
-    };
-    let model = config.model.trim();
+fn configured_target(settings: &Settings) -> Result<(Provider, String), String> {
+    let model = settings.model.trim();
     if model.is_empty() {
-        return None;
+        return Err(
+            "no model is configured; set one in ~/.config/proofread/settings.json".to_owned(),
+        );
     }
-    let provider = Provider::find(&settings.providers, &config.provider)?.clone();
-    Some((provider, model.to_owned(), mode))
-}
-
-fn configured_target(settings: &Settings) -> Result<(Provider, String, Mode), String> {
-    for mode in [settings.active_mode, Mode::Best, Mode::Standard] {
-        if let Some(target) = target_for_mode(settings, mode) {
-            return Ok(target);
-        }
-    }
-    Err(
-        "no Standard or Best model is configured; set one in ~/.config/proofread/settings.json"
-            .to_owned(),
-    )
+    let provider = Provider::find(&settings.providers, &settings.provider)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "provider {:?} is not configured; update ~/.config/proofread/settings.json",
+                settings.provider
+            )
+        })?;
+    Ok((provider, model.to_owned()))
 }
 
 fn assess(
@@ -119,13 +111,13 @@ fn is_tuning_sample(name: &str) -> bool {
 fn readability_samples_against_configured_model() {
     let config_dir = settings::config_dir().expect("config dir");
     let settings = settings::load_settings(&config_dir).expect("settings");
-    let (provider, model, mode) = configured_target(&settings).expect("configured model");
+    let (provider, model) = configured_target(&settings).expect("configured model");
     let dir = samples_dir();
     let expected_rows = read_expected(&dir).expect("kagi.csv");
 
     println!(
-        "Readability samples using provider {} model {} mode {:?}",
-        provider.id, model, mode
+        "Readability samples using provider {} model {}",
+        provider.id, model
     );
 
     let mut tuning = Vec::new();

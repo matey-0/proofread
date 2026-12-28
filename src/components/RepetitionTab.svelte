@@ -28,13 +28,11 @@
     app.output.status === "done" ? hashText(app.output.text) : null,
   );
   const reviewing = $derived(
-    app.settings?.activeMode !== "basic" &&
-      app.repetitionState.status === "loading" &&
+    app.repetitionState.status === "loading" &&
       app.repetitionState.key === reviewKey,
   );
   const reviewError = $derived(
-    app.settings?.activeMode !== "basic" &&
-      app.repetitionState.status === "error" &&
+    app.repetitionState.status === "error" &&
       app.repetitionState.key === reviewKey
       ? app.repetitionState.error
       : null,

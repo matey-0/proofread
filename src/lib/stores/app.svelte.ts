@@ -5,21 +5,14 @@ import {
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   analyzeText,
-  basicProofread,
   cancelAnalysis,
-  deletePreset as deletePresetRequest,
   exportText,
   listModels,
-  listPresets,
   loadConfig,
-  loadPreset as loadPresetRequest,
-  renamePreset as renamePresetRequest,
   runExplanation,
   runReadabilityAnalysis,
   runRepetitionAnalysis,
   runStyleAnalysis,
-  savePreset as savePresetRequest,
-  savePresetAs as savePresetAsRequest,
   saveSettings,
   startProofread,
   stopProofread,
@@ -54,15 +47,9 @@ import {
   type StyleAnalysisState,
 } from "../derived";
 import {
-  type BasicProofreadResult,
   type CorrectionState,
-  type LintCorrection,
   type LlmEvent,
   type LocalAnalysis,
-  type Mode,
-  type ModeConfig,
-  type Preset,
-  type PresetSummary,
   type Provider,
   type ReadabilityAssessment,
   type RepetitionResult,
@@ -106,7 +93,6 @@ function errorMessage(error: unknown): string {
 
 export class AppStore {
   settings = $state<Settings | null>(null);
-  preset = $state<Preset | null>(null);
   error = $state<string | null>(null);
   ready = $state(false);
   harperCount = $state(0);
@@ -125,8 +111,6 @@ export class AppStore {
   selectedRepetition = $state<RepetitionSelection | null>(null);
   styleState = $state<StyleAnalysisState>(emptyStyleState());
   styleCache = $state<Record<string, StyleAnalysis>>({});
-  /** Style advice from the linters in Basic mode (never auto-applied). */
-  styleAdvice = $state<LintCorrection[]>([]);
   readabilityState = $state<ReadabilityState>(emptyReadabilityState());
   readabilityCache = $state<Record<string, ReadabilityAssessment>>({});
   repetitionState = $state<RepetitionAnalysisState>(emptyRepetitionState());
@@ -137,10 +121,7 @@ export class AppStore {
   outputNotice = $state<string | null>(null);
   focusInputNonce = $state(0);
   settingsOpen = $state(false);
-  presetPopoverOpen = $state(false);
-  presets = $state<PresetSummary[]>([]);
-  presetDirty = $state(false);
-  presetError = $state<string | null>(null);
+  optionsPopoverOpen = $state(false);
   lintNonce = $state(0);
   private dismissedValeNotice: string | null = null;
   private nextRunId = 1;
@@ -148,8 +129,7 @@ export class AppStore {
   private lastProofreadText: string | null = null;
   /** Cleared results kept by source text so an undo can bring them back. */
   private derivedStash = new DerivedStash();
-  /** Basic-mode runs paint a provisional output before linters answer. */
-  private pendingBasicRunId: number | null = null;
+  private settingsSaveChain: Promise<void> = Promise.resolve();
   private analysisRequestId = 0;
   private styleRequestId = 0;
   private readabilityRequestId = 0;
@@ -162,16 +142,9 @@ export class AppStore {
     try {
       const config = await loadConfig();
       this.settings = config.settings;
-      this.preset = config.preset;
-      this.presetDirty = false;
       this.error = null;
       applyTheme(config.settings.theme);
       void this.checkEndpointHealth();
-      try {
-        this.presets = await listPresets();
-      } catch (listError) {
-        this.presetError = `Couldn't list presets: ${errorMessage(listError)}`;
-      }
     } catch (error) {
       this.error = `Couldn't load settings: ${errorMessage(error)}`;
     } finally {
@@ -184,17 +157,8 @@ export class AppStore {
     if (!settings) {
       return null;
     }
-    const config =
-      settings.activeMode === "standard"
-        ? settings.modes.standard
-        : settings.activeMode === "best"
-          ? settings.modes.best
-          : null;
-    if (!config) {
-      return null;
-    }
     return (
-      settings.providers.find((provider) => provider.id === config.provider) ??
+      settings.providers.find((provider) => provider.id === settings.provider) ??
       null
     );
   }
@@ -210,14 +174,6 @@ export class AppStore {
       (this.output.decisionTotal !== null ||
         this.decisionStatus.state === "running")
     );
-  }
-
-  get activePresetSlug(): string {
-    return this.settings?.activePreset ?? "default-uk";
-  }
-
-  get isDefaultPreset(): boolean {
-    return this.activePresetSlug === "default-uk";
   }
 
   /** True when the input has changed since the run that produced the corrections. */
@@ -253,7 +209,7 @@ export class AppStore {
     return output.text;
   }
 
-  /** LLM readability in Standard/Best; local formula labelled estimate otherwise. */
+  /** LLM readability when available; local formula labelled estimate otherwise. */
   get displayedReadability(): DisplayedReadability | null {
     const stats = this.displayedStatistics;
     if (!stats) {
@@ -261,7 +217,6 @@ export class AppStore {
     }
     const key = hashText(this.statsText);
     const assessment =
-      this.settings?.activeMode !== "basic" &&
       this.readabilityState.status === "done" &&
       this.readabilityState.key === key
         ? this.readabilityState.data
@@ -280,7 +235,7 @@ export class AppStore {
     };
   }
 
-  /** LLM-reviewed repetition in Standard/Best, local rules while waiting or on failure. */
+  /** LLM-reviewed repetition when available, local rules while waiting or on failure. */
   get displayedRepetition(): RepetitionResult | null {
     const local = this.analysis?.repetition ?? null;
     if (!local) {
@@ -288,7 +243,6 @@ export class AppStore {
     }
     const key = hashText(this.output.text);
     const reviewed =
-      this.settings?.activeMode !== "basic" &&
       this.repetitionState.status === "done" &&
       this.repetitionState.key === key
         ? this.repetitionState.data
@@ -443,7 +397,6 @@ export class AppStore {
       analysisError: this.analysisError,
       selectedRepetition: this.selectedRepetition,
       styleState: this.styleState,
-      styleAdvice: this.styleAdvice,
       readabilityState: this.readabilityState,
       repetitionState: this.repetitionState,
       explanation: this.explanation,
@@ -466,7 +419,6 @@ export class AppStore {
     this.analysisError = state.analysisError;
     this.selectedRepetition = state.selectedRepetition;
     this.styleState = state.styleState;
-    this.styleAdvice = state.styleAdvice;
     this.readabilityState = state.readabilityState;
     this.repetitionState = state.repetitionState;
     this.explanation = state.explanation;
@@ -480,12 +432,7 @@ export class AppStore {
    * bring old results back.
    */
   private resetDerivedForEmptyInput(): void {
-    const basicPending =
-      this.pendingBasicRunId !== null &&
-      this.output.runId === this.pendingBasicRunId;
-    if (!basicPending) {
-      this.derivedStash.save(this.captureDerivedState());
-    }
+    this.derivedStash.save(this.captureDerivedState());
     if (this.output.status === "streaming" || this.isDecisionChecking) {
       void stopProofread().catch(() => {});
     }
@@ -509,28 +456,6 @@ export class AppStore {
   explanationReason(id: string): string | null {
     const reason = this.explanation.reasons[id];
     return reason ? reason : null;
-  }
-
-  /** Apply a Basic-mode linter result: corrections plus style advice. */
-  private applyBasicResult(result: BasicProofreadResult): void {
-    const corrections = result.corrections;
-    const correctionStates = initialCorrectionStates(corrections);
-    this.styleAdvice = result.styleAdvice;
-    this.valeNotice = result.valeNotice ?? this.valeNotice;
-    this.output = {
-      ...this.output,
-      status: "done",
-      corrections,
-      correctionStates,
-      selectedCorrectionId: null,
-      error: null,
-      warning: result.valeNotice,
-      retryNote: null,
-      firstTokenMs: null,
-      totalMs: null,
-    };
-    this.outputView = "diff";
-    void this.refreshLocalAnalysis();
   }
 
   setAnalysisTab(tab: AnalysisTab): void {
@@ -648,7 +573,6 @@ export class AppStore {
     this.analysisError = null;
     this.selectedRepetition = null;
     this.styleState = emptyStyleState();
-    this.styleAdvice = [];
     this.readabilityState = emptyReadabilityState();
     this.repetitionState = emptyRepetitionState();
     this.explanation = emptyExplanationState();
@@ -708,8 +632,7 @@ export class AppStore {
       return;
     }
     const settings = this.settings;
-    const preset = this.preset;
-    if (!settings || !preset) {
+    if (!settings) {
       this.styleState = {
         status: "error",
         data: null,
@@ -718,24 +641,10 @@ export class AppStore {
       };
       return;
     }
-    if (settings.activeMode === "basic") {
-      this.styleState = {
-        status: "idle",
-        data: null,
-        error: null,
-        key,
-      };
-      return;
-    }
     const requestId = ++this.styleRequestId;
     this.styleState = { status: "loading", data: null, error: null, key };
     try {
-      const data = await runStyleAnalysis(
-        text,
-        preset,
-        settings,
-        settings.activeMode,
-      );
+      const data = await runStyleAnalysis(text, settings);
       if (requestId !== this.styleRequestId) {
         return;
       }
@@ -766,7 +675,7 @@ export class AppStore {
       return;
     }
     const settings = this.settings;
-    if (!settings || settings.activeMode === "basic") {
+    if (!settings) {
       this.readabilityState = emptyReadabilityState();
       return;
     }
@@ -788,11 +697,7 @@ export class AppStore {
     const requestId = ++this.readabilityRequestId;
     this.readabilityState = { status: "loading", data: null, error: null, key };
     try {
-      const data = await runReadabilityAnalysis(
-        text,
-        settings,
-        settings.activeMode,
-      );
+      const data = await runReadabilityAnalysis(text, settings);
       if (requestId !== this.readabilityRequestId) {
         return;
       }
@@ -823,7 +728,7 @@ export class AppStore {
       return;
     }
     const settings = this.settings;
-    if (!settings || settings.activeMode === "basic") {
+    if (!settings) {
       this.repetitionState = emptyRepetitionState();
       return;
     }
@@ -861,11 +766,7 @@ export class AppStore {
       key,
     };
     try {
-      const data = await runRepetitionAnalysis(
-        text,
-        settings,
-        settings.activeMode,
-      );
+      const data = await runRepetitionAnalysis(text, settings);
       if (requestId !== this.repetitionRequestId) {
         return;
       }
@@ -943,8 +844,7 @@ export class AppStore {
       return;
     }
     const settings = this.settings;
-    const preset = this.preset;
-    if (!settings || !preset || settings.activeMode === "basic") {
+    if (!settings) {
       this.explanation = emptyExplanationState();
       return;
     }
@@ -957,12 +857,7 @@ export class AppStore {
       error: null,
     };
     try {
-      const result = await runExplanation(
-        output.corrections,
-        preset,
-        settings,
-        settings.activeMode,
-      );
+      const result = await runExplanation(output.corrections, settings);
       if (
         requestId !== this.explanationRequestId ||
         this.output.status !== "done" ||
@@ -1029,23 +924,6 @@ export class AppStore {
     this.setCorrectionState(id, "pending");
   }
 
-  /**
-   * Pick a suggestion for a correction. On a needs-review card this turns the
-   * card into an applicable fix; otherwise it swaps the card's replacement.
-   */
-  pickCorrectionSuggestion(id: string, replacement: string): void {
-    if (this.correctionsStale) {
-      return;
-    }
-    const corrections = this.output.corrections.map((correction) =>
-      correction.id === id
-        ? { ...correction, replacement, needsReview: false }
-        : correction,
-    );
-    this.output = { ...this.output, corrections };
-    void this.refreshLocalAnalysis();
-  }
-
   /** Accept every visible correction; ids scopes the action to a filtered subset. */
   acceptAll(ids?: string[]): void {
     if (this.correctionsStale) {
@@ -1102,79 +980,6 @@ export class AppStore {
     this.outputView = this.outputView === "diff" ? "clean" : "diff";
   }
 
-  get activeModeConfig(): ModeConfig | null {
-    const settings = this.settings;
-    if (!settings) {
-      return null;
-    }
-    if (settings.activeMode === "standard") {
-      return settings.modes.standard;
-    }
-    if (settings.activeMode === "best") {
-      return settings.modes.best;
-    }
-    return null;
-  }
-
-  async setMode(mode: Mode): Promise<void> {
-    const settings = this.settings;
-    if (!settings || settings.activeMode === mode) {
-      return;
-    }
-    this.cancelAutoProofread();
-    const previous = settings.activeMode;
-    const runIdAtStart = this.output.runId;
-    settings.activeMode = mode;
-    let stopped = false;
-    if (this.output.status === "streaming" || this.isDecisionChecking) {
-      try {
-        await stopProofread();
-        stopped = true;
-        if (this.output.runId === runIdAtStart && this.isDecisionChecking) {
-          this.output = {
-            ...this.output,
-            decisionIndex: null,
-            decisionTotal: null,
-          };
-        }
-      } catch {
-        // The old run is invalidated by switching modes either way.
-      }
-    }
-    try {
-      await saveSettings(settings);
-    } catch (error) {
-      settings.activeMode = previous;
-      if (
-        stopped &&
-        this.output.runId === runIdAtStart &&
-        this.output.status === "streaming"
-      ) {
-        this.output = {
-          ...this.output,
-          status: "cancelled",
-          retryNote: null,
-          chunkIndex: null,
-          chunkTotal: null,
-        };
-      }
-      this.error = `Couldn't save the mode: ${errorMessage(error)}`;
-      return;
-    }
-    this.error = null;
-    void this.checkEndpointHealth();
-    // If the user started a new run while the save was in flight, keep its
-    // output instead of clearing it.
-    if (this.output.runId === runIdAtStart) {
-      this.cancelPendingAnalysisPasses();
-      this.resetAnalysisState();
-      this.derivedStash.clear();
-      this.decisionStatus = emptyDecisionStatus();
-      this.output = emptyOutput();
-      this.outputView = "diff";
-    }
-  }
-
   setInputText(text: string): void {
     if (text === this.inputText) {
       return;
@@ -1199,24 +1004,36 @@ export class AppStore {
     this.cancelPendingAnalysisPasses();
   }
 
-  updatePreset(patch: Partial<Preset>): void {
-    const current = this.preset;
+  /**
+   * Update a proofreading setting from the options popover. Changes apply
+   * immediately, persist in the background in order, and re-run proofread
+   * when the current text was already proofread.
+   */
+  updateSettings(patch: Partial<Settings>): void {
+    const current = this.settings;
     if (!current) {
       return;
     }
-    const next: Preset = { ...current, ...patch };
+    const next: Settings = { ...current, ...patch };
     if (patch.context !== undefined) {
       next.context = patch.context.slice(0, 500);
     }
-    const changed = (Object.keys(patch) as (keyof Preset)[]).some(
+    const changed = (Object.keys(patch) as (keyof Settings)[]).some(
       (key) => next[key] !== current[key],
     );
     if (!changed) {
       return;
     }
-    this.preset = next;
-    this.presetDirty = true;
-    this.presetError = null;
+    this.settings = next;
+    this.error = null;
+    const snapshot = next;
+    this.settingsSaveChain = this.settingsSaveChain.then(async () => {
+      try {
+        await saveSettings(snapshot);
+      } catch (error) {
+        this.error = `Couldn't save the settings: ${errorMessage(error)}`;
+      }
+    });
     this.scheduleAutoProofread();
   }
 
@@ -1226,8 +1043,7 @@ export class AppStore {
 
   async runProofread(): Promise<void> {
     const settings = this.settings;
-    const preset = this.preset;
-    if (!settings || !preset) {
+    if (!settings) {
       return;
     }
     const text = this.inputText;
@@ -1239,68 +1055,20 @@ export class AppStore {
     this.clearOutputNotice();
     this.lastProofreadText = text;
     this.requestLint();
-    if (settings.activeMode === "basic") {
-      this.resetAnalysisState();
-      this.decisionStatus = emptyDecisionStatus();
-      const basicRunId = this.nextRunId++;
-      const basicOutput = {
-        ...emptyOutput(),
-        status: "done" as const,
-        runId: basicRunId,
-        sourceText: text,
-        text,
-      };
-      this.output = basicOutput;
-      this.outputView = "diff";
-      void this.refreshLocalAnalysis();
-      if (this.analysisTab === "style") {
-        void this.ensureStyleAnalysis();
-      } else if (this.analysisTab === "repetition") {
-        void this.ensureRepetitionAnalysis();
-      } else if (this.analysisTab === "statistics") {
-        void this.ensureReadabilityAnalysis();
-      }
-      this.pendingBasicRunId = basicRunId;
-      try {
-        const result = await basicProofread(text, preset, settings);
-        if (this.pendingBasicRunId === basicRunId) {
-          this.pendingBasicRunId = null;
-        }
-        if (this.output.runId !== basicRunId) {
-          return;
-        }
-        this.applyBasicResult(result);
-      } catch (error) {
-        if (this.pendingBasicRunId === basicRunId) {
-          this.pendingBasicRunId = null;
-        }
-        if (this.output.runId === basicRunId) {
-          this.output = {
-            ...this.output,
-            status: "error",
-            error: errorMessage(error),
-          };
-        }
-      }
-      return;
-    }
-
     this.resetAnalysisState();
     this.decisionStatus = emptyDecisionStatus();
     const runId = this.nextRunId++;
-    const modeConfig =
-      settings.activeMode === "standard" ? settings.modes.standard : settings.modes.best;
     this.output = {
       ...emptyOutput(),
       status: "streaming",
       runId,
       sourceText: text,
-      model: modeConfig.model || null,
-      provider: modeConfig.provider || null,
+      model: settings.model.trim() || null,
+      provider: settings.provider || null,
     };
 
     try {
-      await startProofread(runId, text, preset, settings, settings.activeMode);
+      await startProofread(runId, text, settings);
     } catch (error) {
       if (this.output.runId === runId) {
         this.output = {
@@ -1463,11 +1231,9 @@ export class AppStore {
         };
         this.outputView = "diff";
         this.resetAnalysisState();
-        this.decisionStatus =
-          this.settings?.activeMode === "best" &&
-          this.settings.decisionModel.enabled
-            ? { state: "running", checked: 0, total: 0, explanation: null, detail: null }
-            : emptyDecisionStatus();
+        this.decisionStatus = this.settings?.decisionModel.enabled
+          ? { state: "running", checked: 0, total: 0, explanation: null, detail: null }
+          : emptyDecisionStatus();
         void this.refreshLocalAnalysis();
         void this.requestExplanation();
         if (this.analysisTab === "style") {
@@ -1550,7 +1316,7 @@ export class AppStore {
   }
 
   openSettings(): void {
-    this.presetPopoverOpen = false;
+    this.optionsPopoverOpen = false;
     this.settingsOpen = true;
   }
 
@@ -1558,164 +1324,28 @@ export class AppStore {
     this.settingsOpen = false;
   }
 
-  togglePresetPopover(): void {
-    if (this.presetPopoverOpen) {
-      this.closePresetPopover();
+  toggleOptionsPopover(): void {
+    if (this.optionsPopoverOpen) {
+      this.closeOptionsPopover();
     } else {
-      this.openPresetPopover();
+      this.openOptionsPopover();
     }
   }
 
-  openPresetPopover(): void {
-    if (!this.preset) {
+  openOptionsPopover(): void {
+    if (!this.settings) {
       return;
     }
-    this.presetPopoverOpen = true;
-    this.presetError = null;
-    void this.refreshPresets();
+    this.optionsPopoverOpen = true;
   }
 
-  closePresetPopover(): void {
-    this.presetPopoverOpen = false;
-  }
-
-  async refreshPresets(): Promise<void> {
-    try {
-      this.presets = await listPresets();
-    } catch (error) {
-      this.presetError = `Couldn't list presets: ${errorMessage(error)}`;
-    }
-  }
-
-  async selectPreset(slug: string): Promise<boolean> {
-    const settings = this.settings;
-    if (!settings) {
-      return false;
-    }
-    if (settings.activePreset === slug) {
-      return true;
-    }
-    this.presetError = null;
-    try {
-      const preset = await loadPresetRequest(slug);
-      const nextSettings = { ...settings, activePreset: slug };
-      await saveSettings(nextSettings);
-      this.settings = nextSettings;
-      this.preset = preset;
-      this.presetDirty = false;
-      this.scheduleAutoProofread();
-      return true;
-    } catch (error) {
-      this.presetError = `Couldn't switch preset: ${errorMessage(error)}`;
-      return false;
-    }
-  }
-
-  async savePreset(): Promise<boolean> {
-    const settings = this.settings;
-    const preset = this.preset;
-    if (!settings || !preset) {
-      return false;
-    }
-    this.presetError = null;
-    try {
-      await savePresetRequest(settings.activePreset, preset);
-      this.presetDirty = false;
-      await this.refreshPresets();
-      return true;
-    } catch (error) {
-      this.presetError = `Couldn't save preset: ${errorMessage(error)}`;
-      return false;
-    }
-  }
-
-  async savePresetAs(name: string): Promise<boolean> {
-    const settings = this.settings;
-    const preset = this.preset;
-    if (!settings || !preset) {
-      return false;
-    }
-    const trimmed = name.trim();
-    if (!trimmed) {
-      this.presetError = "Preset name cannot be empty.";
-      return false;
-    }
-    this.presetError = null;
-    const updated = { ...preset, name: trimmed };
-    try {
-      const slug = await savePresetAsRequest(trimmed, updated);
-      this.settings = { ...settings, activePreset: slug };
-      this.preset = updated;
-      this.presetDirty = false;
-      await this.refreshPresets();
-      return true;
-    } catch (error) {
-      this.presetError = `Couldn't save preset: ${errorMessage(error)}`;
-      return false;
-    }
-  }
-
-  async renamePreset(newName: string): Promise<boolean> {
-    const settings = this.settings;
-    const preset = this.preset;
-    if (!settings || !preset) {
-      return false;
-    }
-    const trimmed = newName.trim();
-    if (!trimmed) {
-      this.presetError = "Preset name cannot be empty.";
-      return false;
-    }
-    this.presetError = null;
-    const updated = { ...preset, name: trimmed };
-    try {
-      const newSlug = await renamePresetRequest(
-        settings.activePreset,
-        trimmed,
-        updated,
-      );
-      this.preset = updated;
-      if (newSlug !== settings.activePreset) {
-        this.settings = { ...settings, activePreset: newSlug };
-      }
-      this.presetDirty = false;
-      await this.refreshPresets();
-      return true;
-    } catch (error) {
-      this.presetError = `Couldn't rename preset: ${errorMessage(error)}`;
-      return false;
-    }
-  }
-
-  async deletePreset(slug: string): Promise<boolean> {
-    const settings = this.settings;
-    if (!settings) {
-      return false;
-    }
-    this.presetError = null;
-    try {
-      const nextActive = await deletePresetRequest(slug);
-      if (nextActive !== null) {
-        const nextPreset = await loadPresetRequest(nextActive);
-        this.settings = { ...settings, activePreset: nextActive };
-        this.preset = nextPreset;
-        this.presetDirty = false;
-      }
-      await this.refreshPresets();
-      if (nextActive !== null) {
-        this.scheduleAutoProofread();
-      }
-      return true;
-    } catch (error) {
-      this.presetError = `Couldn't delete preset: ${errorMessage(error)}`;
-      return false;
-    }
+  closeOptionsPopover(): void {
+    this.optionsPopoverOpen = false;
   }
 
   private shouldAutoProofread(): boolean {
     return Boolean(
       this.settings &&
-        this.preset &&
         this.inputText.trim().length > 0 &&
         this.lastProofreadText === this.inputText,
     );
@@ -1742,6 +1372,7 @@ export class AppStore {
   }
 
   async persistSettings(settings: Settings): Promise<void> {
+    await this.settingsSaveChain;
     await saveSettings(settings);
     this.settings = settings;
     this.error = null;

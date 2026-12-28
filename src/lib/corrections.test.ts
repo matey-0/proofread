@@ -24,8 +24,6 @@ function correction(
     category: "style",
     severity: "low",
     explanation: null,
-    suggestions: [],
-    needsReview: false,
     optional,
     warnings: [],
   };

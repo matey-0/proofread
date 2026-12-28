@@ -482,7 +482,7 @@ where
 {
     if model.trim().is_empty() {
         return Err(LlmError::InvalidConfig(
-            "No model is selected for this mode. Open settings and choose one.".to_owned(),
+            "No model is selected. Open settings and choose a model.".to_owned(),
         ));
     }
     let url = chat_endpoint(&provider.base_url)?;

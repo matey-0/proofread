@@ -216,14 +216,13 @@
       return;
     }
 
-    const preset = app.preset;
     const settings = app.settings;
-    if (!preset || !settings) {
+    if (!settings) {
       return;
     }
 
     try {
-      const result = await lint(text, preset, settings);
+      const result = await lint(text, settings);
       if (token !== activeRequest || view !== editor) {
         return;
       }
@@ -293,8 +292,7 @@
   });
 
   $effect(() => {
-    // Re-run lint when the preset or settings change.
-    void app.preset;
+    // Re-run lint when the settings change.
     void app.settings;
     if (!mounted || !view) {
       return;
@@ -303,7 +301,7 @@
   });
 
   $effect(() => {
-    // Basic mode and the Proofread button ask for an immediate lint pass.
+    // The Proofread button asks for an immediate lint pass.
     const nonce = app.lintNonce;
     if (nonce === handledLintNonce) {
       return;

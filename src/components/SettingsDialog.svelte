@@ -6,7 +6,6 @@
   import type {
     DecisionModelConfig,
     DecisionTestResult,
-    Mode,
     Provider,
     Settings,
     Theme,
@@ -23,12 +22,6 @@
     lookup: string;
   }
 
-  type ModeSlot = "standard" | "best";
-  const modeSlots: { slot: ModeSlot; label: string }[] = [
-    { slot: "standard", label: "Standard" },
-    { slot: "best", label: "Best" },
-  ];
-
   let dialogEl = $state<HTMLDivElement | undefined>();
   let previouslyFocused: HTMLElement | null = null;
   let nextKey = 0;
@@ -39,21 +32,16 @@
       ? initial.providers.map((provider) => ({ ...provider, key: nextKey++ }))
       : [],
   );
-  let modes = $state<{ standard: { provider: string; model: string }; best: { provider: string; model: string } }>(
+  let target = $state<{ provider: string; model: string }>(
     initial
-      ? {
-          standard: { ...initial.modes.standard },
-          best: { ...initial.modes.best },
-        }
-      : { standard: { provider: "", model: "" }, best: { provider: "", model: "" } },
+      ? { provider: initial.provider, model: initial.model }
+      : { provider: "", model: "" },
   );
   let decision = $state<DecisionModelConfig>(
     initial
       ? { ...initial.decisionModel }
       : { enabled: false, provider: "", model: "" },
   );
-  const activePreset = initial?.activePreset ?? "default-uk";
-  const activeMode: Mode = initial?.activeMode ?? "best";
   let theme = $state<Theme>(initial?.theme ?? "system");
   const themeOptions: { value: Theme; label: string }[] = [
     { value: "system", label: "System" },
@@ -188,13 +176,12 @@
     }
   }
 
-  const modeRows = $derived(
-    modeSlots.map((entry) => ({
-      ...entry,
-      provider: providers.find((item) => item.id === modes[entry.slot].provider) ?? null,
-      state: modelStateForProvider(modes[entry.slot].provider),
-    })),
-  );
+  const proofreadRow = $derived({
+    provider: providers.find((item) => item.id === target.provider) ?? null,
+    state: modelStateForProvider(target.provider),
+  });
+
+  const proofreadModels = $derived(modelOptionsFor(target.provider, target.model));
 
   const decisionRow = $derived({
     provider: providers.find((item) => item.id === decision.provider) ?? null,
@@ -274,10 +261,6 @@
     return options;
   }
 
-  function modelOptions(slot: ModeSlot): string[] {
-    return modelOptionsFor(modes[slot].provider, modes[slot].model);
-  }
-
   function chooseDecisionProvider(nextProviderId: string): void {
     const previous = decision.provider;
     invalidateTest();
@@ -296,10 +279,8 @@
     invalidateTest();
     provider.id = nextId;
     if (previous !== nextId) {
-      for (const slot of ["standard", "best"] as const) {
-        if (modes[slot].provider === previous) {
-          modes[slot].provider = nextId;
-        }
+      if (target.provider === previous) {
+        target.provider = nextId;
       }
       if (decision.provider === previous) {
         decision.provider = nextId;
@@ -323,11 +304,9 @@
     modelStates = nextStates;
 
     const fallback = providers[0]?.id ?? "";
-    for (const slot of ["standard", "best"] as const) {
-      if (modes[slot].provider === provider.id) {
-        modes[slot].provider = fallback;
-        modes[slot].model = "";
-      }
+    if (target.provider === provider.id) {
+      target.provider = fallback;
+      target.model = "";
     }
     if (decision.provider === provider.id) {
       decision.provider = fallback;
@@ -343,11 +322,6 @@
       bearerToken: null,
     };
     providers = [...providers, provider];
-    for (const slot of ["standard", "best"] as const) {
-      if (!modes[slot].provider) {
-        modes[slot].provider = "";
-      }
-    }
   }
 
   function setProviderField(
@@ -369,11 +343,11 @@
     void loadModels(provider);
   }
 
-  function chooseModeProvider(slot: ModeSlot, nextProviderId: string): void {
-    const previous = modes[slot].provider;
-    modes[slot].provider = nextProviderId;
+  function chooseProofreadProvider(nextProviderId: string): void {
+    const previous = target.provider;
+    target.provider = nextProviderId;
     if (previous !== nextProviderId) {
-      modes[slot].model = "";
+      target.model = "";
     }
     const provider = providers.find((item) => item.id === nextProviderId);
     if (provider) {
@@ -405,12 +379,10 @@
         return;
       }
     }
-    for (const slot of ["standard", "best"] as const) {
-      modes[slot].provider = modes[slot].provider.trim();
-      if (!seen.has(modes[slot].provider)) {
-        modes[slot].provider = providers[0]?.id.trim() ?? "";
-        modes[slot].model = "";
-      }
+    target.provider = target.provider.trim();
+    if (!seen.has(target.provider)) {
+      target.provider = providers[0]?.id.trim() ?? "";
+      target.model = "";
     }
     decision.provider = decision.provider.trim();
     if (!seen.has(decision.provider)) {
@@ -427,20 +399,20 @@
             ? provider.bearerToken.trim()
             : null,
       })),
-      modes: {
-        standard: { ...modes.standard },
-        best: { ...modes.best },
-      },
+      provider: target.provider,
+      model: target.model,
       decisionModel: {
         enabled: decision.enabled,
         provider: decision.provider,
         model: decision.model.trim(),
       },
-      activePreset,
-      activeMode,
       theme,
       valePath,
       requestTimeoutSec,
+      context: initial?.context ?? "Use Oxford commas",
+      enableHarper: initial?.enableHarper ?? true,
+      enableVale: initial?.enableVale ?? true,
+      groundWithLinters: initial?.groundWithLinters ?? true,
     };
 
     saving = true;
@@ -578,66 +550,63 @@
       </section>
 
       <section class="section">
-        <h3>Models</h3>
-        {#each modeRows as row (row.slot)}
-          <div class="mode-row">
-            <span class="mode-label">{row.label}</span>
-            <label>
-              <span>Provider</span>
+        <h3>Proofreading model</h3>
+        <div class="model-row">
+          <label>
+            <span>Provider</span>
+            <select
+              value={target.provider}
+              onchange={(event) =>
+                chooseProofreadProvider(
+                  (event.currentTarget as HTMLSelectElement).value,
+                )}
+            >
+              {#each providers as option (option.key)}
+                <option value={option.id}>{option.id || "(unnamed)"}</option>
+              {/each}
+            </select>
+          </label>
+          <label class="model-field">
+            <span>Model</span>
+            <div class="model-picker">
               <select
-                value={modes[row.slot].provider}
+                value={target.model}
+                title={target.model}
                 onchange={(event) =>
-                  chooseModeProvider(
-                    row.slot,
-                    (event.currentTarget as HTMLSelectElement).value,
-                  )}
+                  (target.model = (event.currentTarget as HTMLSelectElement).value)}
               >
-                {#each providers as option (option.key)}
-                  <option value={option.id}>{option.id || "(unnamed)"}</option>
+                <option value="">Select a model</option>
+                {#each proofreadModels as model (model)}
+                  <option value={model}>{model}</option>
                 {/each}
               </select>
-            </label>
-            <label class="model-field">
-              <span>Model</span>
-              <div class="model-picker">
-                <select
-                  value={modes[row.slot].model}
-                  title={modes[row.slot].model}
-                  onchange={(event) =>
-                    (modes[row.slot].model = (event.currentTarget as HTMLSelectElement).value)}
-                >
-                  <option value="">Select a model</option>
-                  {#each modelOptions(row.slot) as model (model)}
-                    <option value={model}>{model}</option>
-                  {/each}
-                </select>
-                <button
-                  type="button"
-                  class="ghost refresh"
-                  disabled={!row.provider ||
-                    !row.provider.baseUrl.trim() ||
-                    row.state?.status === "loading"}
-                  onclick={() => row.provider && loadModels(row.provider, true)}
-                >
-                  {row.state?.status === "loading" ? "Loading…" : "Refresh"}
-                </button>
-              </div>
-            </label>
-            {#if row.state?.status === "error"}
-              <div class="field-note error-note">
-                <span>Couldn't load models. Check the base URL and try refreshing.</span>
-                <details class="error-details">
-                  <summary>Details</summary>
-                  <span>{row.state.error}</span>
-                </details>
-              </div>
-            {:else if row.state?.status === "ready" && row.state.models.length === 0}
-              <p class="field-note">The server returned no models.</p>
-            {:else if !row.provider}
-              <p class="field-note">Choose a provider for {row.label} mode.</p>
-            {/if}
-          </div>
-        {/each}
+              <button
+                type="button"
+                class="ghost refresh"
+                disabled={!proofreadRow.provider ||
+                  !proofreadRow.provider.baseUrl.trim() ||
+                  proofreadRow.state?.status === "loading"}
+                onclick={() =>
+                  proofreadRow.provider && loadModels(proofreadRow.provider, true)}
+              >
+                {proofreadRow.state?.status === "loading" ? "Loading…" : "Refresh"}
+              </button>
+            </div>
+          </label>
+          {#if proofreadRow.state?.status === "error"}
+            <div class="field-note error-note">
+              <span>Couldn't load models. Check the base URL and try refreshing.</span>
+              <details class="error-details">
+                <summary>Details</summary>
+                <span>{proofreadRow.state.error}</span>
+              </details>
+            </div>
+          {:else if proofreadRow.state?.status === "ready" && proofreadRow.state.models.length === 0}
+            <p class="field-note">The server returned no models.</p>
+          {:else if !proofreadRow.provider}
+            <p class="field-note">Choose a provider for proofreading.</p>
+          {/if}
+        </div>
       </section>
 
       <section class="section">
@@ -655,10 +624,10 @@
           <span>Ask a decision model whether LLM changes are needed</span>
         </label>
         <p class="section-note">
-          Best mode only. Runs after proofreading on every eligible change; changes it questions start rejected. Never checks capitalisation, punctuation, whitespace or typography, Harper spelling/grammar fixes, or small single-word typo fixes.
+          Runs after proofreading on every eligible change; changes it questions start rejected. Never checks capitalisation, punctuation, whitespace or typography, Harper spelling/grammar fixes, or small single-word typo fixes.
         </p>
-        <div class="mode-row decision-row">
-          <span class="mode-label">Decision</span>
+        <div class="model-row decision-row">
+          <span class="model-label">Decision</span>
           <label>
             <span>Provider</span>
             <select
@@ -829,7 +798,7 @@
           {/if}
         </div>
         <p class="section-note">
-          Uses the selected provider's /v1/systemone decision endpoint in Best mode.
+          Uses the selected provider's /v1/systemone decision endpoint.
         </p>
       </section>
 
@@ -840,9 +809,6 @@
           <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd><span>Paste and proofread</span></div>
           <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd><span>Copy corrected text</span></div>
           <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>,</kbd><span>Open settings</span></div>
-          <div class="shortcut"><kbd>Alt</kbd>+<kbd>1</kbd><span>Basic mode</span></div>
-          <div class="shortcut"><kbd>Alt</kbd>+<kbd>2</kbd><span>Standard mode</span></div>
-          <div class="shortcut"><kbd>Alt</kbd>+<kbd>3</kbd><span>Best mode</span></div>
           <div class="shortcut"><kbd>Esc</kbd><span>Close popovers and dialogs</span></div>
         </div>
       </section>
@@ -1020,9 +986,9 @@
     outline-offset: -1px;
   }
 
-  .mode-row {
+  .model-row {
     display: grid;
-    grid-template-columns: 76px 1fr 1.4fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
     gap: 8px;
     align-items: end;
   }
@@ -1031,7 +997,7 @@
     grid-template-columns: 76px minmax(0, 1fr) minmax(0, 2fr);
   }
 
-  .mode-label {
+  .model-label {
     font-size: 14px;
     padding-bottom: 6px;
   }
@@ -1124,7 +1090,7 @@
   }
 
   .field-note {
-    grid-column: 2 / -1;
+    grid-column: 1 / -1;
     margin: 0;
     font-size: 12px;
     color: var(--text-muted);
@@ -1312,7 +1278,7 @@
       grid-template-columns: 1fr;
     }
 
-    .mode-row,
+    .model-row,
     .decision-row {
       grid-template-columns: 1fr;
     }

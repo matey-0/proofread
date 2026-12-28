@@ -6,7 +6,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::presets::Preset;
+use crate::settings::Settings;
+
+const VALE_CONFIG: &str = "vale/default-uk.ini";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
@@ -71,20 +73,20 @@ pub struct LintResult {
 /// Harper and Vale are independent: a missing or failing Vale installation
 /// produces a notice and never prevents Harper diagnostics from being
 /// returned. All offsets in the result are UTF-16 code unit offsets.
-pub fn lint_text(
-    config_dir: &Path,
-    text: &str,
-    preset: &Preset,
-    vale_path: Option<&str>,
-) -> LintResult {
+pub fn lint_text(config_dir: &Path, text: &str, settings: &Settings) -> LintResult {
     let mut diagnostics = Vec::new();
-    if preset.enable_harper {
-        diagnostics.extend(harper::lint(text, preset.language));
+    if settings.enable_harper {
+        diagnostics.extend(harper::lint(text));
     }
 
     let mut vale_notice = None;
-    if preset.enable_vale {
-        match vale::lint(config_dir, text, &preset.vale_config, vale_path) {
+    if settings.enable_vale {
+        match vale::lint(
+            config_dir,
+            text,
+            VALE_CONFIG,
+            settings.vale_path.as_deref(),
+        ) {
             Ok(vale_diagnostics) => diagnostics.extend(vale_diagnostics),
             Err(notice) => vale_notice = Some(notice),
         }
@@ -101,7 +103,6 @@ pub fn lint_text(
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
-    use crate::presets::Preset;
     use crate::test_temp_dir;
 
     fn utf16_slice(text: &str, start: usize, end: usize) -> String {
@@ -112,11 +113,11 @@ mod tests {
     #[test]
     fn disabled_linters_return_nothing() {
         let dir = test_temp_dir("lint-disabled");
-        let mut preset = Preset::default();
-        preset.enable_harper = false;
-        preset.enable_vale = false;
+        let mut settings = Settings::default();
+        settings.enable_harper = false;
+        settings.enable_vale = false;
 
-        let result = lint_text(&dir, "This is an test.", &preset, None);
+        let result = lint_text(&dir, "This is an test.", &settings);
         assert!(result.diagnostics.is_empty());
         assert_eq!(result.vale_notice, None);
     }
@@ -124,11 +125,11 @@ mod tests {
     #[test]
     fn harper_runs_without_vale_and_offsets_are_utf16() {
         let dir = test_temp_dir("lint-harper-only");
-        let mut preset = Preset::default();
-        preset.enable_vale = false;
+        let mut settings = Settings::default();
+        settings.enable_vale = false;
 
         let text = "😀 This is teh best.";
-        let result = lint_text(&dir, text, &preset, None);
+        let result = lint_text(&dir, text, &settings);
         assert_eq!(result.vale_notice, None);
         assert!(!result.diagnostics.is_empty());
         assert!(
@@ -150,42 +151,31 @@ mod tests {
     }
 
     #[test]
-    fn preset_language_controls_harper_dialect() {
-        let dir = test_temp_dir("lint-dialect");
+    fn harper_toggle_controls_harper_diagnostics() {
+        let dir = test_temp_dir("lint-harper-toggle");
         let text = "The colour is nice.";
-        let mut preset = Preset::default();
-        preset.enable_vale = false;
+        let mut settings = Settings::default();
+        settings.enable_vale = false;
 
-        let british = lint_text(&dir, text, &preset, None);
+        let on = lint_text(&dir, text, &settings);
         assert!(
-            british.diagnostics.iter().all(|diagnostic| {
+            on.diagnostics.iter().all(|diagnostic| {
                 utf16_slice(text, diagnostic.start, diagnostic.end) != "colour"
             })
         );
 
-        preset.language = crate::presets::Language::EnUs;
-        let american = lint_text(&dir, text, &preset, None);
-        assert!(american.diagnostics.iter().any(|diagnostic| {
-            diagnostic.source == DiagnosticSource::Harper
-                && utf16_slice(text, diagnostic.start, diagnostic.end) == "colour"
-        }));
-
-        preset.enable_harper = false;
-        let harper_off = lint_text(&dir, text, &preset, None);
-        assert!(harper_off.diagnostics.is_empty());
+        settings.enable_harper = false;
+        let off = lint_text(&dir, text, &settings);
+        assert!(off.diagnostics.is_empty());
     }
 
     #[test]
     fn vale_toggle_controls_vale_notice() {
         let dir = test_temp_dir("lint-vale-toggle");
-        let mut preset = Preset::default();
-        preset.enable_vale = false;
-        let result = lint_text(
-            &dir,
-            "This is teh best.",
-            &preset,
-            Some("/definitely/not/a/real/vale-binary"),
-        );
+        let mut settings = Settings::default();
+        settings.enable_vale = false;
+        settings.vale_path = Some("/definitely/not/a/real/vale-binary".to_owned());
+        let result = lint_text(&dir, "This is teh best.", &settings);
         assert_eq!(result.vale_notice, None);
         assert!(!result.diagnostics.is_empty());
     }
@@ -193,17 +183,11 @@ mod tests {
     #[test]
     fn missing_vale_is_a_notice_not_a_failure() {
         let dir = test_temp_dir("lint-vale-missing");
-        let mut preset = Preset::default();
-        preset.enable_harper = true;
-        preset.enable_vale = true;
+        let mut settings = Settings::default();
+        settings.vale_path = Some("/definitely/not/a/real/vale-binary".to_owned());
 
         let text = "This is teh best.";
-        let result = lint_text(
-            &dir,
-            text,
-            &preset,
-            Some("/definitely/not/a/real/vale-binary"),
-        );
+        let result = lint_text(&dir, text, &settings);
         let notice = result
             .vale_notice
             .expect("missing Vale should produce a notice");

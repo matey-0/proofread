@@ -8,8 +8,6 @@
   const sentenceTotal = $derived(
     voice ? voice.activeSentences + voice.passiveSentences : 0,
   );
-  const isBasic = $derived(app.settings?.activeMode === "basic");
-
   function capitalize(label: string): string {
     return label.length > 0 ? label[0].toUpperCase() + label.slice(1) : label;
   }
@@ -18,9 +16,6 @@
     return count === 1 ? "sentence" : "sentences";
   }
 
-  function applyAdvice(suggestion: { replacement: string }): void {
-    void app.copyText(suggestion.replacement);
-  }
 </script>
 
 <div class="tab-body">
@@ -36,21 +31,17 @@
     {:else if app.styleState.status === "error"}
       <div class="error-line" role="alert">
         <span>{app.styleState.error ?? "Tone analysis failed."}</span>
-        {#if app.settings?.activeMode !== "basic"}
-          <button
-            type="button"
-            class="link-button"
-            disabled={app.correctionsStale}
-            onclick={() => app.retryStyleAnalysis()}
-          >
-            Retry
-          </button>
-        {/if}
+        <button
+          type="button"
+          class="link-button"
+          disabled={app.correctionsStale}
+          onclick={() => app.retryStyleAnalysis()}
+        >
+          Retry
+        </button>
       </div>
     {:else if app.correctionsStale}
       <p class="muted">Re-run proofread to analyse tone.</p>
-    {:else if app.settings?.activeMode === "basic"}
-      <p class="muted">Tone analysis needs Standard or Best mode.</p>
     {:else}
       <div class="tone-start">
         <p class="muted">Tone analysis hasn't run yet. It uses one extra model call.</p>
@@ -62,38 +53,6 @@
           Analyse tone
         </button>
       </div>
-    {/if}
-  </article>
-
-  <article class="card">
-    <h3>Linter style advice</h3>
-    {#if app.styleAdvice.length > 0}
-      <ul class="advice-list">
-        {#each app.styleAdvice as advice (advice.id)}
-          <li class="advice-item">
-            <span class="advice-explanation">{advice.explanation}</span>
-            {#if advice.suggestions.length > 0}
-              <span class="advice-suggestions">
-                {#each advice.suggestions as suggestion, index (index)}
-                  <button
-                    type="button"
-                    class="advice-suggestion"
-                    onclick={() => applyAdvice(suggestion)}
-                  >
-                    {suggestion.label}
-                  </button>
-                {/each}
-              </span>
-            {/if}
-          </li>
-        {/each}
-      </ul>
-    {:else}
-      <p class="muted">
-        {isBasic
-          ? "The linters found no style advice."
-          : "Style advice from the linters appears here in Basic mode."}
-      </p>
     {/if}
   </article>
 
@@ -331,55 +290,6 @@
   .link-button:disabled {
     opacity: 0.45;
     cursor: default;
-  }
-
-  .advice-list {
-    margin: 10px 0 0;
-    padding: 0;
-    list-style: none;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .advice-item {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 8px;
-    padding: 8px 10px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--bg);
-  }
-
-  .advice-explanation {
-    flex: 1 1 auto;
-    font-size: 12.5px;
-    line-height: 1.5;
-    color: var(--text);
-  }
-
-  .advice-suggestions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .advice-suggestion {
-    height: 22px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--bg-output);
-    color: var(--text);
-    font: inherit;
-    font-size: 11.5px;
-    cursor: pointer;
-  }
-
-  .advice-suggestion:hover {
-    border-color: var(--accent);
   }
 
   button:focus-visible {

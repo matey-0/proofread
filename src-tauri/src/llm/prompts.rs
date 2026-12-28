@@ -1,7 +1,7 @@
 //! Prompt construction. All model instructions live in this file.
 //!
-//! Each preset field maps to one sentence. `tests` below hold full prompt
-//! snapshots; changing any prompt text requires updating those snapshots.
+//! `tests` below hold full prompt snapshots; changing any prompt text requires
+//! updating those snapshots.
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -10,79 +10,13 @@ use crate::analysis::repetition::RepetitionReviewItem;
 use crate::analysis::voice::VoiceStats;
 use crate::diff::Correction;
 use crate::lint::{Category, Diagnostic};
-use crate::presets::{CorrectionLevel, Formality, Language, Preset, ReadingLevel, WritingStyle};
 
-pub fn language_name(language: Language) -> &'static str {
-    match language {
-        Language::EnGb => "English (UK)",
-        Language::EnUs => "English (US)",
-        Language::EnCa => "English (Canada)",
-        Language::EnAu => "English (Australia)",
-    }
-}
+/// Fixed Light proofreading instruction. The app always proofreads UK English
+/// with these light-touch rules.
+const CORRECTION_INSTRUCTION: &str = "Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text; only correct errors.";
 
-pub fn correction_instruction(level: CorrectionLevel) -> &'static str {
-    match level {
-        CorrectionLevel::Light => {
-            "Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors."
-        }
-        CorrectionLevel::Standard => {
-            "Fix all errors and make small changes that improve clarity and readability. Keep sentence structure where it works."
-        }
-        CorrectionLevel::Comprehensive => {
-            "Edit thoroughly, including style, tone, flow and concision, while keeping the author’s meaning."
-        }
-    }
-}
-
-pub fn formality_instruction(formality: Formality) -> &'static str {
-    match formality {
-        Formality::Standard => "Use a standard, neutral register.",
-        Formality::Formal => "Use a formal, professional register.",
-        Formality::Informal => "Use an informal, conversational register.",
-    }
-}
-
-pub fn reading_level_instruction(level: ReadingLevel) -> Option<String> {
-    match level {
-        ReadingLevel::Std => None,
-        ReadingLevel::C2 => Some("Do not simplify vocabulary or sentence structure.".to_owned()),
-        ReadingLevel::A1
-        | ReadingLevel::A2
-        | ReadingLevel::B1
-        | ReadingLevel::B2
-        | ReadingLevel::C1 => Some(format!(
-            "Prefer vocabulary and structures appropriate to CEFR {level:?}."
-        )),
-    }
-}
-
-pub fn writing_style_instruction(style: WritingStyle) -> &'static str {
-    match style {
-        WritingStyle::General => "Keep a general-purpose style suitable for any audience.",
-        WritingStyle::Academic => {
-            "Use an academic register: precise, evidence-oriented and restrained."
-        }
-        WritingStyle::Business => "Use a clear, professional business style.",
-        WritingStyle::Casual => "Keep a casual, relaxed tone.",
-        WritingStyle::Creative => {
-            "Allow creative expression and vivid phrasing without changing meaning."
-        }
-        WritingStyle::Email => "Write like a clear, courteous email.",
-    }
-}
-
-/// Temperature by correction level, overridable per preset.
-pub fn temperature_for(preset: &Preset) -> f64 {
-    if let Some(temperature) = preset.temperature {
-        return temperature;
-    }
-    match preset.correction_level {
-        CorrectionLevel::Light => 0.1,
-        CorrectionLevel::Standard => 0.3,
-        CorrectionLevel::Comprehensive => 0.5,
-    }
-}
+/// Temperature used for proofreading requests.
+pub const PROOFREAD_TEMPERATURE: f64 = 0.1;
 
 fn utf16_slice(text: &str, start: usize, end: usize) -> String {
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -137,61 +71,54 @@ fn has_substantive_overlap(diagnostic: &Diagnostic, diagnostics: &[Diagnostic]) 
         })
 }
 
-/// Build the system prompt for a preset, optionally grounding it with the
-/// diagnostics found by the rule-based checkers.
-pub fn build_system_prompt(preset: &Preset, text: &str, diagnostics: &[Diagnostic]) -> String {
-    build_system_prompt_inner(preset, text, diagnostics, false)
+/// Build the system prompt, optionally grounding it with the diagnostics found
+/// by the rule-based checkers.
+pub fn build_system_prompt(
+    context: &str,
+    ground_with_linters: bool,
+    text: &str,
+    diagnostics: &[Diagnostic],
+) -> String {
+    build_system_prompt_inner(context, ground_with_linters, text, diagnostics, false)
 }
 
 /// Stricter variant used for the single retry when a model wrapped its answer
 /// in fences, added a preamble or changed the length too much.
 pub fn build_retry_system_prompt(
-    preset: &Preset,
+    context: &str,
+    ground_with_linters: bool,
     text: &str,
     diagnostics: &[Diagnostic],
 ) -> String {
-    build_system_prompt_inner(preset, text, diagnostics, true)
+    build_system_prompt_inner(context, ground_with_linters, text, diagnostics, true)
 }
 
 fn build_system_prompt_inner(
-    preset: &Preset,
+    context: &str,
+    ground_with_linters: bool,
     text: &str,
     diagnostics: &[Diagnostic],
     strict: bool,
 ) -> String {
     let mut prompt = String::new();
-    prompt.push_str("You are a meticulous proofreader and editor. Language/dialect: ");
-    prompt.push_str(language_name(preset.language));
-    prompt.push_str(".\n");
+    prompt.push_str("You are a meticulous proofreader and editor. Language/dialect: English (UK).\n");
     prompt.push_str("Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.\n");
     if strict {
         prompt.push_str("Strict reminder: your previous reply included extra text or a code fence. Reply with the corrected text and nothing else.\n");
     }
     prompt.push_str("Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.\n\n");
 
-    prompt.push_str("Correction level: ");
-    prompt.push_str(correction_instruction(preset.correction_level));
-    prompt.push('\n');
-    prompt.push_str("Formality: ");
-    prompt.push_str(formality_instruction(preset.formality));
-    prompt.push('\n');
-    if let Some(reading_level) = reading_level_instruction(preset.reading_level) {
-        prompt.push_str("Target reading level: ");
-        prompt.push_str(&reading_level);
-        prompt.push('\n');
-    }
-    prompt.push_str("Writing style: ");
-    prompt.push_str(writing_style_instruction(preset.writing_style));
+    prompt.push_str(CORRECTION_INSTRUCTION);
     prompt.push('\n');
 
-    let context = preset.context.trim();
+    let context = context.trim();
     if !context.is_empty() {
         prompt.push_str("\nUser rules (highest priority, follow exactly): ");
         prompt.push_str(context);
         prompt.push('\n');
     }
 
-    if preset.ground_with_linters && !diagnostics.is_empty() {
+    if ground_with_linters && !diagnostics.is_empty() {
         prompt.push_str("\nA rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. A capitalisation hint on an unrecognised word is not a fix: infer the intended word from the sentence rather than just capitalising it. The user rules take priority:\n");
         for diagnostic in diagnostics {
             let hide_suggestions = has_substantive_overlap(diagnostic, diagnostics);
@@ -316,17 +243,15 @@ pub fn repetition_response_schema() -> Value {
 }
 
 /// System prompt for the on-demand Style tab tone analysis.
-pub fn build_style_system_prompt(preset: &Preset) -> String {
-    format!(
-        "You are a writing-style analyst. Language/dialect: {}.
+pub fn build_style_system_prompt() -> String {
+    "You are a writing-style analyst. Language/dialect: English (UK).
 Analyse the tone of the text and the voice statistics supplied by the app. Return ONLY a JSON object with this exact shape:
-{{\"tone\":{{\"label\":\"informal|neutral|formal\",\"description\":\"string\"}},\"voiceNote\":\"string\"}}
+{\"tone\":{\"label\":\"informal|neutral|formal\",\"description\":\"string\"},\"voiceNote\":\"string\"}
 tone.label must be exactly one lowercase word: informal, neutral or formal.
 tone.description is one concise sentence explaining the overall tone and citing specific features from the text (for example its words, phrasing, punctuation or sentence structure).
 voiceNote is one concise sentence about the active/passive voice mix. Treat the supplied percentages as authoritative and do not invent different numbers.
-Do not rewrite the text. Do not add markdown fences or commentary.",
-        language_name(preset.language)
-    )
+Do not rewrite the text. Do not add markdown fences or commentary."
+        .to_owned()
 }
 
 /// User message for the Style pass: the text plus locally computed voice stats.
@@ -340,16 +265,14 @@ pub fn build_style_user_message(text: &str, voice: &VoiceStats) -> String {
 }
 
 /// System prompt for the non-blocking Stage D explanation pass.
-pub fn build_explanation_system_prompt(preset: &Preset) -> String {
-    format!(
-        "You are a meticulous editor summarising proofreading changes. Language/dialect: {}.
+pub fn build_explanation_system_prompt() -> String {
+    "You are a meticulous editor summarising proofreading changes. Language/dialect: English (UK).
 Return ONLY a JSON object with this exact shape:
-{{\"summary\":\"string\",\"reasons\":[{{\"hunkId\":\"string\",\"reason\":\"string\"}}]}}
+{\"summary\":\"string\",\"reasons\":[{\"hunkId\":\"string\",\"reason\":\"string\"}]}
 summary is one concise sentence describing the overall changes.
 reasons lists one short reason for each hunk id explaining what changed and why. Use the exact hunkId strings supplied by the user and omit hunks that need no reason.
-Do not rewrite the text. Do not add markdown fences or commentary.",
-        language_name(preset.language)
-    )
+Do not rewrite the text. Do not add markdown fences or commentary."
+        .to_owned()
 }
 
 /// User message for the explanation pass: the ordered list of correction hunks.
@@ -389,27 +312,8 @@ pub fn build_probe_questions() -> Value {
     })
 }
 
-/// Decision question for the Light correction level.
-pub const LIGHT_DECISION_QUESTION: &str = "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.";
-
-/// Decision question for the Standard correction level.
-pub const STANDARD_DECISION_QUESTION: &str =
-    "Is the proposed version clearly easier to read while keeping the author's meaning and voice?";
-
-/// Decision question for the Comprehensive correction level.
-pub const COMPREHENSIVE_DECISION_QUESTION: &str =
-    "Does the proposed version change what the author means?";
-
-/// Backwards-compatible alias for the original single question.
-pub const DECISION_QUESTION: &str = LIGHT_DECISION_QUESTION;
-
-pub fn decision_question(level: CorrectionLevel) -> &'static str {
-    match level {
-        CorrectionLevel::Light => LIGHT_DECISION_QUESTION,
-        CorrectionLevel::Standard => STANDARD_DECISION_QUESTION,
-        CorrectionLevel::Comprehensive => COMPREHENSIVE_DECISION_QUESTION,
-    }
-}
+/// Decision question for the fixed Light proofreading rules.
+pub const DECISION_QUESTION: &str = "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.";
 
 /// One correction's original and changed sentence context for the optional
 /// decision check.
@@ -431,23 +335,22 @@ pub fn build_decision_state(items: &[DecisionPromptItem]) -> String {
         .unwrap_or_else(|_| "{\"changes\":[]}".to_owned())
 }
 
-/// Instructions for one `noul` decision question at the given correction level.
-pub fn decision_instructions(level: CorrectionLevel, id: &str) -> String {
+/// Instructions for one `noul` decision question.
+pub fn decision_instructions(id: &str) -> String {
     format!(
-        "{}\n\nJudge change “{id}” using its originalSentence and changedSentence in the state.",
-        decision_question(level)
+        "{DECISION_QUESTION}\n\nJudge change “{id}” using its originalSentence and changedSentence in the state."
     )
 }
 
 /// Build the `questions` map for the System One decision endpoint.
-pub fn build_decision_questions(items: &[DecisionPromptItem], level: CorrectionLevel) -> Value {
+pub fn build_decision_questions(items: &[DecisionPromptItem]) -> Value {
     let mut questions = serde_json::Map::new();
     for item in items {
         questions.insert(
             item.id.clone(),
             json!({
                 "type": "noul",
-                "instructions": decision_instructions(level, &item.id),
+                "instructions": decision_instructions(&item.id),
             }),
         );
     }
@@ -542,18 +445,19 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_snapshot_default_preset_with_grounding() {
-        let preset = Preset::default();
-        let prompt = build_system_prompt(&preset, "This is teh best.", &[sample_diagnostic()]);
+    fn system_prompt_snapshot_with_grounding() {
+        let prompt = build_system_prompt(
+            "Use Oxford commas",
+            true,
+            "This is teh best.",
+            &[sample_diagnostic()],
+        );
         let expected = "\
 You are a meticulous proofreader and editor. Language/dialect: English (UK).
 Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
-Correction level: Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
-Formality: Use a standard, neutral register.
-Target reading level: Do not simplify vocabulary or sentence structure.
-Writing style: Keep a general-purpose style suitable for any audience.
+Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text; only correct errors.
 
 User rules (highest priority, follow exactly): Use Oxford commas
 
@@ -564,62 +468,42 @@ A rule-based checker found these issues. Treat them as hints, not orders: judge 
     }
 
     #[test]
-    fn system_prompt_snapshot_standard_formal_academic_without_grounding() {
-        let mut preset = Preset::default();
-        preset.language = Language::EnUs;
-        preset.formality = Formality::Formal;
-        preset.reading_level = ReadingLevel::B1;
-        preset.writing_style = WritingStyle::Academic;
-        preset.correction_level = CorrectionLevel::Standard;
-        preset.context = "Avoid contractions".to_owned();
-        preset.ground_with_linters = false;
-
-        let prompt = build_system_prompt(&preset, "Some text.", &[sample_diagnostic()]);
+    fn system_prompt_snapshot_grounding_off_omits_diagnostics() {
+        let prompt = build_system_prompt(
+            "Use Oxford commas",
+            false,
+            "This is teh best.",
+            &[sample_diagnostic()],
+        );
         let expected = "\
-You are a meticulous proofreader and editor. Language/dialect: English (US).
+You are a meticulous proofreader and editor. Language/dialect: English (UK).
 Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
-Correction level: Fix all errors and make small changes that improve clarity and readability. Keep sentence structure where it works.
-Formality: Use a formal, professional register.
-Target reading level: Prefer vocabulary and structures appropriate to CEFR B1.
-Writing style: Use an academic register: precise, evidence-oriented and restrained.
+Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text; only correct errors.
 
-User rules (highest priority, follow exactly): Avoid contractions
+User rules (highest priority, follow exactly): Use Oxford commas
 ";
         assert_eq!(prompt, expected);
     }
 
     #[test]
-    fn standard_reading_level_omits_the_reading_level_line() {
-        let mut preset = Preset::default();
-        preset.reading_level = ReadingLevel::Std;
-        preset.context = String::new();
-        let prompt = build_system_prompt(&preset, "Text.", &[]);
-        assert!(!prompt.contains("Target reading level:"));
-        assert!(!prompt.contains("User rules"));
-        assert!(prompt.contains("Correction level:"));
+    fn system_prompt_snapshot_retry_variant() {
+        let prompt = build_retry_system_prompt("", false, "Hello.", &[]);
+        let expected = "\
+You are a meticulous proofreader and editor. Language/dialect: English (UK).
+Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
+Strict reminder: your previous reply included extra text or a code fence. Reply with the corrected text and nothing else.
+Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
+
+Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text; only correct errors.
+";
+        assert_eq!(prompt, expected);
     }
 
     #[test]
-    fn light_level_rule_forbids_simplifying_even_at_low_reading_levels() {
-        let mut preset = Preset::default();
-        preset.correction_level = CorrectionLevel::Light;
-        preset.reading_level = ReadingLevel::A2;
-        let prompt = build_system_prompt(&preset, "Text.", &[]);
-        assert!(
-            prompt.contains(
-                "Do not simplify the text even when a reading level is set; only correct errors."
-            ),
-            "{prompt}"
-        );
-        assert!(prompt.contains("CEFR A2"));
-    }
-
-    #[test]
-    fn light_level_fixes_clear_errors_and_forbids_unnecessary_word_changes() {
-        let preset = Preset::default();
-        let prompt = build_system_prompt(&preset, "Text.", &[]);
+    fn light_rules_fix_clear_errors_and_forbid_unnecessary_word_changes() {
+        let prompt = build_system_prompt("", false, "Text.", &[]);
         assert!(prompt.contains(
             "Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas."
         ));
@@ -633,15 +517,36 @@ User rules (highest priority, follow exactly): Avoid contractions
         assert!(
             prompt.contains("The Oxford comma rule applies only to lists that already have \"and\" or \"or\".")
         );
+        assert!(prompt.contains("Do not simplify the text; only correct errors."));
         for sample_text in ["The Mill", "The Gadfly", "when I was little", "Spoon"] {
             assert!(!prompt.contains(sample_text), "{prompt}");
         }
     }
 
     #[test]
+    fn prompt_has_no_removed_option_fragments() {
+        let prompt = build_system_prompt("", false, "Text.", &[]);
+        for removed in [
+            "Correction level:",
+            "Formality:",
+            "Target reading level:",
+            "Writing style:",
+        ] {
+            assert!(!prompt.contains(removed), "{prompt}");
+        }
+        assert!(prompt.starts_with(
+            "You are a meticulous proofreader and editor. Language/dialect: English (UK)."
+        ));
+    }
+
+    #[test]
     fn grounding_presents_linter_findings_as_hints() {
-        let preset = Preset::default();
-        let prompt = build_system_prompt(&preset, "This is teh best.", &[sample_diagnostic()]);
+        let prompt = build_system_prompt(
+            "Use Oxford commas",
+            true,
+            "This is teh best.",
+            &[sample_diagnostic()],
+        );
         assert!(prompt.contains(
             "Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong."
         ));
@@ -652,7 +557,6 @@ User rules (highest priority, follow exactly): Avoid contractions
 
     #[test]
     fn grounding_hides_naive_capitalisation_on_a_spelling_overlap() {
-        let preset = Preset::default();
         let diagnostics = vec![
             Diagnostic {
                 source: DiagnosticSource::Harper,
@@ -678,7 +582,12 @@ User rules (highest priority, follow exactly): Avoid contractions
                 rule: None,
             },
         ];
-        let prompt = build_system_prompt(&preset, "tiths is a sentence.", &diagnostics);
+        let prompt = build_system_prompt(
+            "Use Oxford commas",
+            true,
+            "tiths is a sentence.",
+            &diagnostics,
+        );
         assert!(
             !prompt.contains("→ Tiths"),
             "a blind uppercase must never be shown as the fix:\n{prompt}"
@@ -695,10 +604,9 @@ User rules (highest priority, follow exactly): Avoid contractions
 
     #[test]
     fn real_harper_diagnostics_ground_the_first_word_as_a_spelling_error() {
-        let preset = Preset::default();
         let text = "tiths is a typo-ridden sentcince with many errors.";
-        let diagnostics = crate::lint::harper::lint(text, crate::presets::Language::EnGb);
-        let prompt = build_system_prompt(&preset, text, &diagnostics);
+        let diagnostics = crate::lint::harper::lint(text);
+        let prompt = build_system_prompt("Use Oxford commas", true, text, &diagnostics);
         assert!(!prompt.contains("→ Tiths"), "{prompt}");
         assert!(
             prompt.contains("- [Spelling] “tiths”: “tiths” is not a recognised word"),
@@ -707,245 +615,37 @@ User rules (highest priority, follow exactly): Avoid contractions
     }
 
     #[test]
-    fn system_prompt_snapshot_retry_variant() {
-        let mut preset = Preset::default();
-        preset.reading_level = ReadingLevel::Std;
-        preset.context = String::new();
-        let prompt = build_retry_system_prompt(&preset, "Hello.", &[]);
-        let expected = "\
-You are a meticulous proofreader and editor. Language/dialect: English (UK).
-Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
-Strict reminder: your previous reply included extra text or a code fence. Reply with the corrected text and nothing else.
-Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
-
-Correction level: Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
-Formality: Use a standard, neutral register.
-Writing style: Keep a general-purpose style suitable for any audience.
-";
-        assert_eq!(prompt, expected);
-    }
-
-    #[test]
-    fn comprehensive_and_creative_fragments() {
-        let mut preset = Preset::default();
-        preset.correction_level = CorrectionLevel::Comprehensive;
-        preset.writing_style = WritingStyle::Creative;
-        preset.formality = Formality::Informal;
-        preset.language = Language::EnAu;
-        let prompt = build_system_prompt(&preset, "Text.", &[]);
-        assert!(prompt.contains("English (Australia)"));
-        assert!(prompt.contains("Edit thoroughly, including style, tone, flow and concision"));
-        assert!(prompt.contains("Use an informal, conversational register."));
-        assert!(prompt.contains("Allow creative expression"));
-        assert!(!prompt.contains("Do not simplify the text"));
-    }
-
-    #[test]
-    fn system_prompt_snapshot_comprehensive_informal_creative_en_ca() {
-        let mut preset = Preset::default();
-        preset.language = Language::EnCa;
-        preset.formality = Formality::Informal;
-        preset.reading_level = ReadingLevel::C1;
-        preset.writing_style = WritingStyle::Creative;
-        preset.correction_level = CorrectionLevel::Comprehensive;
-        preset.context = String::new();
-        preset.ground_with_linters = false;
-
-        let prompt = build_system_prompt(&preset, "Some text.", &[sample_diagnostic()]);
-        let expected = "\
-You are a meticulous proofreader and editor. Language/dialect: English (Canada).
-Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
-Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
-
-Correction level: Edit thoroughly, including style, tone, flow and concision, while keeping the author’s meaning.
-Formality: Use an informal, conversational register.
-Target reading level: Prefer vocabulary and structures appropriate to CEFR C1.
-Writing style: Allow creative expression and vivid phrasing without changing meaning.
-";
-        assert_eq!(prompt, expected);
-    }
-
-    #[test]
-    fn system_prompt_snapshot_grounding_off_omits_diagnostics() {
-        let mut preset = Preset::default();
-        preset.ground_with_linters = false;
-        let prompt = build_system_prompt(&preset, "This is teh best.", &[sample_diagnostic()]);
-        let expected = "\
-You are a meticulous proofreader and editor. Language/dialect: English (UK).
-Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
-Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
-
-Correction level: Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text even when a reading level is set; only correct errors.
-Formality: Use a standard, neutral register.
-Target reading level: Do not simplify vocabulary or sentence structure.
-Writing style: Keep a general-purpose style suitable for any audience.
-
-User rules (highest priority, follow exactly): Use Oxford commas
-";
-        assert_eq!(prompt, expected);
-    }
-
-    #[test]
-    fn every_language_changes_the_prompt() {
-        let base = Preset::default();
-        let mut prompts = std::collections::HashSet::new();
-        for (language, name) in [
-            (Language::EnGb, "English (UK)"),
-            (Language::EnUs, "English (US)"),
-            (Language::EnCa, "English (Canada)"),
-            (Language::EnAu, "English (Australia)"),
-        ] {
-            let mut preset = base.clone();
-            preset.language = language;
-            let prompt = build_system_prompt(&preset, "Text.", &[]);
-            assert!(
-                prompt.starts_with(&format!(
-                    "You are a meticulous proofreader and editor. Language/dialect: {name}."
-                )),
-                "{prompt}"
-            );
-            prompts.insert(prompt);
-        }
-        assert_eq!(prompts.len(), 4);
-    }
-
-    #[test]
-    fn every_formality_changes_the_prompt() {
-        let base = Preset::default();
-        let mut prompts = std::collections::HashSet::new();
-        for (formality, instruction) in [
-            (Formality::Standard, "Use a standard, neutral register."),
-            (Formality::Formal, "Use a formal, professional register."),
-            (
-                Formality::Informal,
-                "Use an informal, conversational register.",
-            ),
-        ] {
-            let mut preset = base.clone();
-            preset.formality = formality;
-            let prompt = build_system_prompt(&preset, "Text.", &[]);
-            assert!(
-                prompt.contains(&format!("Formality: {instruction}")),
-                "{prompt}"
-            );
-            prompts.insert(prompt);
-        }
-        assert_eq!(prompts.len(), 3);
-    }
-
-    #[test]
-    fn every_reading_level_changes_the_prompt() {
-        let base = Preset::default();
-        let mut prompts = std::collections::HashSet::new();
-        for level in [
-            ReadingLevel::Std,
-            ReadingLevel::A1,
-            ReadingLevel::A2,
-            ReadingLevel::B1,
-            ReadingLevel::B2,
-            ReadingLevel::C1,
-            ReadingLevel::C2,
-        ] {
-            let mut preset = base.clone();
-            preset.reading_level = level;
-            let prompt = build_system_prompt(&preset, "Text.", &[]);
-            match level {
-                ReadingLevel::Std => assert!(!prompt.contains("Target reading level:")),
-                ReadingLevel::C2 => assert!(
-                    prompt.contains(
-                        "Target reading level: Do not simplify vocabulary or sentence structure."
-                    ),
-                    "{prompt}"
-                ),
-                other => assert!(
-                    prompt.contains(&format!(
-                        "Target reading level: Prefer vocabulary and structures appropriate to CEFR {other:?}."
-                    )),
-                    "{prompt}"
-                ),
-            }
-            prompts.insert(prompt);
-        }
-        assert_eq!(prompts.len(), 7);
-    }
-
-    #[test]
-    fn every_writing_style_changes_the_prompt() {
-        let base = Preset::default();
-        let mut prompts = std::collections::HashSet::new();
-        for style in [
-            WritingStyle::General,
-            WritingStyle::Academic,
-            WritingStyle::Business,
-            WritingStyle::Casual,
-            WritingStyle::Creative,
-            WritingStyle::Email,
-        ] {
-            let mut preset = base.clone();
-            preset.writing_style = style;
-            let prompt = build_system_prompt(&preset, "Text.", &[]);
-            assert!(
-                prompt.contains(&format!(
-                    "Writing style: {}",
-                    writing_style_instruction(style)
-                )),
-                "{prompt}"
-            );
-            prompts.insert(prompt);
-        }
-        assert_eq!(prompts.len(), 6);
-    }
-
-    #[test]
-    fn every_correction_level_changes_the_prompt() {
-        let base = Preset::default();
-        let mut prompts = std::collections::HashSet::new();
-        for level in [
-            CorrectionLevel::Light,
-            CorrectionLevel::Standard,
-            CorrectionLevel::Comprehensive,
-        ] {
-            let mut preset = base.clone();
-            preset.correction_level = level;
-            let prompt = build_system_prompt(&preset, "Text.", &[]);
-            assert!(
-                prompt.contains(&format!(
-                    "Correction level: {}",
-                    correction_instruction(level)
-                )),
-                "{prompt}"
-            );
-            prompts.insert(prompt);
-        }
-        assert_eq!(prompts.len(), 3);
-    }
-
-    #[test]
     fn context_and_grounding_change_the_prompt() {
-        let base = Preset::default();
-        let base_prompt = build_system_prompt(&base, "This is teh best.", &[sample_diagnostic()]);
+        let base_prompt = build_system_prompt(
+            "Use Oxford commas",
+            true,
+            "This is teh best.",
+            &[sample_diagnostic()],
+        );
 
-        let mut no_context = base.clone();
-        no_context.context = String::new();
         let without_rules =
-            build_system_prompt(&no_context, "This is teh best.", &[sample_diagnostic()]);
+            build_system_prompt("", true, "This is teh best.", &[sample_diagnostic()]);
         assert_ne!(without_rules, base_prompt);
         assert!(!without_rules.contains("User rules"));
 
-        let mut other_context = base.clone();
-        other_context.context = "Avoid contractions".to_owned();
-        let with_other_rules =
-            build_system_prompt(&other_context, "This is teh best.", &[sample_diagnostic()]);
+        let with_other_rules = build_system_prompt(
+            "Avoid contractions",
+            true,
+            "This is teh best.",
+            &[sample_diagnostic()],
+        );
         assert_ne!(with_other_rules, base_prompt);
         assert!(
             with_other_rules
                 .contains("User rules (highest priority, follow exactly): Avoid contractions")
         );
 
-        let mut no_grounding = base.clone();
-        no_grounding.ground_with_linters = false;
-        let ungrounded =
-            build_system_prompt(&no_grounding, "This is teh best.", &[sample_diagnostic()]);
+        let ungrounded = build_system_prompt(
+            "Use Oxford commas",
+            false,
+            "This is teh best.",
+            &[sample_diagnostic()],
+        );
         assert_ne!(ungrounded, base_prompt);
         assert!(!ungrounded.contains("A rule-based checker found these issues."));
         assert!(base_prompt.contains("A rule-based checker found these issues."));
@@ -955,41 +655,36 @@ User rules (highest priority, follow exactly): Use Oxford commas
     fn linter_toggles_change_the_grounded_prompt() {
         let dir = crate::test_temp_dir("prompt-linter-toggle");
         let text = "This is teh best.";
-        let mut preset = Preset::default();
-        preset.enable_vale = false;
-        preset.context = String::new();
+        let mut settings = crate::settings::Settings::default();
+        settings.enable_vale = false;
+        settings.context = String::new();
 
-        let harper_on = crate::lint::lint_text(&dir, text, &preset, None);
+        let harper_on = crate::lint::lint_text(&dir, text, &settings);
         assert!(!harper_on.diagnostics.is_empty());
-        let grounded_on = build_system_prompt(&preset, text, &harper_on.diagnostics);
+        let grounded_on = build_system_prompt(
+            &settings.context,
+            settings.ground_with_linters,
+            text,
+            &harper_on.diagnostics,
+        );
         assert!(
             grounded_on.contains("A rule-based checker found these issues."),
             "{grounded_on}"
         );
         assert!(grounded_on.contains("[Spelling] “teh”"), "{grounded_on}");
 
-        let mut harper_off = preset.clone();
+        let mut harper_off = settings.clone();
         harper_off.enable_harper = false;
-        let without_linters = crate::lint::lint_text(&dir, text, &harper_off, None);
+        let without_linters = crate::lint::lint_text(&dir, text, &harper_off);
         assert!(without_linters.diagnostics.is_empty());
-        let grounded_off = build_system_prompt(&harper_off, text, &without_linters.diagnostics);
+        let grounded_off = build_system_prompt(
+            &harper_off.context,
+            harper_off.ground_with_linters,
+            text,
+            &without_linters.diagnostics,
+        );
         assert!(!grounded_off.contains("A rule-based checker found these issues."));
         assert_ne!(grounded_on, grounded_off);
-    }
-
-    #[test]
-    fn other_writing_styles_have_fragments() {
-        for (style, expected) in [
-            (WritingStyle::Business, "business"),
-            (WritingStyle::Casual, "casual"),
-            (WritingStyle::Email, "email"),
-        ] {
-            assert!(
-                writing_style_instruction(style)
-                    .to_ascii_lowercase()
-                    .contains(expected)
-            );
-        }
     }
 
     #[test]
@@ -1001,16 +696,8 @@ User rules (highest priority, follow exactly): Use Oxford commas
     }
 
     #[test]
-    fn temperature_follows_level_unless_overridden() {
-        let mut preset = Preset::default();
-        preset.correction_level = CorrectionLevel::Light;
-        assert_eq!(temperature_for(&preset), 0.1);
-        preset.correction_level = CorrectionLevel::Standard;
-        assert_eq!(temperature_for(&preset), 0.3);
-        preset.correction_level = CorrectionLevel::Comprehensive;
-        assert_eq!(temperature_for(&preset), 0.5);
-        preset.temperature = Some(0.8);
-        assert_eq!(temperature_for(&preset), 0.8);
+    fn proofread_temperature_is_light() {
+        assert_eq!(PROOFREAD_TEMPERATURE, 0.1);
     }
 
     #[test]
@@ -1065,9 +752,8 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
     }
 
     #[test]
-    fn style_prompt_snapshot_default_preset() {
-        let preset = Preset::default();
-        let prompt = build_style_system_prompt(&preset);
+    fn style_prompt_snapshot() {
+        let prompt = build_style_system_prompt();
         let expected = "\
 You are a writing-style analyst. Language/dialect: English (UK).
 Analyse the tone of the text and the voice statistics supplied by the app. Return ONLY a JSON object with this exact shape:
@@ -1095,9 +781,8 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
     }
 
     #[test]
-    fn explanation_prompt_snapshot_default_preset() {
-        let preset = Preset::default();
-        let prompt = build_explanation_system_prompt(&preset);
+    fn explanation_prompt_snapshot() {
+        let prompt = build_explanation_system_prompt();
         let expected = "\
 You are a meticulous editor summarising proofreading changes. Language/dialect: English (UK).
 Return ONLY a JSON object with this exact shape:
@@ -1120,8 +805,6 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 category: Category::Grammar,
                 severity: CorrectionSeverity::Medium,
                 explanation: None,
-                suggestions: Vec::new(),
-                needs_review: false,
                 optional: false,
                 warnings: Vec::new(),
             },
@@ -1134,8 +817,6 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 category: Category::Punctuation,
                 severity: CorrectionSeverity::Low,
                 explanation: None,
-                suggestions: Vec::new(),
-                needs_review: false,
                 optional: false,
                 warnings: Vec::new(),
             },
@@ -1153,18 +834,10 @@ Hunks to explain:
     }
 
     #[test]
-    fn decision_prompt_snapshot_uses_level_questions_and_sentence_context() {
+    fn decision_prompt_snapshot_uses_light_question_and_sentence_context() {
         assert_eq!(
             DECISION_QUESTION,
             "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference."
-        );
-        assert_eq!(
-            STANDARD_DECISION_QUESTION,
-            "Is the proposed version clearly easier to read while keeping the author's meaning and voice?"
-        );
-        assert_eq!(
-            COMPREHENSIVE_DECISION_QUESTION,
-            "Does the proposed version change what the author means?"
         );
         let items = vec![DecisionPromptItem {
             id: "hunk-1".to_owned(),
@@ -1176,16 +849,8 @@ Hunks to explain:
             r#"{"changes":[{"id":"hunk-1","originalSentence":"This is teh best.","changedSentence":"This is the best."}]}"#
         );
         assert_eq!(
-            decision_instructions(CorrectionLevel::Light, "hunk-1"),
+            decision_instructions("hunk-1"),
             "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
-        );
-        assert_eq!(
-            decision_instructions(CorrectionLevel::Standard, "hunk-1"),
-            "Is the proposed version clearly easier to read while keeping the author's meaning and voice?\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
-        );
-        assert_eq!(
-            decision_instructions(CorrectionLevel::Comprehensive, "hunk-1"),
-            "Does the proposed version change what the author means?\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
         );
         assert_eq!(PROBE_STATE, "The sky is blue.");
         assert_eq!(PROBE_QUESTION_ID, "check");
@@ -1200,7 +865,7 @@ Hunks to explain:
             })
         );
         assert_eq!(
-            build_decision_questions(&items, CorrectionLevel::Light),
+            build_decision_questions(&items),
             json!({
                 "hunk-1": {
                     "type": "noul",
@@ -1208,36 +873,13 @@ Hunks to explain:
                 }
             })
         );
-        assert_eq!(
-            build_decision_questions(&items, CorrectionLevel::Standard),
-            json!({
-                "hunk-1": {
-                    "type": "noul",
-                    "instructions": "Is the proposed version clearly easier to read while keeping the author's meaning and voice?\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
-                }
-            })
-        );
-        assert_eq!(
-            build_decision_questions(&items, CorrectionLevel::Comprehensive),
-            json!({
-                "hunk-1": {
-                    "type": "noul",
-                    "instructions": "Does the proposed version change what the author means?\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
-                }
-            })
-        );
     }
 
     #[test]
     fn decision_prompt_contains_no_sample_text() {
-        assert_eq!(
-            build_decision_questions(&[], CorrectionLevel::Light),
-            json!({})
-        );
+        assert_eq!(build_decision_questions(&[]), json!({}));
         for sample_text in ["The Gadfly", "When I was little", "My dog is called Pip"] {
             assert!(!DECISION_QUESTION.contains(sample_text));
-            assert!(!STANDARD_DECISION_QUESTION.contains(sample_text));
-            assert!(!COMPREHENSIVE_DECISION_QUESTION.contains(sample_text));
         }
     }
 
@@ -1305,10 +947,7 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
             "]}"
         );
         assert_eq!(message, expected);
-        assert_eq!(
-            build_repetition_user_message(&[]),
-            "{\"items\":[]}"
-        );
+        assert_eq!(build_repetition_user_message(&[]), "{\"items\":[]}");
     }
 
     #[test]

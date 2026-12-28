@@ -14,13 +14,7 @@
     clampSplit,
     snapSplit,
   } from "$lib/split";
-  import type { LlmEvent, Mode } from "$lib/types";
-
-  const modeShortcuts: Record<string, Mode> = {
-    "1": "basic",
-    "2": "standard",
-    "3": "best",
-  };
+  import type { LlmEvent } from "$lib/types";
 
   let unlisten: UnlistenFn | undefined;
   let disposed = false;
@@ -91,9 +85,9 @@
     if (app.settingsOpen) {
       return;
     }
-    if (event.key === "Escape" && app.presetPopoverOpen) {
+    if (event.key === "Escape" && app.optionsPopoverOpen) {
       event.preventDefault();
-      app.closePresetPopover();
+      app.closeOptionsPopover();
       return;
     }
     if (
@@ -132,23 +126,6 @@
       event.preventDefault();
       void app.runProofread();
       return;
-    }
-    if (
-      event.altKey &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.shiftKey &&
-      !event.repeat
-    ) {
-      const digit = event.code.startsWith("Digit")
-        ? event.code.slice(5)
-        : event.key;
-      const mode = modeShortcuts[digit];
-      if (mode) {
-        event.preventDefault();
-        event.stopPropagation();
-        void app.setMode(mode);
-      }
     }
   }
 

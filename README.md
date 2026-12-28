@@ -2,7 +2,7 @@
 
 > Alpha state currently; don't expect a polished product!
 
-This is a local-first, Linux desktop native, text proofreader. Designed to essentially be a clone of Kagi Proofread's light editing mode & best quality mode, UK English (via Kagi Translate), because I ran out of fair-use AI tokens and that's the mode I use. Proofread uses deterministic linters (Harper & Vale), plus local OpenAI-compatible LLMs for more complex changes. 
+This is a local-first, Linux desktop native text proofreader. It does one job: light-touch proofreading of UK English with a local LLM, without changing the author's voice. Proofread uses deterministic linters (Harper & Vale), plus a local OpenAI-compatible LLM for corrections.
 
 ## Models Tested 
 I use Gemma 4 26b via FastFlowLM, and d3:mini via FastFlowLM—so that's the (only) tested configuration. This will probably maybe work with other models well, but I can only say for certain that it works well with the models I have chosen here.  
@@ -18,8 +18,8 @@ To build:
 Optional at runtime:
 
 - [Vale](https://vale.sh), for the extra style rules. The app runs without it.
-- An OpenAI-compatible LLM server, needed for Standard and Best modes.
-- A server with a `/v1/systemone` endpoint and a decision model, for the optional decision check in Best mode.
+- An OpenAI-compatible LLM server with a configured proofreading model.
+- A server with a `/v1/systemone` endpoint and a decision model, for the optional decision check.
 
 ## Installation
 
@@ -46,6 +46,7 @@ Checks:
 
 ```fish
 pnpm check
+pnpm test:unit
 pnpm test:rust
 pnpm build
 ```
@@ -58,7 +59,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --test readability_samples -- --
 
 `pnpm test:rust` runs the Rust tests and regenerates `src/lib/types.ts` via ts-rs. Do not edit that file by hand.
 
-Config is plain JSON under `~/.config/proofread/` (`settings.json`, `presets/<slug>.json`). Missing files are created with defaults on load; malformed files are reported and left untouched.
+Config is plain JSON under `~/.config/proofread/` (`settings.json` and `vale/`). Missing files are created with defaults on load; malformed files are reported and left untouched. Legacy settings files and their active preset context/toggles migrate once into `settings.json`; old preset files are left untouched.
 
 Test fixtures live in `samples/`.
 

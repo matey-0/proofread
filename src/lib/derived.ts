@@ -12,7 +12,6 @@
 import type {
   Correction,
   CorrectionState,
-  LintCorrection,
   LocalAnalysis,
   ReadabilityAssessment,
   RepetitionResult,
@@ -134,7 +133,6 @@ export interface DerivedState {
   analysisError: string | null;
   selectedRepetition: RepetitionSelection | null;
   styleState: StyleAnalysisState;
-  styleAdvice: LintCorrection[];
   readabilityState: ReadabilityState;
   repetitionState: RepetitionAnalysisState;
   explanation: ExplanationState;
@@ -150,7 +148,6 @@ export function emptyDerivedState(): DerivedState {
     analysisError: null,
     selectedRepetition: null,
     styleState: emptyStyleState(),
-    styleAdvice: [],
     readabilityState: emptyReadabilityState(),
     repetitionState: emptyRepetitionState(),
     explanation: emptyExplanationState(),

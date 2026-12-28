@@ -90,9 +90,7 @@
   }
 
   function hunkLabel(correction: Correction, state: CorrectionState): string {
-    const change = correction.needsReview
-      ? `${correction.orig} needs review`
-      : `${correction.orig || "nothing"} to ${correction.replacement || "nothing"}`;
+    const change = `${correction.orig || "nothing"} to ${correction.replacement || "nothing"}`;
     return `${CATEGORY_LABELS[correction.category]}, ${state}: ${change}`;
   }
 
@@ -231,18 +229,6 @@
           {#each segments as segment, i (segment.kind === "equal" ? `equal-${i}` : segment.correction.id)}
             {#if segment.kind === "equal"}
               {@render highlighted(segment.text)}
-            {:else if segment.correction.needsReview}
-              <span
-                class="hunk needs-review {segment.selected ? 'selected' : ''}"
-                role="button"
-                tabindex="0"
-                data-hunk-id={segment.correction.id}
-                aria-pressed={segment.selected}
-                aria-label={hunkLabel(segment.correction, segment.state)}
-                title={hunkLabel(segment.correction, segment.state)}
-                onclick={() => selectHunk(segment.correction.id)}
-                onkeydown={(event) => onHunkKeydown(event, segment.correction.id)}
-              >{@render highlighted(segment.correction.orig)}{#if segment.selected}{@render hunkActions(segment.correction, segment.state)}{/if}</span>
             {:else if segment.state === "rejected"}
               <span
                 class="hunk rejected {segment.selected ? 'selected' : ''}"
@@ -342,14 +328,7 @@
       <path d="M7.5 10.5l2 2 4-4" />
       <path d="M15.3 15.3L21 21" />
     </svg>
-    {#if app.settings?.activeMode === "basic" && app.inputText.trim().length > 0}
-      <p class="empty-note">
-        Basic mode applies the linters' fixes for spelling, grammar, punctuation and
-        capitalisation. Choose Standard or Best to rewrite with a model.
-      </p>
-    {:else}
-      <p class="empty-note">Paste text on the left and press Proofread.</p>
-    {/if}
+    <p class="empty-note">Paste text on the left and press Proofread.</p>
   </div>
 {:else}
   <div class="output">
@@ -615,11 +594,6 @@
   .hunk.rejected {
     color: var(--text-muted);
     border-bottom: 1px dotted var(--text-faint);
-  }
-
-  .hunk.needs-review {
-    color: var(--lint-style);
-    border-bottom: 1px dotted var(--lint-style);
   }
 
   .hunk-popover {

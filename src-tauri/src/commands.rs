@@ -8,7 +8,7 @@ use ts_rs::TS;
 
 use crate::analysis::LocalAnalysis;
 use crate::analysis::repetition::RepetitionResult;
-use crate::diff::{self, Correction, DiffResult, LintCorrection};
+use crate::diff::{self, Correction, DiffResult};
 use crate::lint::{Diagnostic, LintResult};
 use crate::llm::chunk;
 use crate::llm::client::{self, CancellationToken};
@@ -16,15 +16,13 @@ use crate::llm::decision;
 use crate::llm::json::{self, ExplanationResult, ReadabilityAssessment, StyleAnalysis};
 use crate::llm::prompts;
 use crate::llm::stream::retry_reason;
-use crate::presets::{self, Preset, PresetSummary};
-use crate::settings::{self, Mode, Provider, Settings};
+use crate::settings::{self, Provider, Settings};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "types.ts", rename_all = "camelCase")]
 pub struct AppConfig {
     pub settings: Settings,
-    pub preset: Preset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -321,30 +319,18 @@ impl AnalysisRuns {
     }
 }
 
-fn mode_target(settings: &Settings, mode: Mode) -> Result<(Provider, String), String> {
-    let mode_config = match mode {
-        Mode::Basic => {
-            return Err(
-                "Basic mode only uses the linters; switch to Standard or Best for the LLM."
-                    .to_owned(),
-            );
-        }
-        Mode::Standard => &settings.modes.standard,
-        Mode::Best => &settings.modes.best,
-    };
-    let provider = Provider::find(&settings.providers, &mode_config.provider)
+fn proofread_target(settings: &Settings) -> Result<(Provider, String), String> {
+    let provider = Provider::find(&settings.providers, &settings.provider)
         .cloned()
         .ok_or_else(|| {
             format!(
                 "Provider “{}” isn't configured. Open settings to add it.",
-                mode_config.provider
+                settings.provider
             )
         })?;
-    let model = mode_config.model.trim().to_owned();
+    let model = settings.model.trim().to_owned();
     if model.is_empty() {
-        return Err(
-            "No model is selected for this mode. Open settings and choose a model.".to_owned(),
-        );
+        return Err("No model is selected. Open settings and choose a model.".to_owned());
     }
     Ok((provider, model))
 }
@@ -357,11 +343,11 @@ pub enum DecisionTarget {
     Ready(Provider, String),
 }
 
-/// Resolve the optional decision-model configuration. The check only runs in
-/// Best mode when enabled and its provider/model is configured; any failure
-/// leaves the proofread's corrections unchanged.
-fn decision_target(settings: &Settings, mode: Mode) -> DecisionTarget {
-    if mode != Mode::Best || !settings.decision_model.enabled {
+/// Resolve the optional decision-model configuration. The check only runs
+/// when enabled and its provider/model is configured; any failure leaves the
+/// proofread's corrections unchanged.
+fn decision_target(settings: &Settings) -> DecisionTarget {
+    if !settings.decision_model.enabled {
         return DecisionTarget::Off;
     }
     let decision = &settings.decision_model;
@@ -384,7 +370,6 @@ async fn optional_decision_update<F>(
     original: &str,
     diff_result: &DiffResult,
     diagnostics: &[Diagnostic],
-    level: crate::presets::CorrectionLevel,
     timeout: Duration,
     cancel: &CancellationToken,
     on_progress: F,
@@ -398,7 +383,6 @@ where
         original,
         diff_result,
         diagnostics,
-        level,
         timeout,
         cancel,
         on_progress,
@@ -410,97 +394,20 @@ where
 pub fn load_config() -> Result<AppConfig, String> {
     let config_dir = settings::config_dir()?;
     let settings = settings::load_settings(&config_dir)?;
-    let preset = presets::load_preset(&config_dir, &settings.active_preset)?;
     if let Err(error) = crate::lint::vale::ensure_default_files(&config_dir) {
         eprintln!("[vale] {error}");
     }
-    Ok(AppConfig { settings, preset })
+    Ok(AppConfig { settings })
 }
 
 #[tauri::command]
-pub async fn lint(text: String, preset: Preset, settings: Settings) -> Result<LintResult, String> {
+pub async fn lint(text: String, settings: Settings) -> Result<LintResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let config_dir = settings::config_dir()?;
-        Ok(crate::lint::lint_text(
-            &config_dir,
-            &text,
-            &preset,
-            settings.vale_path.as_deref(),
-        ))
+        Ok(crate::lint::lint_text(&config_dir, &text, &settings))
     })
     .await
     .map_err(|error| format!("lint task failed: {error}"))?
-}
-
-/// Corrections and style advice produced in Basic mode without any LLM.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
-pub struct BasicProofreadResult {
-    /// Corrections to show as cards in the Corrections tab.
-    pub corrections: Vec<Correction>,
-    /// Style advice shown in the Style tab; never auto-applied.
-    pub style_advice: Vec<LintCorrection>,
-    /// Vale's notice when it ran with problems or was skipped entirely.
-    pub vale_notice: Option<String>,
-}
-
-/// Basic-mode proofread: run the Harper/Vale linters and turn their
-/// diagnostics into [`Correction`] objects with no LLM involved.
-///
-/// Spelling, grammar, punctuation and capitalisation diagnostics with a
-/// concrete suggestion become auto-applied corrections; style advice is
-/// returned separately for the Style tab; diagnostics without suggestions
-/// (or with doubtful spelling fixes) become "needs review" cards. Overlapping
-/// fixes keep one correction (Harper wins) so the returned corrections cover
-/// disjoint spans and rejecting all of them yields the original text.
-#[tauri::command]
-pub async fn basic_proofread(
-    text: String,
-    preset: Preset,
-    settings: Settings,
-) -> Result<BasicProofreadResult, String> {
-    if text.trim().is_empty() {
-        return Err("Add some text to proofread first.".to_owned());
-    }
-    let lint_text = text.clone();
-    let lint_result = tauri::async_runtime::spawn_blocking(move || -> Result<LintResult, String> {
-        let config_dir = settings::config_dir()?;
-        Ok(crate::lint::lint_text(
-            &config_dir,
-            &lint_text,
-            &preset,
-            settings.vale_path.as_deref(),
-        ))
-    })
-    .await
-    .map_err(|error| format!("lint task failed: {error}"))?
-    .map_err(|error| format!("lint failed: {error}"))?;
-
-    let (lint_corrections, style_advice) =
-        diff::build_lint_corrections(&text, &lint_result.diagnostics);
-    let corrections: Vec<Correction> = lint_corrections
-        .into_iter()
-        .map(|correction| Correction {
-            id: correction.id,
-            orig_start: correction.orig_start,
-            orig_end: correction.orig_end,
-            orig: correction.orig,
-            replacement: correction.replacement,
-            category: correction.category,
-            severity: correction.severity,
-            explanation: Some(correction.explanation),
-            suggestions: correction.suggestions,
-            needs_review: correction.needs_review,
-            optional: false,
-            warnings: Vec::new(),
-        })
-        .collect();
-    Ok(BasicProofreadResult {
-        corrections,
-        style_advice,
-        vale_notice: lint_result.vale_notice,
-    })
 }
 
 #[tauri::command]
@@ -513,81 +420,6 @@ pub fn load_settings() -> Result<Settings, String> {
 pub fn save_settings(settings: Settings) -> Result<(), String> {
     let config_dir = settings::config_dir()?;
     settings::save_settings(&config_dir, &settings)
-}
-
-#[tauri::command]
-pub fn load_preset(slug: String) -> Result<Preset, String> {
-    let config_dir = settings::config_dir()?;
-    presets::load_preset(&config_dir, &slug)
-}
-
-#[tauri::command]
-pub fn save_preset(slug: String, preset: Preset) -> Result<(), String> {
-    let config_dir = settings::config_dir()?;
-    presets::save_preset(&config_dir, &slug, &preset)
-}
-
-#[tauri::command]
-pub fn list_presets() -> Result<Vec<PresetSummary>, String> {
-    let config_dir = settings::config_dir()?;
-    presets::list_presets(&config_dir)
-}
-
-/// Save the current preset under a new name/slug and make it active.
-#[tauri::command]
-pub fn save_preset_as(name: String, preset: Preset) -> Result<String, String> {
-    let config_dir = settings::config_dir()?;
-    let slug = presets::create_preset(&config_dir, &name, &preset)?;
-    let mut settings = settings::load_settings(&config_dir)?;
-    settings.active_preset = slug.clone();
-    settings::save_settings(&config_dir, &settings)?;
-    Ok(slug)
-}
-
-/// Rename a preset to a new display name (and derived slug), saving `preset`
-/// under the new slug. Updates `settings.activePreset` when it was active.
-#[tauri::command]
-pub fn rename_preset(
-    old_slug: String,
-    new_name: String,
-    mut preset: Preset,
-) -> Result<String, String> {
-    let config_dir = settings::config_dir()?;
-    let trimmed = new_name.trim();
-    if trimmed.is_empty() {
-        return Err("Preset name cannot be empty.".to_owned());
-    }
-    let new_slug = presets::slugify(trimmed);
-    preset.name = trimmed.to_owned();
-    presets::rename_preset(&config_dir, &old_slug, &new_slug, &preset)?;
-    let mut settings = settings::load_settings(&config_dir)?;
-    if settings.active_preset == old_slug {
-        settings.active_preset = new_slug.clone();
-        settings::save_settings(&config_dir, &settings)?;
-    }
-    Ok(new_slug)
-}
-
-/// Delete a preset. When the active preset is deleted, switch to the default
-/// preset if present, otherwise the first remaining one, and return its slug.
-#[tauri::command]
-pub fn delete_preset(slug: String) -> Result<Option<String>, String> {
-    let config_dir = settings::config_dir()?;
-    let mut settings = settings::load_settings(&config_dir)?;
-    presets::delete_preset(&config_dir, &slug)?;
-    if settings.active_preset != slug {
-        return Ok(None);
-    }
-    let remaining = presets::list_presets(&config_dir)?;
-    let next = remaining
-        .iter()
-        .find(|preset| preset.slug == presets::DEFAULT_PRESET_SLUG)
-        .or_else(|| remaining.first())
-        .map(|preset| preset.slug.clone())
-        .ok_or_else(|| "Keep at least one preset.".to_owned())?;
-    settings.active_preset = next.clone();
-    settings::save_settings(&config_dir, &settings)?;
-    Ok(Some(next))
 }
 
 /// Write exported corrected text to a path chosen in the native save dialog.
@@ -641,19 +473,16 @@ pub fn cancel_analysis(state: State<'_, AnalysisRuns>) {
 pub async fn run_style_analysis(
     state: State<'_, AnalysisRuns>,
     text: String,
-    preset: Preset,
     settings: Settings,
-    mode: Mode,
 ) -> Result<StyleAnalysis, String> {
     state.cancel_kind(AnalysisKind::Style);
     if text.trim().is_empty() {
         return Err("Add some text to analyse first.".to_owned());
     }
-    let (provider, model) = mode_target(&settings, mode)?;
+    let (provider, model) = proofread_target(&settings)?;
     let cancel = CancellationToken::new();
     let id = state.begin(AnalysisKind::Style, cancel.clone());
-    let result =
-        run_style_analysis_inner(&provider, &model, &text, &preset, &settings, &cancel).await;
+    let result = run_style_analysis_inner(&provider, &model, &text, &settings, &cancel).await;
     state.clear(AnalysisKind::Style, id);
     result
 }
@@ -664,12 +493,11 @@ async fn run_style_analysis_inner(
     provider: &Provider,
     model: &str,
     text: &str,
-    preset: &Preset,
     settings: &Settings,
     cancel: &CancellationToken,
 ) -> Result<StyleAnalysis, String> {
     let voice = crate::analysis::voice::analyze(text);
-    let system_prompt = prompts::build_style_system_prompt(preset);
+    let system_prompt = prompts::build_style_system_prompt();
     let user_message = prompts::build_style_user_message(text, &voice);
     let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
     let outcome = client::stream_json_chat(
@@ -691,20 +519,19 @@ async fn run_style_analysis_inner(
 }
 
 /// Run the on-demand Statistics tab readability assessment. Returns a reading
-/// level and complexity score (0-100) from the LLM at temperature 0. In Basic
-/// mode and on failure the UI keeps the local formula and labels it an estimate.
+/// level and complexity score (0-100) from the LLM at temperature 0. On failure
+/// the UI keeps the local formula and labels it an estimate.
 #[tauri::command]
 pub async fn run_readability_analysis(
     state: State<'_, AnalysisRuns>,
     text: String,
     settings: Settings,
-    mode: Mode,
 ) -> Result<ReadabilityAssessment, String> {
     state.cancel_kind(AnalysisKind::Readability);
     if text.trim().is_empty() {
         return Err("Add some text to analyse first.".to_owned());
     }
-    let (provider, model) = mode_target(&settings, mode)?;
+    let (provider, model) = proofread_target(&settings)?;
     let cancel = CancellationToken::new();
     let id = state.begin(AnalysisKind::Readability, cancel.clone());
     let result = run_readability_analysis_inner(&provider, &model, &text, &settings, &cancel).await;
@@ -744,26 +571,23 @@ async fn run_readability_analysis_inner(
 
 /// Run the on-demand Repetition tab LLM review. All Medium and High local
 /// items are sent in one request at temperature 0; intentional items drop one
-/// level and every reviewed item gains a verdict and reason. Basic mode, empty
-/// review sets and failures keep the local result.
+/// level and every reviewed item gains a verdict and reason. Empty review sets
+/// and failures keep the local result.
 #[tauri::command]
 pub async fn run_repetition_analysis(
     state: State<'_, AnalysisRuns>,
     text: String,
     settings: Settings,
-    mode: Mode,
 ) -> Result<RepetitionResult, String> {
     state.cancel_kind(AnalysisKind::Repetition);
     if text.trim().is_empty() {
         return Err("Add some text to analyse first.".to_owned());
     }
     let local = crate::analysis::repetition::analyze(&text);
-    if mode == Mode::Basic
-        || crate::analysis::repetition::review_prompt_items(&text, &local).is_empty()
-    {
+    if crate::analysis::repetition::review_prompt_items(&text, &local).is_empty() {
         return Ok(local);
     }
-    let (provider, model) = mode_target(&settings, mode)?;
+    let (provider, model) = proofread_target(&settings)?;
     let cancel = CancellationToken::new();
     let id = state.begin(AnalysisKind::Repetition, cancel.clone());
     let result = run_repetition_analysis_inner(&provider, &model, &text, &settings, &cancel).await;
@@ -814,19 +638,16 @@ async fn run_repetition_analysis_inner(
 pub async fn run_explanation(
     state: State<'_, AnalysisRuns>,
     corrections: Vec<Correction>,
-    preset: Preset,
     settings: Settings,
-    mode: Mode,
 ) -> Result<ExplanationResult, String> {
     state.cancel_kind(AnalysisKind::Explanation);
     if corrections.is_empty() {
         return Err("There are no corrections to explain.".to_owned());
     }
-    let (provider, model) = mode_target(&settings, mode)?;
+    let (provider, model) = proofread_target(&settings)?;
     let cancel = CancellationToken::new();
     let id = state.begin(AnalysisKind::Explanation, cancel.clone());
-    let result =
-        run_explanation_inner(&provider, &model, &corrections, &preset, &settings, &cancel).await;
+    let result = run_explanation_inner(&provider, &model, &corrections, &settings, &cancel).await;
     state.clear(AnalysisKind::Explanation, id);
     result
 }
@@ -835,11 +656,10 @@ async fn run_explanation_inner(
     provider: &Provider,
     model: &str,
     corrections: &[Correction],
-    preset: &Preset,
     settings: &Settings,
     cancel: &CancellationToken,
 ) -> Result<ExplanationResult, String> {
-    let system_prompt = prompts::build_explanation_system_prompt(preset);
+    let system_prompt = prompts::build_explanation_system_prompt();
     let user_message = prompts::build_explanation_user_message(corrections);
     let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
     let outcome = client::stream_json_chat(
@@ -874,15 +694,8 @@ pub async fn start_proofread(
     state: State<'_, LlmRuns>,
     run_id: u32,
     text: String,
-    preset: Preset,
     settings: Settings,
-    mode: Mode,
 ) -> Result<(), String> {
-    if mode == Mode::Basic {
-        return Err(
-            "Basic mode only uses the linters; switch to Standard or Best for the LLM.".to_owned(),
-        );
-    }
     if text.trim().is_empty() {
         return Err("Add some text to proofread first.".to_owned());
     }
@@ -893,7 +706,7 @@ pub async fn start_proofread(
     state.cancel_active();
     app.state::<AnalysisRuns>().cancel_all();
 
-    let (provider, model) = mode_target(&settings, mode)?;
+    let (provider, model) = proofread_target(&settings)?;
 
     let cancel = CancellationToken::new();
     state.begin(run_id, cancel.clone());
@@ -906,9 +719,7 @@ pub async fn start_proofread(
             cancel,
             provider,
             model,
-            preset,
             settings,
-            mode,
             text,
         )
         .await;
@@ -981,7 +792,7 @@ async fn proofread_chunks<E>(
     model: &str,
     text: &str,
     diagnostics: &[Diagnostic],
-    preset: &Preset,
+    settings: &Settings,
     timeout: Duration,
     cancel: &CancellationToken,
     run_id: u32,
@@ -1017,7 +828,7 @@ where
         let (range_start, range_end) = ranges.get(index).copied().unwrap_or((0, 0));
         let chunk_diagnostics = localize_diagnostics(diagnostics, range_start, range_end);
         let user_message = prompts::build_user_message(&chunk.text);
-        let temperature = prompts::temperature_for(preset);
+        let temperature = prompts::PROOFREAD_TEMPERATURE;
         let mut attempts = 0;
 
         loop {
@@ -1026,9 +837,19 @@ where
             }
             attempts += 1;
             let system_prompt = if attempts == 1 {
-                prompts::build_system_prompt(preset, &chunk.text, &chunk_diagnostics)
+                prompts::build_system_prompt(
+                    &settings.context,
+                    settings.ground_with_linters,
+                    &chunk.text,
+                    &chunk_diagnostics,
+                )
             } else {
-                prompts::build_retry_system_prompt(preset, &chunk.text, &chunk_diagnostics)
+                prompts::build_retry_system_prompt(
+                    &settings.context,
+                    settings.ground_with_linters,
+                    &chunk.text,
+                    &chunk_diagnostics,
+                )
             };
             let result = client::stream_chat(
                 provider,
@@ -1056,8 +877,7 @@ where
                 }
                 Ok(outcome) => {
                     if attempts == 1
-                        && let Some(reason) =
-                            retry_reason(&chunk.text, &outcome.cleanup, preset.correction_level)
+                        && let Some(reason) = retry_reason(&chunk.text, &outcome.cleanup)
                     {
                         let prefix = chunked.join_so_far(&corrected, "");
                         emit(
@@ -1067,8 +887,7 @@ where
                         continue;
                     }
                     if attempts > 1
-                        && let Some(reason) =
-                            retry_reason(&chunk.text, &outcome.cleanup, preset.correction_level)
+                        && let Some(reason) = retry_reason(&chunk.text, &outcome.cleanup)
                     {
                         warnings.push(chunk_warning(chunk_number, total_u32, &reason));
                     }
@@ -1098,31 +917,20 @@ where
     })
 }
 
-/// Stage E (Best mode only): re-lint the corrected text and attach warnings to
-/// the correction that introduced each new diagnostic. Failure to lint never
-/// fails the proofread.
-async fn verify_best_mode(
-    preset: &Preset,
+/// Re-lint the corrected text and attach warnings to the correction that
+/// introduced each new diagnostic. Failure to lint never fails the proofread.
+async fn verify_corrected_text(
     settings: &Settings,
     original: &str,
     corrected: &str,
     original_diagnostics: &[Diagnostic],
     diff_result: &mut DiffResult,
 ) {
-    let verify_preset = preset.clone();
+    let lint_settings = settings.clone();
     let verify_text = corrected.to_owned();
-    let vale_path = settings.vale_path.clone();
     let verified = tauri::async_runtime::spawn_blocking(move || {
         let config_dir = settings::config_dir().ok()?;
-        Some(
-            crate::lint::lint_text(
-                &config_dir,
-                &verify_text,
-                &verify_preset,
-                vale_path.as_deref(),
-            )
-            .diagnostics,
-        )
+        Some(crate::lint::lint_text(&config_dir, &verify_text, &lint_settings).diagnostics)
     })
     .await
     .ok()
@@ -1145,9 +953,7 @@ async fn run_proofread(
     cancel: CancellationToken,
     provider: Provider,
     model: String,
-    preset: Preset,
     settings: Settings,
-    mode: Mode,
     text: String,
 ) {
     let mut emit = |event: LlmEvent| {
@@ -1157,20 +963,11 @@ async fn run_proofread(
     // Stage A always runs: its diagnostics ground the prompt when enabled
     // and categorise Stage C hunks even when prompt grounding is off.
     let diagnostics = {
-        let ground_preset = preset.clone();
+        let lint_settings = settings.clone();
         let ground_text = text.clone();
-        let vale_path = settings.vale_path.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let config_dir = settings::config_dir().ok()?;
-            Some(
-                crate::lint::lint_text(
-                    &config_dir,
-                    &ground_text,
-                    &ground_preset,
-                    vale_path.as_deref(),
-                )
-                .diagnostics,
-            )
+            Some(crate::lint::lint_text(&config_dir, &ground_text, &lint_settings).diagnostics)
         })
         .await
         .ok()
@@ -1191,7 +988,7 @@ async fn run_proofread(
         &model,
         &text,
         &diagnostics,
-        &preset,
+        &settings,
         timeout,
         &cancel,
         run_id,
@@ -1203,17 +1000,12 @@ async fn run_proofread(
         Err(ProofreadFailure::Cancelled) => emit(LlmEvent::cancelled(run_id)),
         Err(ProofreadFailure::Error(message)) => emit(LlmEvent::error(run_id, message)),
         Ok(outcome) => {
-            let mut diff_result = diff::diff_corrections(
-                &text,
-                &outcome.corrected,
-                &diagnostics,
-                preset.correction_level,
-            );
-            // Stage E (Best only): re-lint the corrected text and flag newly
-            // introduced diagnostics on the corresponding correction cards.
-            if mode == Mode::Best && !cancel.is_cancelled() {
-                verify_best_mode(
-                    &preset,
+            let mut diff_result =
+                diff::diff_corrections(&text, &outcome.corrected, &diagnostics);
+            // Re-lint the corrected text and flag newly introduced diagnostics
+            // on the corresponding correction cards.
+            if !cancel.is_cancelled() {
+                verify_corrected_text(
                     &settings,
                     &text,
                     &outcome.corrected,
@@ -1230,7 +1022,7 @@ async fn run_proofread(
                 outcome.warning,
                 diff_result.clone(),
             ));
-            match decision_target(&settings, mode) {
+            match decision_target(&settings) {
                 DecisionTarget::Off => emit(LlmEvent::decision_status_off(run_id)),
                 DecisionTarget::Unconfigured(reason) => {
                     emit(LlmEvent::decision_status_failed(
@@ -1249,7 +1041,6 @@ async fn run_proofread(
                         &text,
                         &diff_result,
                         &diagnostics,
-                        preset.correction_level,
                         timeout,
                         &cancel,
                         |completed, total| {
@@ -1383,56 +1174,48 @@ mod tests {
     }
 
     #[test]
-    fn mode_target_resolves_configured_mode_and_rejects_basic() {
+    fn proofread_target_resolves_configured_provider_and_model() {
         let mut settings = Settings::default();
-        settings.modes.standard.model = "fast-model".to_owned();
-        let (provider, model) = mode_target(&settings, Mode::Standard).unwrap();
+        settings.model = "fast-model".to_owned();
+        let (provider, model) = proofread_target(&settings).unwrap();
         assert_eq!(provider.id, "ollama");
         assert_eq!(model, "fast-model");
-        let basic = mode_target(&settings, Mode::Basic).unwrap_err();
-        assert!(basic.contains("Basic mode"), "{basic}");
-        settings.modes.standard.model.clear();
-        let empty = mode_target(&settings, Mode::Standard).unwrap_err();
+
+        settings.model.clear();
+        let empty = proofread_target(&settings).unwrap_err();
         assert!(empty.contains("No model"), "{empty}");
+
+        settings.provider = "missing".to_owned();
+        let missing = proofread_target(&settings).unwrap_err();
+        assert!(missing.contains("missing"), "{missing}");
     }
 
     #[test]
-    fn decision_target_is_off_by_default_requires_provider_and_model_and_only_runs_in_best() {
+    fn decision_target_is_off_by_default_and_requires_provider_and_model() {
         let mut settings = Settings::default();
-        assert!(matches!(
-            decision_target(&settings, Mode::Best),
-            DecisionTarget::Off
-        ));
+        assert!(matches!(decision_target(&settings), DecisionTarget::Off));
 
         settings.decision_model.enabled = true;
         assert!(matches!(
-            decision_target(&settings, Mode::Best),
+            decision_target(&settings),
             DecisionTarget::Unconfigured("No decision model is selected.")
         ));
 
         settings.decision_model.provider = "missing".to_owned();
         settings.decision_model.model = "d1".to_owned();
         assert!(matches!(
-            decision_target(&settings, Mode::Best),
+            decision_target(&settings),
             DecisionTarget::Unconfigured("The decision provider isn't configured.")
         ));
 
         settings.decision_model.provider = "ollama".to_owned();
-        match decision_target(&settings, Mode::Best) {
+        match decision_target(&settings) {
             DecisionTarget::Ready(provider, model) => {
                 assert_eq!(provider.id, "ollama");
                 assert_eq!(model, "d1");
             }
             other => panic!("expected a ready decision target, got {other:?}"),
         }
-        assert!(matches!(
-            decision_target(&settings, Mode::Standard),
-            DecisionTarget::Off
-        ));
-        assert!(matches!(
-            decision_target(&settings, Mode::Basic),
-            DecisionTarget::Off
-        ));
     }
 
     #[test]
@@ -1447,19 +1230,13 @@ mod tests {
         };
         let original = "It is very good.";
         let corrected = "It is good.";
-        let diff_result = diff::diff_corrections(
-            original,
-            corrected,
-            &[],
-            crate::presets::CorrectionLevel::Standard,
-        );
+        let diff_result = diff::diff_corrections(original, corrected, &[]);
         let update = tauri::async_runtime::block_on(optional_decision_update(
             &provider,
             "d1",
             original,
             &diff_result,
             &[],
-            crate::presets::CorrectionLevel::Standard,
             Duration::from_secs(2),
             &CancellationToken::new(),
             |_, _| {},
@@ -1512,7 +1289,7 @@ mod tests {
             bearer_token: None,
         };
         let text = long_test_text();
-        let preset = Preset::default();
+        let settings = Settings::default();
         let cancel = CancellationToken::new();
         let run_id = 7;
         let mut events = Vec::new();
@@ -1521,7 +1298,7 @@ mod tests {
             "model",
             &text,
             &[],
-            &preset,
+            &settings,
             Duration::from_secs(2),
             &cancel,
             run_id,
@@ -1593,15 +1370,11 @@ mod tests {
         const INPUT: &str = "tiths is a typo-ridden sentcince with many errors. Also, did you know tht i have a laptop with a ryzen ai 9 hx 370 chip. it's decently cpool, and thats how this rproofreading software is working!!!!!! Wowee, what'a thing.";
         const CORRECTED: &str = "This is a typo-ridden sentence with many errors. Also, did you know that I have a laptop with a Ryzen AI 9 HX 370 chip? It's decently cool, and that's how this proofreading software is working!!!!!! Wowee, what a thing.";
 
-        let preset = Preset {
-            correction_level: crate::presets::CorrectionLevel::Light,
-            language: crate::presets::Language::EnGb,
-            enable_vale: false,
-            ..Preset::default()
-        };
+        let mut settings = Settings::default();
+        settings.enable_vale = false;
 
         // Stage A: `tiths` is an unrecognised word, not a capitalisation fix.
-        let diagnostics = crate::lint::harper::lint(INPUT, preset.language);
+        let diagnostics = crate::lint::harper::lint(INPUT);
         let first = diagnostics
             .iter()
             .find(|diagnostic| diagnostic.start == 0 && diagnostic.end == 5)
@@ -1612,7 +1385,12 @@ mod tests {
 
         // Stage B: grounding reports the spelling error and never suggests
         // capitalising the non-word.
-        let system_prompt = prompts::build_system_prompt(&preset, INPUT, &diagnostics);
+        let system_prompt = prompts::build_system_prompt(
+            &settings.context,
+            settings.ground_with_linters,
+            INPUT,
+            &diagnostics,
+        );
         assert!(!system_prompt.contains("→ Tiths"), "{system_prompt}");
         assert!(
             system_prompt.contains("- [Spelling] “tiths”: “tiths” is not a recognised word"),
@@ -1640,7 +1418,7 @@ mod tests {
             "model",
             INPUT,
             &diagnostics,
-            &preset,
+            &settings,
             Duration::from_secs(2),
             &CancellationToken::new(),
             1,
@@ -1652,12 +1430,7 @@ mod tests {
 
         // Stage C: the hunk is a Medium Spelling fix, and accept/reject
         // roundtrips byte-for-byte.
-        let result = diff::diff_corrections(
-            INPUT,
-            &outcome.corrected,
-            &diagnostics,
-            preset.correction_level,
-        );
+        let result = diff::diff_corrections(INPUT, &outcome.corrected, &diagnostics);
         let first_hunk = result
             .corrections
             .iter()
@@ -1682,29 +1455,16 @@ mod tests {
     }
 
     #[test]
-    fn best_mode_verification_flags_new_spelling_from_the_corrected_text() {
-        let preset = Preset {
-            language: crate::presets::Language::EnGb,
-            enable_vale: false,
-            ..Preset::default()
-        };
-        let settings = Settings {
-            vale_path: Some("/definitely/not/a/real/vale-binary".to_owned()),
-            ..Settings::default()
-        };
+    fn verification_flags_new_spelling_from_the_corrected_text() {
+        let mut settings = Settings::default();
+        settings.enable_vale = false;
 
         let original = "The colour is nice.";
         let corrected = "The color is nice.";
-        let original_diagnostics =
-            crate::lint::harper::lint(original, crate::presets::Language::EnGb);
-        let mut diff_result = diff::diff_corrections(
-            original,
-            corrected,
-            &original_diagnostics,
-            preset.correction_level,
-        );
-        tauri::async_runtime::block_on(verify_best_mode(
-            &preset,
+        let original_diagnostics = crate::lint::harper::lint(original);
+        let mut diff_result =
+            diff::diff_corrections(original, corrected, &original_diagnostics);
+        tauri::async_runtime::block_on(verify_corrected_text(
             &settings,
             original,
             corrected,
@@ -1758,7 +1518,7 @@ mod tests {
         let first = format!("firstchunk {}", "word ".repeat(399));
         let second = format!("secondchunk {}", "word ".repeat(399));
         let text = format!("{first}\n\n{second}");
-        let preset = Preset::default();
+        let settings = Settings::default();
         let cancel = CancellationToken::new();
         let mut events = Vec::new();
         let error = tauri::async_runtime::block_on(proofread_chunks(
@@ -1766,7 +1526,7 @@ mod tests {
             "model",
             &text,
             &[],
-            &preset,
+            &settings,
             Duration::from_secs(2),
             &cancel,
             1,
@@ -1816,7 +1576,7 @@ mod tests {
                 base_url: url,
                 bearer_token: None,
             };
-            let preset = Preset::default();
+            let settings = Settings::default();
             let mut emit = |event| {
                 let _ = tx.send(event);
             };
@@ -1825,7 +1585,7 @@ mod tests {
                 "model",
                 &text,
                 &[],
-                &preset,
+                &settings,
                 Duration::from_secs(5),
                 &task_cancel,
                 1,
@@ -1862,15 +1622,12 @@ mod tests {
     #[test]
     fn diagnostics_are_localized_and_filtered_per_chunk() {
         let source = "This is teh best. Another error here.";
+        let mut settings = Settings::default();
+        settings.enable_vale = false;
         let full = crate::lint::lint_text(
             &crate::test_temp_dir("chunk-localize"),
             source,
-            &{
-                let mut preset = Preset::default();
-                preset.enable_vale = false;
-                preset
-            },
-            None,
+            &settings,
         )
         .diagnostics;
         assert!(!full.is_empty());
@@ -2165,12 +1922,7 @@ mod tests {
 
         let original = "It is very good.";
         let corrected = "It is good.";
-        let diff_result = diff::diff_corrections(
-            original,
-            corrected,
-            &[],
-            crate::presets::CorrectionLevel::Standard,
-        );
+        let diff_result = diff::diff_corrections(original, corrected, &[]);
         let server = MockServer::start(|_| {
             MockResponse::json(
                 200,
@@ -2188,7 +1940,6 @@ mod tests {
             original,
             &diff_result,
             &[],
-            crate::presets::CorrectionLevel::Standard,
             Duration::from_secs(2),
             &CancellationToken::new(),
             |_, _| {},
@@ -2209,7 +1960,6 @@ mod tests {
             original,
             &diff_result,
             &[],
-            crate::presets::CorrectionLevel::Standard,
             Duration::from_secs(2),
             &CancellationToken::new(),
             |_, _| {},
