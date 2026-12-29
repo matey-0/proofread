@@ -8,7 +8,8 @@
 //! (default `samples/eval/out/`; override with `PROOFREAD_EVAL_OUT_DIR`). The
 //! generated `report.md` records short-case pass/fail and long-case metrics:
 //! sentences changed, overlap with the optional `.kagi.txt` reference,
-//! paragraph breaks lost and wall-clock time.
+//! paragraph breaks lost and wall-clock time. Short cases always run with an
+//! empty user context; set `PROOFREAD_EVAL_SHORT_ONLY=1` to skip the long cases.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -355,10 +356,19 @@ fn append_run_notes(report: &mut String, runs: &[RunRecord]) {
     }
 }
 
+fn context_label(context: &str) -> String {
+    if context.trim().is_empty() {
+        "(empty)".to_owned()
+    } else {
+        md_inline(context)
+    }
+}
+
 fn build_report(
     provider: &Provider,
     model: &str,
     settings: &Settings,
+    short_settings: &Settings,
     short_reports: &[(&ShortCase, Vec<RunRecord>)],
     long_reports: &[LongCaseReport],
 ) -> String {
@@ -368,12 +378,13 @@ fn build_report(
     let _ = writeln!(report, "- Model: {}", md_inline(model));
     let _ = writeln!(
         report,
-        "- Context: {}",
-        if settings.context.trim().is_empty() {
-            "(empty)".to_owned()
-        } else {
-            md_inline(&settings.context)
-        }
+        "- Short-case context: {}",
+        context_label(&short_settings.context)
+    );
+    let _ = writeln!(
+        report,
+        "- Long-case context: {}",
+        context_label(&settings.context)
     );
     let _ = writeln!(
         report,
@@ -675,37 +686,59 @@ fn eval_samples_through_real_pipeline() {
     fs::create_dir_all(&out_dir)
         .unwrap_or_else(|error| panic!("couldn't create {}: {error}", out_dir.display()));
 
+    let mut short_settings = settings.clone();
+    short_settings.context.clear();
+    let short_only = std::env::var_os("PROOFREAD_EVAL_SHORT_ONLY").is_some();
+
     println!(
-        "Eval using provider {:?} model {:?}; outputs in {}",
+        "Eval using provider {:?} model {:?}; short-case context empty, long-case context {:?}; outputs in {}{}",
         provider.id,
         model,
-        out_dir.display()
+        settings.context,
+        out_dir.display(),
+        if short_only { " (short cases only)" } else { "" }
     );
 
     let mut short_reports = Vec::new();
     for case in SHORT_CASES {
-        let runs = run_case(&out_dir, case.id, &provider, &model, &settings, case.input);
+        let runs = run_case(
+            &out_dir,
+            case.id,
+            &provider,
+            &model,
+            &short_settings,
+            case.input,
+        );
         short_reports.push((case, runs));
     }
 
     let mut long_reports = Vec::new();
-    for case in long_cases(&eval_dir()).expect("read samples/eval") {
-        let original = fs::read_to_string(&case.path)
-            .unwrap_or_else(|error| panic!("couldn't read {}: {error}", case.path.display()));
-        let reference_text = case.reference.as_ref().map(|path| {
-            fs::read_to_string(path)
-                .unwrap_or_else(|error| panic!("couldn't read {}: {error}", path.display()))
-        });
-        let runs = run_case(&out_dir, &case.id, &provider, &model, &settings, &original);
-        long_reports.push(LongCaseReport {
-            case,
-            original,
-            reference_text,
-            runs,
-        });
+    if !short_only {
+        for case in long_cases(&eval_dir()).expect("read samples/eval") {
+            let original = fs::read_to_string(&case.path)
+                .unwrap_or_else(|error| panic!("couldn't read {}: {error}", case.path.display()));
+            let reference_text = case.reference.as_ref().map(|path| {
+                fs::read_to_string(path)
+                    .unwrap_or_else(|error| panic!("couldn't read {}: {error}", path.display()))
+            });
+            let runs = run_case(&out_dir, &case.id, &provider, &model, &settings, &original);
+            long_reports.push(LongCaseReport {
+                case,
+                original,
+                reference_text,
+                runs,
+            });
+        }
     }
 
-    let report = build_report(&provider, &model, &settings, &short_reports, &long_reports);
+    let report = build_report(
+        &provider,
+        &model,
+        &settings,
+        &short_settings,
+        &short_reports,
+        &long_reports,
+    );
     let report_path = out_dir.join("report.md");
     fs::write(&report_path, &report)
         .unwrap_or_else(|error| panic!("couldn't write {}: {error}", report_path.display()));

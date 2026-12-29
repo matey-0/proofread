@@ -36,9 +36,16 @@ fn category_label(category: Category) -> &'static str {
     }
 }
 
-fn format_diagnostic(diagnostic: &Diagnostic, text: &str, hide_suggestions: bool) -> String {
+fn format_diagnostic(diagnostic: &Diagnostic, text: &str, diagnostics: &[Diagnostic]) -> String {
     let span = utf16_slice(text, diagnostic.start, diagnostic.end);
     let label = category_label(diagnostic.category);
+    // Spelling findings only name the flagged word. Showing the linter's
+    // guesses (or a message that repeats them) steers the model toward a
+    // wrong replacement instead of reading the word in context.
+    if diagnostic.category == Category::Spelling {
+        return format!("- [{label}] “{span}”");
+    }
+    let hide_suggestions = has_substantive_overlap(diagnostic, diagnostics);
     let replacements: Vec<&str> = if hide_suggestions {
         Vec::new()
     } else {
@@ -121,8 +128,7 @@ fn build_system_prompt_inner(
     if ground_with_linters && !diagnostics.is_empty() {
         prompt.push_str("\nA rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. A capitalisation hint on an unrecognised word is not a fix: infer the intended word from the sentence rather than just capitalising it. The user rules take priority:\n");
         for diagnostic in diagnostics {
-            let hide_suggestions = has_substantive_overlap(diagnostic, diagnostics);
-            prompt.push_str(&format_diagnostic(diagnostic, text, hide_suggestions));
+            prompt.push_str(&format_diagnostic(diagnostic, text, diagnostics));
             prompt.push('\n');
         }
     }
@@ -462,7 +468,7 @@ Fix every clear error: typos, mistyped words (including ones that happen to form
 User rules (highest priority, follow exactly): Use Oxford commas
 
 A rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. A capitalisation hint on an unrecognised word is not a fix: infer the intended word from the sentence rather than just capitalising it. The user rules take priority:
-- [Spelling] “teh” → the: ‘teh’ is a common misspelling of ‘the’.
+- [Spelling] “teh”
 ";
         assert_eq!(prompt, expected);
     }
@@ -596,10 +602,9 @@ Fix every clear error: typos, mistyped words (including ones that happen to form
             prompt.contains("- [Capitalisation] “tiths”: This sentence does not start with a capital letter"),
             "{prompt}"
         );
-        assert!(
-            prompt.contains("- [Spelling] “tiths”: Not a recognised word"),
-            "{prompt}"
-        );
+        assert!(prompt.contains("- [Spelling] “tiths”\n"), "{prompt}");
+        assert!(!prompt.contains("Not a recognised word"), "{prompt}");
+        assert!(!prompt.contains("→ tithes"), "{prompt}");
     }
 
     #[test]
@@ -608,8 +613,59 @@ Fix every clear error: typos, mistyped words (including ones that happen to form
         let diagnostics = crate::lint::harper::lint(text);
         let prompt = build_system_prompt("Use Oxford commas", true, text, &diagnostics);
         assert!(!prompt.contains("→ Tiths"), "{prompt}");
+        assert!(prompt.contains("- [Spelling] “tiths”\n"), "{prompt}");
+        assert!(!prompt.contains("not a recognised word"), "{prompt}");
+    }
+
+    #[test]
+    fn spelling_findings_show_only_the_flagged_word_without_suggestions() {
+        let text = "tiths is a sentence.";
+        let diagnostics = crate::lint::harper::lint(text);
+        let prompt = build_system_prompt("", true, text, &diagnostics);
+        assert!(prompt.contains("- [Spelling] “tiths”\n"), "{prompt}");
+        for suggestion in ["tithes", "tithe", "tit's", "Did you mean"] {
+            assert!(!prompt.contains(suggestion), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn non_spelling_findings_keep_their_hint_messages_and_suggestions() {
+        let text = "hello world";
+        let diagnostics = vec![
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: 0,
+                end: 5,
+                category: Category::Capitalisation,
+                message: "This sentence does not start with a capital letter".to_owned(),
+                suggestions: vec![DiagnosticSuggestion {
+                    label: "Hello".to_owned(),
+                    replacement: "Hello".to_owned(),
+                }],
+                severity: Severity::Suggestion,
+                rule: None,
+            },
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: 6,
+                end: 11,
+                category: Category::Grammar,
+                message: "Did you mean `word`?".to_owned(),
+                suggestions: vec![DiagnosticSuggestion {
+                    label: "word".to_owned(),
+                    replacement: "word".to_owned(),
+                }],
+                severity: Severity::Warning,
+                rule: None,
+            },
+        ];
+        let prompt = build_system_prompt("", true, text, &diagnostics);
         assert!(
-            prompt.contains("- [Spelling] “tiths”: “tiths” is not a recognised word"),
+            prompt.contains("- [Capitalisation] “hello” → Hello: This sentence does not start with a capital letter"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("- [Grammar] “world” → word: Did you mean `word`?"),
             "{prompt}"
         );
     }

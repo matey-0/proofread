@@ -1455,14 +1455,16 @@ mod tests {
         );
         assert!(!system_prompt.contains("→ Tiths"), "{system_prompt}");
         assert!(
-            system_prompt.contains("- [Spelling] “tiths”: “tiths” is not a recognised word"),
+            system_prompt.contains("- [Spelling] “tiths”\n"),
             "{system_prompt}"
         );
+        assert!(!system_prompt.contains("tithes"), "{system_prompt}");
 
         let server = MockServer::start(|request| {
             let body = request.json();
             let sent_prompt = body["messages"][0]["content"].as_str().unwrap();
             assert!(!sent_prompt.contains("→ Tiths"));
+            assert!(!sent_prompt.contains("tithes"));
             assert!(sent_prompt.contains("infer the intended word from the sentence"));
             MockResponse::Sse {
                 chunks: vec![sse_delta(CORRECTED), sse_done()],
