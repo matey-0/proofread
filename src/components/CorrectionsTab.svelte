@@ -3,6 +3,7 @@
     CATEGORY_LABELS,
     SEVERITY_LABELS,
     buildSentenceCards,
+    dictionaryCandidateFor,
     type SentenceCardData,
   } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
@@ -78,6 +79,7 @@
     state: ReturnType<typeof app.correctionState>;
     selected: boolean;
     reason: string | null;
+    dictionaryTerm: string | null;
   }
 
   interface RenderedCard {
@@ -87,6 +89,7 @@
     ids: string[];
     reasons: string[];
     label: string | null;
+    dictionaryTerms: string[];
     hunks: RenderedHunk[];
   }
 
@@ -117,22 +120,46 @@
         (a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity],
       );
     }
-    return visible.map((data) => ({
-      data,
-      selected:
-        selectedId !== null &&
-        data.corrections.some((c) => c.id === selectedId),
-      expanded: Boolean(expandedGroups[data.group.id]),
-      ids: data.corrections.map((c) => c.id),
-      reasons: groupReasons(data),
-      label: stateLabel(data.state),
-      hunks: data.corrections.map((hunk) => ({
-        hunk,
-        state: app.correctionState(hunk.id),
-        selected: selectedId === hunk.id,
-        reason: app.explanationReason(hunk.id),
-      })),
-    }));
+    return visible.map((data) => {
+      const hunks: RenderedHunk[] = data.corrections.map((hunk) => {
+        const state = app.correctionState(hunk.id);
+        const candidate =
+          state === "rejected" ? dictionaryCandidateFor(hunk) : null;
+        const dictionaryTerm =
+          candidate && !app.dictionaryHas(candidate) ? candidate : null;
+        return {
+          hunk,
+          state,
+          selected: selectedId === hunk.id,
+          reason: app.explanationReason(hunk.id),
+          dictionaryTerm,
+        };
+      });
+      const dictionaryTerms: string[] = [];
+      for (const item of hunks) {
+        if (
+          item.dictionaryTerm &&
+          !dictionaryTerms.some(
+            (existing) =>
+              existing.toLowerCase() === item.dictionaryTerm!.toLowerCase(),
+          )
+        ) {
+          dictionaryTerms.push(item.dictionaryTerm);
+        }
+      }
+      return {
+        data,
+        selected:
+          selectedId !== null &&
+          data.corrections.some((c) => c.id === selectedId),
+        expanded: Boolean(expandedGroups[data.group.id]),
+        ids: data.corrections.map((c) => c.id),
+        reasons: groupReasons(data),
+        label: stateLabel(data.state),
+        dictionaryTerms,
+        hunks,
+      };
+    });
   });
 
   const visibleCorrectionIds = $derived(
@@ -743,6 +770,20 @@
             </div>
           </div>
 
+          {#if !card.expanded && card.dictionaryTerms.length > 0}
+            <div class="card-dict-bar">
+              {#each card.dictionaryTerms as term (term)}
+                <button
+                  type="button"
+                  class="dict-button"
+                  onclick={() => void app.addToDictionary(term)}
+                >
+                  Add “{term}” to dictionary
+                </button>
+              {/each}
+            </div>
+          {/if}
+
           {#if card.ids.length > 1}
             <div class="card-footer">
               <button
@@ -846,6 +887,18 @@
                     </button>
 
                     <div class="sub-actions">
+                      {#if item.dictionaryTerm}
+                        <button
+                          type="button"
+                          class="dict-button compact"
+                          title={`Add “${item.dictionaryTerm}” to personal dictionary`}
+                          onclick={() =>
+                            item.dictionaryTerm &&
+                            void app.addToDictionary(item.dictionaryTerm)}
+                        >
+                          Add to dictionary
+                        </button>
+                      {/if}
                       <button
                         type="button"
                         class="state-button compact accept {item.state ===
@@ -1464,6 +1517,37 @@
   .card-footer {
     border-top: 1px solid var(--border);
     padding: 4px 10px 4px 12px;
+  }
+
+  .card-dict-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 0 10px 9px 12px;
+  }
+
+  .dict-button {
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--bg);
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .dict-button.compact {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  .dict-button:hover {
+    border-color: var(--accent);
+    color: var(--text);
   }
 
   .expand-toggle {

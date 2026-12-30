@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { app, type AnalysisTab } from "$lib/stores/app.svelte";
+  import ConsistencyTab from "./ConsistencyTab.svelte";
   import CorrectionsTab from "./CorrectionsTab.svelte";
   import RepetitionTab from "./RepetitionTab.svelte";
   import StatsTab from "./StatsTab.svelte";
@@ -50,6 +51,12 @@
       label: "Repetition",
       count: repetitionReviewCount,
       title: "Repetition",
+    },
+    {
+      id: "consistency",
+      label: "Consistency",
+      count: app.analysis?.consistency.length ?? 0,
+      title: "Consistency",
     },
     {
       id: "statistics",
@@ -220,6 +227,8 @@
           <StyleTab />
         {:else if app.analysisTab === "repetition"}
           <RepetitionTab />
+        {:else if app.analysisTab === "consistency"}
+          <ConsistencyTab />
         {:else}
           <StatsTab />
         {/if}

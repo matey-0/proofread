@@ -2,7 +2,7 @@
 
 **Goal:** one mode that does a conservative copy edit of UK English: fix errors and repair awkward writing without changing the author's voice.
 
-**Done:** the app was cut to a single mode (commit 8961d31), Stage 1 evaluation baseline (commit 539142e), Stage 2 spelling-guess removal (commit 9f79121), Stage 3 copy-edit experiment (commits bb26615, 4928da0), Stage 4 copy-edit integration (commit 783e7d0), and Stage 5 copy-editing guards.
+**Done:** the app was cut to a single mode (commit 8961d31), Stage 1 evaluation baseline (commit 539142e), Stage 2 spelling-guess removal (commit 9f79121), Stage 3 copy-edit experiment (commits bb26615, 4928da0), Stage 4 copy-edit integration (commit 783e7d0), Stage 5 copy-editing guards (commit b27783c), and Stage 6 consistency notes, personal dictionary and optional feedback log.
 
 This file replaces FOCUS.md, AFTER-FOCUS.md and COPYEDIT.md.
 
@@ -82,7 +82,7 @@ List changes that look like new errors or changed meaning. Don't rank by Kagi ov
 - **Sentence-level decision check**: replace the "only a preference?" decision check with `"Does the revised sentence change what the author means?"`, run per changed sentence group (batched per `/v1/systemone` request where supported), flagging only confident yeses. It stays optional and off by default. Optionally allow a lightweight main-model JSON critic fallback for large sentence rewrites when no System One server is configured.
 - No over-editing limit.
 
-## Stage 6: Consistency notes, personal dictionary and feedback log
+## Stage 6: Consistency notes, personal dictionary and feedback log (complete)
 
 - **Consistency notes** (note-only, never auto-changed): flag inconsistent capitalisation or hyphenation of the same term, mixed UK `-ise`/`-ize` spellings, and numeral vs. spelled-out drift (`issue 10` vs `issue ten`).
 - **Personal dictionary**: plain one-term-per-line file at `~/.config/proofread/dictionary.txt` merged into Harper's dictionary, with a one-click "Add to dictionary" action in lint tooltips and rejected cards.

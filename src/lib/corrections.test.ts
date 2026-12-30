@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   applySelectionReplacement,
   buildSentenceCards,
+  dictionaryCandidateFor,
   initialCorrectionStates,
   mergeDecisionStates,
   resolveOutput,
@@ -201,4 +202,42 @@ test("protected and guard-rejected edits start rejected while informational warn
   assert.deepEqual(cards[0].protectedReasons, ["Inside a direct quotation"]);
   assert.equal(cards[0].guardRejected, true);
   assert.equal(cards[0].warnings.length, 2);
+});
+
+test("dictionaryCandidateFor returns clean single words for spelling and proper-noun cards only", () => {
+  assert.equal(
+    dictionaryCandidateFor(
+      correction("s1", 0, 7, "Obatzda", "cheese", false, {
+        category: "spelling",
+      }),
+    ),
+    "Obatzda",
+  );
+  assert.equal(
+    dictionaryCandidateFor(
+      correction("p1", 0, 7, "“Grgić,”", "Grgic", false, {
+        category: "style",
+        protected: true,
+        protectedReason: "Touches a proper noun or diacritic",
+      }),
+    ),
+    "Grgić",
+  );
+  // Multi-word spans and non-spelling/non-proper-noun edits are not dictionary candidates.
+  assert.equal(
+    dictionaryCandidateFor(
+      correction("m1", 0, 10, "two words", "one", false, {
+        category: "spelling",
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    dictionaryCandidateFor(
+      correction("st1", 0, 4, "very", "quite", false, {
+        category: "style",
+      }),
+    ),
+    null,
+  );
 });

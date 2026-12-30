@@ -1,11 +1,17 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { listModels, testDecisionModel } from "$lib/api";
+  import {
+    deleteFeedbackLog,
+    getFeedbackLogStatus,
+    listModels,
+    testDecisionModel,
+  } from "$lib/api";
   import { decisionModelSuggestions, decisionTestText } from "$lib/decision";
   import { app } from "$lib/stores/app.svelte";
   import type {
     DecisionModelConfig,
     DecisionTestResult,
+    FeedbackLogStatus,
     Provider,
     Settings,
     Theme,
@@ -46,6 +52,11 @@
       : { enabled: false, provider: "", model: "", fallbackToMainModel: false },
   );
   let theme = $state<Theme>(initial?.theme ?? "system");
+  let feedbackLogEnabled = $state<boolean>(initial?.feedbackLogEnabled ?? false);
+  let feedbackStatus = $state<FeedbackLogStatus | null>(null);
+  let feedbackNotice = $state<string | null>(null);
+  let deletingFeedback = $state(false);
+  let newDictionaryTerm = $state("");
   const themeOptions: { value: Theme; label: string }[] = [
     { value: "system", label: "System" },
     { value: "light", label: "Light" },
@@ -145,12 +156,48 @@
     }
   }
 
+  async function refreshFeedbackStatus(): Promise<void> {
+    try {
+      feedbackStatus = await getFeedbackLogStatus();
+    } catch {
+      feedbackStatus = null;
+    }
+  }
+
+  async function clearFeedbackLog(): Promise<void> {
+    if (deletingFeedback) {
+      return;
+    }
+    deletingFeedback = true;
+    feedbackNotice = null;
+    try {
+      await deleteFeedbackLog();
+      await refreshFeedbackStatus();
+      feedbackNotice = "Feedback log deleted.";
+    } catch (error) {
+      feedbackNotice = `Couldn't delete feedback log: ${messageOf(error)}`;
+    } finally {
+      deletingFeedback = false;
+    }
+  }
+
+  async function submitDictionaryTerm(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const term = newDictionaryTerm.trim();
+    if (!term) {
+      return;
+    }
+    await app.addToDictionary(term);
+    newDictionaryTerm = "";
+  }
+
   onMount(() => {
     previouslyFocused = document.activeElement as HTMLElement | null;
     dialogEl?.focus();
     for (const provider of providers) {
       void loadModels(provider);
     }
+    void refreshFeedbackStatus();
     return () => {
       invalidateTest();
       previouslyFocused?.focus();
@@ -417,6 +464,7 @@
       enableHarper: initial?.enableHarper ?? true,
       enableVale: initial?.enableVale ?? true,
       groundWithLinters: initial?.groundWithLinters ?? false,
+      feedbackLogEnabled,
     };
 
     saving = true;
@@ -820,6 +868,92 @@
       </section>
 
       <section class="section">
+        <h3>Personal dictionary</h3>
+        <p class="section-note">
+          Stored one term per line in ~/.config/proofread/dictionary.txt and merged into Harper immediately.
+        </p>
+        <form class="dict-form" onsubmit={(event) => void submitDictionaryTerm(event)}>
+          <input
+            type="text"
+            value={newDictionaryTerm}
+            placeholder="Add a word or proper noun…"
+            autocomplete="off"
+            oninput={(event) =>
+              (newDictionaryTerm = (event.currentTarget as HTMLInputElement).value)}
+          />
+          <button
+            type="submit"
+            class="ghost"
+            disabled={!newDictionaryTerm.trim()}
+          >
+            Add
+          </button>
+        </form>
+        {#if app.dictionary.length === 0}
+          <p class="field-note">No personal dictionary words yet.</p>
+        {:else}
+          <div class="dict-chips" role="list" aria-label="Personal dictionary words">
+            {#each app.dictionary as term (term)}
+              <span class="dict-chip" role="listitem">
+                <span>{term}</span>
+                <button
+                  type="button"
+                  class="chip-remove"
+                  aria-label={`Remove ${term} from dictionary`}
+                  title={`Remove ${term}`}
+                  onclick={() => void app.removeFromDictionary(term)}
+                >
+                  ×
+                </button>
+              </span>
+            {/each}
+          </div>
+        {/if}
+      </section>
+
+      <section class="section">
+        <h3>Feedback log</h3>
+        <label class="toggle-row">
+          <input
+            type="checkbox"
+            checked={feedbackLogEnabled}
+            onchange={(event) => {
+              feedbackLogEnabled = (event.currentTarget as HTMLInputElement).checked;
+              feedbackNotice = null;
+            }}
+          />
+          <span>Log accept, reject and undo decisions locally</span>
+        </label>
+        <p class="section-note">
+          Off by default. Stores edited sentence pairs, categories, guard flags, your action and model metadata in ~/.config/proofread/feedback.jsonl. This stores excerpts of your text locally on disk (never full documents, and never sent anywhere).
+        </p>
+        <div class="feedback-row">
+          <span class="feedback-count">
+            {#if feedbackStatus === null}
+              Checking feedback log…
+            {:else if feedbackStatus.count === 0}
+              No entries stored.
+            {:else if feedbackStatus.count === 1}
+              1 entry stored.
+            {:else}
+              {feedbackStatus.count} entries stored.
+            {/if}
+          </span>
+          <button
+            type="button"
+            class="ghost danger-ghost"
+            disabled={deletingFeedback || !feedbackStatus || feedbackStatus.count === 0}
+            onclick={() => void clearFeedbackLog()}
+          >
+            {deletingFeedback ? "Deleting…" : "Delete feedback log"}
+          </button>
+        </div>
+        {#if feedbackNotice}
+          <p class="field-note" role="status">{feedbackNotice}</p>
+        {/if}
+      </section>
+
+      <section class="section">
         <h3>Keyboard shortcuts</h3>
         <div class="shortcuts">
           <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Enter</kbd><span>Proofread</span></div>
@@ -946,6 +1080,76 @@
   .toggle-row.disabled {
     opacity: 0.5;
     cursor: default;
+  }
+
+  .dict-form {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .dict-form input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .dict-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .dict-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 6px 0 9px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg-raised);
+    color: var(--text);
+    font-size: 12px;
+  }
+
+  .chip-remove {
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .chip-remove:hover {
+    background: var(--bg);
+    color: var(--danger);
+  }
+
+  .feedback-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .feedback-count {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ghost.danger-ghost:hover:not(:disabled) {
+    border-color: var(--danger);
+    color: var(--danger);
   }
 
   .toggle-row input {

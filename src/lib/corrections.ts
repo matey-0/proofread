@@ -312,6 +312,30 @@ export function buildSentenceCards(
   return cards;
 }
 
+/**
+ * Extract a clean single-word personal-dictionary candidate from a spelling or
+ * proper-noun correction, or null when the hunk is not a single word.
+ */
+export function dictionaryCandidateFor(correction: Correction): string | null {
+  const isEligible =
+    correction.category === "spelling" ||
+    correction.protectedReason === "Touches a proper noun or diacritic";
+  if (!isEligible) {
+    return null;
+  }
+  const cleaned = correction.orig
+    .trim()
+    .replace(/^[\s.,;:!?"'“”‘’()[\]{}`]+|[\s.,;:!?"'“”‘’()[\]{}`]+$/g, "");
+  if (
+    cleaned.length < 2 ||
+    /\s/.test(cleaned) ||
+    !/\p{L}/u.test(cleaned)
+  ) {
+    return null;
+  }
+  return cleaned;
+}
+
 export function formatSummary(count: number, addedWords: number, removedWords: number): string {
   const noun = count === 1 ? "correction" : "corrections";
   return `${count} ${noun} (+${addedWords}/−${removedWords})`;

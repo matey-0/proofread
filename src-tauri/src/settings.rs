@@ -99,6 +99,9 @@ pub struct Settings {
     pub enable_harper: bool,
     pub enable_vale: bool,
     pub ground_with_linters: bool,
+    /// Optional local accept/reject/undo feedback log (`~/.config/proofread/feedback.jsonl`).
+    /// Off by default; stores edited sentence pairs and metadata locally (never full documents).
+    pub feedback_log_enabled: bool,
 }
 
 impl Default for Settings {
@@ -115,6 +118,7 @@ impl Default for Settings {
             enable_harper: true,
             enable_vale: true,
             ground_with_linters: false,
+            feedback_log_enabled: false,
         }
     }
 }
@@ -147,6 +151,7 @@ struct SettingsWire {
     enable_harper: Option<bool>,
     enable_vale: Option<bool>,
     ground_with_linters: Option<bool>,
+    feedback_log_enabled: Option<bool>,
     modes: Option<LegacyModes>,
 }
 
@@ -182,6 +187,9 @@ impl<'de> Deserialize<'de> for Settings {
             ground_with_linters: wire
                 .ground_with_linters
                 .unwrap_or(defaults.ground_with_linters),
+            feedback_log_enabled: wire
+                .feedback_log_enabled
+                .unwrap_or(defaults.feedback_log_enabled),
         })
     }
 }
@@ -343,7 +351,8 @@ mod tests {
                 "context": "Use Oxford commas",
                 "enableHarper": true,
                 "enableVale": true,
-                "groundWithLinters": false
+                "groundWithLinters": false,
+                "feedbackLogEnabled": false
             })
         );
     }

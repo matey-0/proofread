@@ -1,9 +1,9 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use harper_core::linting::{Lint, LintGroup, LintKind, Linter, Suggestion};
 use harper_core::parsers::PlainEnglish;
-use harper_core::spell::{Dictionary, FstDictionary};
-use harper_core::{Dialect, Document};
+use harper_core::spell::{Dictionary, FstDictionary, MergedDictionary, MutableDictionary};
+use harper_core::{Dialect, DictWordMetadata, Document};
 
 use crate::offsets::OffsetIndex;
 
@@ -65,16 +65,41 @@ fn suggestions_for(lint: &Lint, source: &[char]) -> Vec<DiagnosticSuggestion> {
     suggestions
 }
 
-/// Cached British lint group. Harper's lint group keeps per-chunk caches and
-/// costs several milliseconds to construct, so reusing it makes repeated
-/// linting much faster while typing.
-fn lint_group() -> &'static Mutex<LintGroup> {
-    static GROUP: OnceLock<Mutex<LintGroup>> = OnceLock::new();
-    GROUP.get_or_init(|| {
-        Mutex::new(LintGroup::new_curated(
-            FstDictionary::curated(),
-            Dialect::British,
-        ))
+struct CachedHarper {
+    terms: Vec<String>,
+    dictionary: Arc<MergedDictionary>,
+    group: LintGroup,
+}
+
+fn build_merged_dictionary(custom_terms: &[String]) -> Arc<MergedDictionary> {
+    let mut merged = MergedDictionary::new();
+    merged.add_dictionary(FstDictionary::curated());
+    if !custom_terms.is_empty() {
+        let mut user_dict = MutableDictionary::new();
+        user_dict.extend_words(
+            custom_terms
+                .iter()
+                .map(|term| (term.chars().collect::<Vec<_>>(), DictWordMetadata::default())),
+        );
+        merged.add_dictionary(Arc::new(user_dict));
+    }
+    Arc::new(merged)
+}
+
+/// Cached British lint group + merged personal dictionary. Harper's lint group
+/// keeps per-chunk caches and costs several milliseconds to construct, so
+/// reusing it makes repeated linting much faster while typing, rebuilding only
+/// when `dictionary.txt` changes.
+fn cached_harper() -> &'static Mutex<CachedHarper> {
+    static CACHE: OnceLock<Mutex<CachedHarper>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let dictionary = build_merged_dictionary(&[]);
+        let group = LintGroup::new_curated(dictionary.clone(), Dialect::British);
+        Mutex::new(CachedHarper {
+            terms: Vec::new(),
+            dictionary,
+            group,
+        })
     })
 }
 
@@ -107,8 +132,7 @@ fn is_plain_first_letter_capitalisation(lint: &Lint, source: &[char]) -> bool {
 /// dictionary, replace it with a suggestion-less `Spelling` lint so the word is
 /// reported as an unrecognised word rather than a capitalisation error. The LLM
 /// is asked to infer the real word from context instead of echoing `Tiths`.
-fn amend_blind_capitalisation(lints: &mut [Lint], source: &[char]) {
-    let dictionary = FstDictionary::curated();
+fn amend_blind_capitalisation(lints: &mut [Lint], source: &[char], dictionary: &dyn Dictionary) {
     for lint in lints.iter_mut() {
         if !is_plain_first_letter_capitalisation(lint, source) {
             continue;
@@ -161,20 +185,33 @@ fn dedupe_and_order_lints(lints: &mut Vec<Lint>) {
 /// Harper spans are character indices with an exclusive end; they are converted
 /// to UTF-16 code unit offsets here.
 pub fn lint(text: &str) -> Vec<Diagnostic> {
+    lint_with_dictionary(text, &[])
+}
+
+/// Lint plain text with Harper using British English merged with the user's
+/// personal dictionary terms.
+pub fn lint_with_dictionary(text: &str, custom_terms: &[String]) -> Vec<Diagnostic> {
     if text.trim().is_empty() {
         return Vec::new();
     }
 
-    let document = Document::new_curated(text, &PlainEnglish);
     let offsets = OffsetIndex::new(text);
+    let mut cache = cached_harper()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.terms != custom_terms {
+        let dictionary = build_merged_dictionary(custom_terms);
+        cache.group = LintGroup::new_curated(dictionary.clone(), Dialect::British);
+        cache.dictionary = dictionary;
+        cache.terms = custom_terms.to_vec();
+    }
+    let dictionary = cache.dictionary.clone();
+    let document = Document::new(text, &PlainEnglish, &*dictionary);
     let source_chars = document.get_source();
-    let mut lints = {
-        let mut group = lint_group()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        group.lint(&document)
-    };
-    amend_blind_capitalisation(&mut lints, source_chars);
+    let mut lints = cache.group.lint(&document);
+    drop(cache);
+
+    amend_blind_capitalisation(&mut lints, source_chars, &*dictionary);
     dedupe_and_order_lints(&mut lints);
 
     lints
@@ -372,5 +409,33 @@ mod tests {
             assert!(diagnostic.end <= utf16_len);
             assert!(!diagnostic.message.is_empty());
         }
+    }
+
+    #[test]
+    fn personal_dictionary_terms_stop_triggering_spelling_warnings_immediately() {
+        let text = "Adal ate some Obatzda in Torbay.";
+        let before = lint_with_dictionary(text, &[]);
+        assert!(
+            before.iter().any(|d| {
+                d.category == Category::Spelling
+                    && utf16_slice(text, d.start, d.end) == "Obatzda"
+            }),
+            "expected Obatzda to be flagged before adding to dictionary: {before:?}"
+        );
+
+        let after = lint_with_dictionary(
+            text,
+            &["Adal".to_owned(), "Obatzda".to_owned(), "Torbay".to_owned()],
+        );
+        assert!(
+            after.iter().all(|d| {
+                !(d.category == Category::Spelling
+                    && matches!(
+                        utf16_slice(text, d.start, d.end).as_str(),
+                        "Adal" | "Obatzda" | "Torbay"
+                    ))
+            }),
+            "personal dictionary terms must not trigger spelling warnings: {after:?}"
+        );
     }
 }

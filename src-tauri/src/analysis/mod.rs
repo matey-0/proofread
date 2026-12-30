@@ -1,3 +1,4 @@
+pub mod consistency;
 pub mod readability;
 pub mod repetition;
 pub mod stats;
@@ -7,6 +8,7 @@ pub mod words;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use consistency::ConsistencyNote;
 use repetition::RepetitionResult;
 use stats::Statistics;
 use voice::VoiceStats;
@@ -18,6 +20,8 @@ pub struct LocalAnalysis {
     pub repetition: RepetitionResult,
     pub statistics: Statistics,
     pub voice: VoiceStats,
+    #[serde(default)]
+    pub consistency: Vec<ConsistencyNote>,
 }
 
 /// Compute all local analysis from one text. No LLM or network is involved.
@@ -26,6 +30,7 @@ pub fn analyze(text: &str, wpm: Option<u32>) -> LocalAnalysis {
         repetition: repetition::analyze(text),
         statistics: stats::statistics(text, wpm),
         voice: voice::analyze(text),
+        consistency: consistency::analyze(text),
     }
 }
 
@@ -40,5 +45,6 @@ mod tests {
         assert!(result.repetition.phrases.is_empty());
         assert_eq!(result.statistics.words, 0);
         assert_eq!(result.voice.passive_sentences, 0);
+        assert!(result.consistency.is_empty());
     }
 }

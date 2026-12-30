@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod commands;
 pub mod diff;
 pub mod eval;
+pub mod feedback;
 pub mod lint;
 pub mod llm;
 pub mod offsets;
@@ -31,6 +32,12 @@ pub fn run() {
             commands::start_proofread,
             commands::stop_proofread,
             commands::write_export_file,
+            commands::load_dictionary,
+            commands::add_to_dictionary,
+            commands::remove_from_dictionary,
+            commands::log_feedback,
+            commands::get_feedback_log_status,
+            commands::delete_feedback_log,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

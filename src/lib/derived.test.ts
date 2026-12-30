@@ -94,6 +94,7 @@ const analysis: LocalAnalysis = {
     passiveSentences: 1,
     passiveConstructions: 1,
   },
+  consistency: [],
 };
 
 /** A finished proofread plus everything derived from it. */

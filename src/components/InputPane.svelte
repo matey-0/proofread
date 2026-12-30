@@ -168,6 +168,32 @@
             ? `Vale · ${diagnostic.rule}`
             : "Vale"
           : "Harper";
+      const actions = diagnostic.suggestions.map((suggestion) => ({
+        name: suggestion.label,
+        apply(targetView: EditorView, actionFrom: number, actionTo: number) {
+          targetView.dispatch({
+            changes: { from: actionFrom, to: actionTo, insert: suggestion.replacement },
+            selection: { anchor: actionFrom + suggestion.replacement.length },
+          });
+          targetView.focus();
+        },
+      }));
+      if (diagnostic.source === "harper" && diagnostic.category === "spelling") {
+        const flagged = editor.state.doc.sliceString(from, to).trim();
+        if (
+          flagged.length >= 2 &&
+          !/\s/.test(flagged) &&
+          /\p{L}/u.test(flagged) &&
+          !app.dictionaryHas(flagged)
+        ) {
+          actions.push({
+            name: `Add “${flagged}” to dictionary`,
+            apply() {
+              void app.addToDictionary(flagged);
+            },
+          });
+        }
+      }
       return {
         from,
         to,
@@ -175,16 +201,7 @@
         markClass: `cm-lp-diag-${diagnostic.category}`,
         source,
         message: diagnostic.message,
-        actions: diagnostic.suggestions.map((suggestion) => ({
-          name: suggestion.label,
-          apply(targetView, actionFrom, actionTo) {
-            targetView.dispatch({
-              changes: { from: actionFrom, to: actionTo, insert: suggestion.replacement },
-              selection: { anchor: actionFrom + suggestion.replacement.length },
-            });
-            targetView.focus();
-          },
-        })),
+        actions,
       };
     });
     editor.dispatch(setDiagnostics(editor.state, codeMirrorDiagnostics));

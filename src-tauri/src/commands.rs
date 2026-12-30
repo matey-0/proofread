@@ -9,6 +9,8 @@ use ts_rs::TS;
 use crate::analysis::LocalAnalysis;
 use crate::analysis::repetition::RepetitionResult;
 use crate::diff::{self, Correction, DiffResult};
+use crate::feedback::{self, FeedbackEntryInput, FeedbackLogStatus};
+use crate::lint::dictionary;
 use crate::lint::{Diagnostic, LintResult};
 use crate::llm::chunk::{self, ChunkCache, ChunkCacheKey};
 use crate::llm::client::{self, CancellationToken};
@@ -455,6 +457,54 @@ pub fn write_export_file(path: String, contents: String) -> Result<(), String> {
         return Err("Choose a file name.".to_owned());
     }
     std::fs::write(&path, contents).map_err(|error| format!("Couldn't write {path}: {error}"))
+}
+
+/// Load the user's personal dictionary (`~/.config/proofread/dictionary.txt`).
+#[tauri::command]
+pub fn load_dictionary() -> Result<Vec<String>, String> {
+    let config_dir = settings::config_dir()?;
+    dictionary::load_dictionary(&config_dir)
+}
+
+/// Add a term to `~/.config/proofread/dictionary.txt` and return the updated
+/// term list. Harper merges it on the next lint call immediately.
+#[tauri::command]
+pub fn add_to_dictionary(term: String) -> Result<Vec<String>, String> {
+    let config_dir = settings::config_dir()?;
+    dictionary::add_term(&config_dir, &term)
+}
+
+/// Remove a term from `~/.config/proofread/dictionary.txt` and return the
+/// updated term list.
+#[tauri::command]
+pub fn remove_from_dictionary(term: String) -> Result<Vec<String>, String> {
+    let config_dir = settings::config_dir()?;
+    dictionary::remove_term(&config_dir, &term)
+}
+
+/// Append one accept/reject/undo decision to `~/.config/proofread/feedback.jsonl`
+/// when `settings.feedback_log_enabled` is true. Never stores raw full documents.
+#[tauri::command]
+pub fn log_feedback(entry: FeedbackEntryInput, settings: Settings) -> Result<(), String> {
+    if !settings.feedback_log_enabled {
+        return Ok(());
+    }
+    let config_dir = settings::config_dir()?;
+    feedback::append_entry(&config_dir, entry)
+}
+
+/// Return how many entries are stored in `~/.config/proofread/feedback.jsonl`.
+#[tauri::command]
+pub fn get_feedback_log_status() -> Result<FeedbackLogStatus, String> {
+    let config_dir = settings::config_dir()?;
+    feedback::status(&config_dir)
+}
+
+/// Delete `~/.config/proofread/feedback.jsonl` cleanly.
+#[tauri::command]
+pub fn delete_feedback_log() -> Result<(), String> {
+    let config_dir = settings::config_dir()?;
+    feedback::delete_log(&config_dir)
 }
 
 /// Query `GET {base}/v1/models` for a provider (works before settings are

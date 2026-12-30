@@ -1,3 +1,4 @@
+pub mod dictionary;
 pub mod harper;
 pub mod vale;
 
@@ -76,7 +77,8 @@ pub struct LintResult {
 pub fn lint_text(config_dir: &Path, text: &str, settings: &Settings) -> LintResult {
     let mut diagnostics = Vec::new();
     if settings.enable_harper {
-        diagnostics.extend(harper::lint(text));
+        let custom_terms = dictionary::load_dictionary(config_dir).unwrap_or_default();
+        diagnostics.extend(harper::lint_with_dictionary(text, &custom_terms));
     }
 
     let mut vale_notice = None;

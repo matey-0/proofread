@@ -4,11 +4,15 @@ import {
 } from "@tauri-apps/plugin-clipboard-manager";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
+  addToDictionary as addDictionaryTerm,
   analyzeText,
   cancelAnalysis,
   exportText,
   listModels,
   loadConfig,
+  loadDictionary,
+  logFeedback,
+  removeFromDictionary as removeDictionaryTerm,
   runExplanation,
   runReadabilityAnalysis,
   runRepetitionAnalysis,
@@ -25,6 +29,7 @@ import {
 } from "../analysis";
 import {
   applySelectionReplacement,
+  buildSentenceCards,
   initialCorrectionStates,
   mergeDecisionStates,
   resolveOutput,
@@ -50,6 +55,7 @@ import {
 } from "../derived";
 import {
   type CorrectionState,
+  type FeedbackAction,
   type LlmEvent,
   type LocalAnalysis,
   type Provider,
@@ -75,7 +81,12 @@ export type {
 
 const AUTO_PROOFREAD_DEBOUNCE_MS = 800;
 
-export type AnalysisTab = "corrections" | "style" | "repetition" | "statistics";
+export type AnalysisTab =
+  | "corrections"
+  | "style"
+  | "repetition"
+  | "consistency"
+  | "statistics";
 
 export interface DisplayedReadability {
   level: string;
@@ -95,6 +106,7 @@ function errorMessage(error: unknown): string {
 
 export class AppStore {
   settings = $state<Settings | null>(null);
+  dictionary = $state<string[]>([]);
   error = $state<string | null>(null);
   ready = $state(false);
   harperCount = $state(0);
@@ -147,6 +159,11 @@ export class AppStore {
       this.settings = config.settings;
       this.error = null;
       applyTheme(config.settings.theme);
+      void loadDictionary()
+        .then((terms) => {
+          this.dictionary = terms;
+        })
+        .catch(() => {});
       void this.checkEndpointHealth();
     } catch (error) {
       this.error = `Couldn't load settings: ${errorMessage(error)}`;
@@ -534,6 +551,58 @@ export class AppStore {
       return;
     }
     this.selectedRepetition = { kind, text, variants };
+  }
+
+  selectConsistency(noteId: string, variants: string[]): void {
+    const current = this.selectedRepetition;
+    if (
+      current &&
+      current.kind === "consistency" &&
+      current.text === noteId
+    ) {
+      this.selectedRepetition = null;
+      return;
+    }
+    this.selectedRepetition = { kind: "consistency", text: noteId, variants };
+  }
+
+  dictionaryHas(term: string): boolean {
+    const key = term.trim().toLowerCase();
+    if (!key) {
+      return false;
+    }
+    return this.dictionary.some((item) => item.toLowerCase() === key);
+  }
+
+  async addToDictionary(term: string): Promise<void> {
+    const cleaned = term.trim();
+    if (!cleaned) {
+      return;
+    }
+    try {
+      const updated = await addDictionaryTerm(cleaned);
+      this.dictionary = updated;
+      this.error = null;
+      this.requestLint();
+      this.showOutputNotice(`Added “${cleaned}” to dictionary`);
+    } catch (error) {
+      this.error = `Couldn't add to dictionary: ${errorMessage(error)}`;
+    }
+  }
+
+  async removeFromDictionary(term: string): Promise<void> {
+    const cleaned = term.trim();
+    if (!cleaned) {
+      return;
+    }
+    try {
+      const updated = await removeDictionaryTerm(cleaned);
+      this.dictionary = updated;
+      this.error = null;
+      this.requestLint();
+    } catch (error) {
+      this.error = `Couldn't update dictionary: ${errorMessage(error)}`;
+    }
   }
 
   clearRepetitionSelection(): void {
@@ -970,24 +1039,99 @@ export class AppStore {
     };
   }
 
+  private recordFeedback(action: FeedbackAction, ids: string[]): void {
+    const settings = this.settings;
+    const output = this.output;
+    if (
+      !settings?.feedbackLogEnabled ||
+      output.status !== "done" ||
+      this.correctionsStale ||
+      ids.length === 0
+    ) {
+      return;
+    }
+    const targetSet = new Set(ids);
+    const allAcceptedStates: Record<string, CorrectionState> = {};
+    for (const c of output.corrections) {
+      allAcceptedStates[c.id] = "accepted";
+    }
+    const cards = buildSentenceCards(
+      output.sourceText,
+      output.corrections,
+      output.groups,
+      allAcceptedStates,
+    );
+    const provider = output.provider ?? settings.provider;
+    const model = output.model ?? settings.model;
+
+    for (const card of cards) {
+      const matched = card.corrections.filter((c) => targetSet.has(c.id));
+      if (matched.length === 0) {
+        continue;
+      }
+      const first = matched[0];
+      const origSpan =
+        matched.length === 1
+          ? first.orig
+          : matched.map((c) => c.orig).join(" | ");
+      const replacementSpan =
+        matched.length === 1
+          ? first.replacement
+          : matched.map((c) => c.replacement).join(" | ");
+      const warnings: string[] = [];
+      for (const c of matched) {
+        for (const w of c.warnings) {
+          if (!warnings.includes(w)) {
+            warnings.push(w);
+          }
+        }
+      }
+      void logFeedback(
+        {
+          action,
+          originalSentence: card.beforeText,
+          revisedSentence: card.afterText,
+          origSpan,
+          replacementSpan,
+          categories: Array.from(new Set(matched.map((c) => c.category))),
+          severity: card.severity,
+          optional: matched.some((c) => c.optional),
+          protected: matched.some((c) => c.protected),
+          protectedReason:
+            matched.find((c) => c.protectedReason)?.protectedReason ?? null,
+          guardRejected: matched.some((c) => c.guardRejected),
+          warnings,
+          provider,
+          model,
+        },
+        settings,
+      ).catch(() => {});
+    }
+  }
+
   acceptCorrection(id: string): void {
     this.setCorrectionState(id, "accepted");
+    this.recordFeedback("accept", [id]);
   }
 
   rejectCorrection(id: string): void {
     this.setCorrectionState(id, "rejected");
+    this.recordFeedback("reject", [id]);
   }
 
   undoCorrection(id: string): void {
     this.setCorrectionState(id, "pending");
+    this.recordFeedback("undo", [id]);
   }
 
   acceptGroup(ids: string[]): void {
     this.acceptAll(ids);
+    this.recordFeedback("accept", ids);
   }
 
   rejectGroup(ids: string[]): void {
     this.rejectAll(ids);
+    this.recordFeedback("reject", ids);
   }
 
   undoGroup(ids: string[]): void {
@@ -1004,6 +1148,7 @@ export class AppStore {
       }
     }
     this.output = { ...this.output, correctionStates };
+    this.recordFeedback("undo", ids);
   }
 
   /** Accept every visible correction; ids scopes the action to a filtered subset. */

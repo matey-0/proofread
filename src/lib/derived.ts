@@ -85,7 +85,7 @@ export function emptyOutput(): OutputState {
 }
 
 export interface RepetitionSelection {
-  kind: "word" | "phrase";
+  kind: "word" | "phrase" | "consistency";
   text: string;
   /** Surface forms (or phrase) to highlight in the output. */
   variants: string[];

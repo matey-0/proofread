@@ -4,6 +4,15 @@ export type AppConfig = { settings: Settings, };
 
 export type Category = "grammar" | "spelling" | "punctuation" | "capitalisation" | "style";
 
+export type ConsistencyKind = "capitalisation" | "hyphenation" | "spellingVariant" | "numeralStyle";
+
+export type ConsistencyNote = { id: string, kind: ConsistencyKind, title: string, detail: string, 
+/**
+ * Exact surface forms found in the text, used both for display and for
+ * highlighting in the output pane.
+ */
+variants: Array<string>, occurrences: Array<Occurrence>, };
+
 export type Correction = { id: string, origStart: number, origEnd: number, orig: string, replacement: string, category: Category, severity: CorrectionSeverity, explanation: string | null, 
 /**
  * True when the optional decision check judged the change unnecessary or
@@ -65,6 +74,16 @@ export type ExplanationReason = { hunkId: string, reason: string, };
 
 export type ExplanationResult = { summary: string, reasons: Array<ExplanationReason>, };
 
+export type FeedbackAction = "accept" | "reject" | "undo";
+
+/**
+ * Payload sent from the UI when the user accepts, rejects or undoes an edit
+ * while feedback logging is enabled. Never carries a raw full document.
+ */
+export type FeedbackEntryInput = { action: FeedbackAction, originalSentence: string, revisedSentence: string, origSpan: string, replacementSpan: string, categories: Array<Category>, severity: CorrectionSeverity, optional: boolean, protected: boolean, protectedReason: string | null, guardRejected: boolean, warnings: Array<string>, provider: string, model: string, };
+
+export type FeedbackLogStatus = { count: number, path: string, };
+
 export type LintResult = { diagnostics: Array<Diagnostic>, valeNotice: string | null, };
 
 /**
@@ -74,7 +93,7 @@ export type LlmEvent = { runId: number, kind: LlmEventKind, text: string | null,
 
 export type LlmEventKind = "started" | "progress" | "snapshot" | "chunkDone" | "retry" | "done" | "decisions" | "decisionStatus" | "error" | "cancelled";
 
-export type LocalAnalysis = { repetition: RepetitionResult, statistics: Statistics, voice: VoiceStats, };
+export type LocalAnalysis = { repetition: RepetitionResult, statistics: Statistics, voice: VoiceStats, consistency: Array<ConsistencyNote>, };
 
 export type Occurrence = { start: number, end: number, };
 
@@ -115,7 +134,12 @@ export type RepetitionVerdict = "intentional" | "distracting";
  */
 export type SentenceGroup = { id: string, origStart: number, origEnd: number, orig: string, correctionIds: Array<string>, };
 
-export type Settings = { providers: Array<Provider>, provider: string, model: string, decisionModel: DecisionModelConfig, theme: Theme, valePath: string | null, requestTimeoutSec: number, context: string, enableHarper: boolean, enableVale: boolean, groundWithLinters: boolean, };
+export type Settings = { providers: Array<Provider>, provider: string, model: string, decisionModel: DecisionModelConfig, theme: Theme, valePath: string | null, requestTimeoutSec: number, context: string, enableHarper: boolean, enableVale: boolean, groundWithLinters: boolean, 
+/**
+ * Optional local accept/reject/undo feedback log (`~/.config/proofread/feedback.jsonl`).
+ * Off by default; stores edited sentence pairs and metadata locally (never full documents).
+ */
+feedbackLogEnabled: boolean, };
 
 export type Severity = "suggestion" | "warning" | "error";
 

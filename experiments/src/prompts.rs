@@ -22,6 +22,8 @@ pub const EDITING_PRINCIPLES: [&str; 8] = [
     "UK English. Leave text inside quotations and titles as written.",
 ];
 
+const ASYNDETIC_LIST_RULE: &str = "Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\".";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
     A,
@@ -31,6 +33,8 @@ pub enum Variant {
     E,
     F,
     G,
+    App,
+    Dg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +49,7 @@ pub enum GroundingMode {
 }
 
 impl Variant {
-    pub const ALL: [Variant; 7] = [
+    pub const ALL: [Variant; 9] = [
         Variant::A,
         Variant::B,
         Variant::C,
@@ -53,6 +57,8 @@ impl Variant {
         Variant::E,
         Variant::F,
         Variant::G,
+        Variant::App,
+        Variant::Dg,
     ];
 
     pub fn id(self) -> &'static str {
@@ -64,6 +70,8 @@ impl Variant {
             Variant::E => "e",
             Variant::F => "f",
             Variant::G => "g",
+            Variant::App => "app",
+            Variant::Dg => "dg",
         }
     }
 
@@ -76,6 +84,8 @@ impl Variant {
             Variant::E => "e_principles_chunked_hard_hints",
             Variant::F => "f_principles_chunked_error_only",
             Variant::G => "g_principles_chunked_sparse",
+            Variant::App => "app_full_chunk_no_hints",
+            Variant::Dg => "dg_sparse_no_hints",
         }
     }
 
@@ -90,23 +100,31 @@ impl Variant {
             Variant::E => "like (c), plus local hints for possibly hard sentences",
             Variant::F => "like (c), with error-only suggestion-free grounding",
             Variant::G => "like (c), with sentence-indexed sparse JSON edits",
+            Variant::App => "current app prompt (d + asyndetic-list line, full-chunk rewrite, no hints)",
+            Variant::Dg => "hybrid (d) + (g): app prompt without hints + sentence-indexed sparse JSON edits",
         }
     }
 
     pub fn uses_chunking(self) -> bool {
         matches!(
             self,
-            Variant::C | Variant::D | Variant::E | Variant::F | Variant::G
+            Variant::C
+                | Variant::D
+                | Variant::E
+                | Variant::F
+                | Variant::G
+                | Variant::App
+                | Variant::Dg
         )
     }
 
     pub fn uses_sparse_edits(self) -> bool {
-        matches!(self, Variant::G)
+        matches!(self, Variant::G | Variant::Dg)
     }
 
     pub fn grounding_mode(self) -> GroundingMode {
         match self {
-            Variant::D => GroundingMode::None,
+            Variant::D | Variant::App | Variant::Dg => GroundingMode::None,
             Variant::F => GroundingMode::ErrorOnlyLocation,
             Variant::A | Variant::B | Variant::C | Variant::E | Variant::G => {
                 GroundingMode::Standard
@@ -299,8 +317,27 @@ pub fn build_principles_system_prompt(
     prompt
 }
 
-/// Build the system prompt for variant (g): sentence-indexed sparse JSON edits.
+/// Build the system prompt for variant (g) / (dg): sentence-indexed sparse JSON edits.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_sparse_system_prompt(
+    context: &str,
+    text: &str,
+    diagnostics: &[Diagnostic],
+    strict: bool,
+) -> String {
+    build_sparse_system_prompt_with_mode(
+        GroundingMode::Standard,
+        false,
+        context,
+        text,
+        diagnostics,
+        strict,
+    )
+}
+
+pub fn build_sparse_system_prompt_with_mode(
+    grounding: GroundingMode,
+    include_asyndetic_rule: bool,
     context: &str,
     text: &str,
     diagnostics: &[Diagnostic],
@@ -318,9 +355,13 @@ pub fn build_sparse_system_prompt(
     }
     prompt.push_str("Preserve the author's meaning, voice, em dashes and quotation style. Do not translate.\n\n");
     prompt.push_str(&editing_principles_text());
-    prompt.push('\n');
+    if include_asyndetic_rule {
+        prompt.push('\n');
+        prompt.push_str(ASYNDETIC_LIST_RULE);
+        prompt.push('\n');
+    }
     append_context(&mut prompt, context);
-    append_grounding(&mut prompt, GroundingMode::Standard, text, diagnostics);
+    append_grounding(&mut prompt, grounding, text, diagnostics);
     prompt
 }
 

@@ -4,6 +4,8 @@ import type {
   Correction,
   DecisionTestResult,
   ExplanationResult,
+  FeedbackEntryInput,
+  FeedbackLogStatus,
   LintResult,
   LocalAnalysis,
   Provider,
@@ -109,4 +111,31 @@ export function runExplanation(
 
 export function exportText(path: string, contents: string): Promise<void> {
   return invoke<void>("write_export_file", { path, contents });
+}
+
+export function loadDictionary(): Promise<string[]> {
+  return invoke<string[]>("load_dictionary");
+}
+
+export function addToDictionary(term: string): Promise<string[]> {
+  return invoke<string[]>("add_to_dictionary", { term });
+}
+
+export function removeFromDictionary(term: string): Promise<string[]> {
+  return invoke<string[]>("remove_from_dictionary", { term });
+}
+
+export function logFeedback(
+  entry: FeedbackEntryInput,
+  settings: Settings,
+): Promise<void> {
+  return invoke<void>("log_feedback", { entry, settings });
+}
+
+export function getFeedbackLogStatus(): Promise<FeedbackLogStatus> {
+  return invoke<FeedbackLogStatus>("get_feedback_log_status");
+}
+
+export function deleteFeedbackLog(): Promise<void> {
+  return invoke<void>("delete_feedback_log");
 }

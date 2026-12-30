@@ -24,7 +24,7 @@ use crate::hints::detect_hard_sentences;
 use crate::llm::{stream_chat, stream_json_chat};
 use crate::prompts::{
     Variant, build_chunk_user_message, build_current_whole_prompt, build_principles_system_prompt,
-    build_sparse_system_prompt,
+    build_sparse_system_prompt_with_mode,
 };
 use crate::redflags::{
     MissedLinterError, RedFlags, detect_red_flags, missed_substantive_linter_errors,
@@ -221,6 +221,7 @@ struct Cli {
     case_filter: Option<Vec<String>>,
     kind_filter: Option<CaseKind>,
     temperature: f64,
+    runs: usize,
     resume: bool,
     summary_only: bool,
 }
@@ -233,6 +234,7 @@ impl Cli {
         let mut case_filter = Vec::new();
         let mut kind_filter = None;
         let mut temperature = app_prompts::PROOFREAD_TEMPERATURE;
+        let mut runs = RUNS_PER_CASE;
         let mut resume = false;
         let mut summary_only = false;
         let mut args = std::env::args().skip(1);
@@ -293,11 +295,22 @@ impl Cli {
                         ));
                     }
                 }
+                "--runs" => {
+                    let raw = args
+                        .next()
+                        .ok_or_else(|| "--runs needs a positive integer".to_owned())?;
+                    runs = raw.parse::<usize>().map_err(|_| {
+                        format!("invalid --runs {raw:?}; expected a positive integer")
+                    })?;
+                    if runs == 0 {
+                        return Err("--runs must be at least 1".to_owned());
+                    }
+                }
                 "--resume" => resume = true,
                 "--summary-only" => summary_only = true,
                 "--help" | "-h" => {
                     return Err(
-                        "usage: copyedit_experiment [--out DIR] [--variant a..g] [--case id,...] [--kind short|long] [--temperature 0.0] [--resume] [--summary-only]"
+                        "usage: copyedit_experiment [--out DIR] [--variant a..g,app,dg] [--case id,...] [--kind short|long] [--temperature 0.0] [--runs 3] [--resume] [--summary-only]"
                             .to_owned(),
                     );
                 }
@@ -314,6 +327,7 @@ impl Cli {
             case_filter,
             kind_filter,
             temperature,
+            runs,
             resume,
             summary_only,
         })
@@ -446,12 +460,14 @@ async fn stream_once(
     .map_err(|error| error.to_string())
 }
 
-/// Rewrite one editable unit for variant (g) via sentence-indexed sparse JSON
-/// edits, with one strict retry on invalid JSON or out-of-range sentence ids.
+/// Rewrite one editable unit for variant (g)/(dg) via sentence-indexed sparse
+/// JSON edits, with one strict retry on invalid JSON or out-of-range sentence
+/// ids.
 #[allow(clippy::too_many_arguments)]
 async fn rewrite_sparse_unit(
     provider: &Provider,
     model: &str,
+    variant: Variant,
     context: &str,
     text: &str,
     diagnostics: &[Diagnostic],
@@ -467,11 +483,19 @@ async fn rewrite_sparse_unit(
     let numbered = indexed.render_numbered();
     let user_message = build_chunk_user_message(&numbered, before, after);
     let schema = sparse_edits_response_schema();
+    let include_asyndetic_rule = variant == Variant::Dg;
 
     let mut attempts = 1;
     loop {
         let strict = attempts > 1;
-        let system_prompt = build_sparse_system_prompt(context, text, diagnostics, strict);
+        let system_prompt = build_sparse_system_prompt_with_mode(
+            variant.grounding_mode(),
+            include_asyndetic_rule,
+            context,
+            text,
+            diagnostics,
+            strict,
+        );
         let outcome = stream_json_chat(
             provider,
             model,
@@ -498,7 +522,7 @@ async fn rewrite_sparse_unit(
     }
 }
 
-/// Rewrite one editable unit (whole core text for a/b, one chunk for c–g),
+/// Rewrite one editable unit (whole core text for a/b, one chunk for c–g/app/dg),
 /// using one strict retry when the reply has a preamble, fence, suspicious
 /// length or invalid sparse JSON.
 #[allow(clippy::too_many_arguments)]
@@ -518,6 +542,7 @@ async fn rewrite_unit(
         return rewrite_sparse_unit(
             provider,
             model,
+            variant,
             context,
             text,
             diagnostics,
@@ -539,16 +564,36 @@ async fn rewrite_unit(
     } else {
         app_prompts::build_user_message(text)
     };
+    let has_neighbours = before.is_some() || after.is_some();
 
     let mut attempts = 1;
     loop {
         let strict = attempts > 1;
         let system_prompt = match variant {
             Variant::A => build_current_whole_prompt(context, text, diagnostics, strict).0,
+            Variant::App => {
+                if strict {
+                    app_prompts::build_chunk_retry_system_prompt(
+                        context,
+                        false,
+                        text,
+                        diagnostics,
+                        has_neighbours,
+                    )
+                } else {
+                    app_prompts::build_chunk_system_prompt(
+                        context,
+                        false,
+                        text,
+                        diagnostics,
+                        has_neighbours,
+                    )
+                }
+            }
             Variant::B | Variant::C | Variant::D | Variant::E | Variant::F => {
                 build_principles_system_prompt(variant, context, text, diagnostics, &hints, strict)
             }
-            Variant::G => unreachable!("handled by rewrite_sparse_unit"),
+            Variant::G | Variant::Dg => unreachable!("handled by rewrite_sparse_unit"),
         };
         let outcome = stream_once(
             provider,
@@ -860,6 +905,7 @@ async fn run_case_runs(
     original: &str,
     out_dir: &Path,
     temperature: f64,
+    runs: usize,
     resume: bool,
     short_expectation: Option<&Expectation>,
 ) -> Result<usize, String> {
@@ -872,14 +918,14 @@ async fn run_case_runs(
         long_settings.context.as_str()
     };
     let mut failures = 0usize;
-    for run in 1..=RUNS_PER_CASE {
+    for run in 1..=runs {
         let txt_path = variant_dir.join(format!("{case_id}.run{run}.txt"));
         if resume && txt_path.is_file() {
-            println!("  skip {case_id} run {run}/{RUNS_PER_CASE} (existing)");
+            println!("  skip {case_id} run {run}/{runs} (existing)");
             continue;
         }
         print!(
-            "[{}] {case_id} run {run}/{RUNS_PER_CASE} ... ",
+            "[{}] {case_id} run {run}/{runs} ... ",
             variant.id()
         );
         let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -1190,6 +1236,7 @@ pub async fn run() -> Result<(), String> {
                 case.input,
                 &cli.out_dir,
                 cli.temperature,
+                cli.runs,
                 cli.resume,
                 Some(&case.expectation),
             )
@@ -1211,6 +1258,7 @@ pub async fn run() -> Result<(), String> {
                 &original,
                 &cli.out_dir,
                 cli.temperature,
+                cli.runs,
                 cli.resume,
                 None,
             )
