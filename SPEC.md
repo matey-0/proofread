@@ -36,13 +36,14 @@ Target platform: Arch Linux (CachyOS repos), Wayland first, X11 must work. Dev c
 Svelte UI (CodeMirror input pane, diff output pane, analysis tabs)
    │  Tauri commands + events (JSON)
 Rust core
- ├─ lint::harper      harper-core in-process, fixed British English
+ ├─ lint::harper      harper-core in-process, fixed British English + personal dictionary
  ├─ lint::vale        spawn `vale --output=JSON --config=vale/default-uk.ini --ext=.md` via stdin temp file
  ├─ llm::client       OpenAI-compatible /v1/chat/completions, /v1/models, /v1/systemone
- ├─ llm::decision     optional post-diff decision-model check (Light rules only)
+ ├─ llm::chunk        paragraph-boundary chunking, capped neighbour context, per-chunk cache
+ ├─ llm::decision     optional post-diff decision-model check (sentence-level from Stage 5)
  ├─ llm::prompts      system/user prompt builders, JSON schemas, decision prompt
- ├─ diff              word-level diff + hunk grouping + offset mapping
- ├─ analysis          repetition, statistics, readability estimate (pure Rust)
+ ├─ diff              word-level diff, sentence-group alignment, guards & offset mapping
+ ├─ analysis          repetition, statistics, readability estimate, consistency notes (pure Rust)
  ├─ eval              sentence and paragraph comparison metrics for `samples/eval/`
  └─ settings          providers, single proofreading model, decision model, theme, context, toggles
 ```
@@ -55,46 +56,51 @@ Triggered by Ctrl+Enter, the Proofread button, or (linters only) a 300 ms deboun
 
 **Stage A: deterministic lint (parallel, always runs, no LLM)**
 
-1. Harper: lint the text with British English (`en-GB`). Output `Diagnostic { source: "harper", start, end, category, message, suggestions[] }`.
+1. Harper: lint the text with British English (`en-GB`), merging any terms from `~/.config/proofread/dictionary.txt` (Stage 6). Output `Diagnostic { source: "harper", start, end, category, message, suggestions[] }`.
 2. Vale: only if the binary exists and `settings.enableVale` is true. Parse Vale JSON into the same `Diagnostic` shape (`source: "vale"`, rule name, severity). If missing, log once and show a dismissible notice. Never crash.
 3. Show these as wavy underlines in the input pane immediately. If no model is configured or the LLM is unreachable, keep the underlines and show a clear error.
+4. **UI underlines vs. LLM grounding**: style-only rules (such as Vale `WeaselWords`, `WordyPhrases`, `FillerPhrases` and Harper `Style`/`Enhancement`/`Readability`) remain available as UI diagnostics, but from Stage 4 MUST NOT be injected into the Stage B rewrite prompt so they cannot steer the model into voice or meaning changes.
 
 **Stage B: LLM rewrite**
 
-1. Build the fixed Light UK English prompt (section 7) from the context and grounding toggle.
-2. Stream tokens from the endpoint. The output pane shows the streaming text as plain text until complete.
-3. Temperature is fixed at 0.1.
-4. Safety check on completion: if output length differs from the input by more than 40 %, or the model emitted preamble/markdown fences, strip fences and retry once with a stricter prompt; otherwise surface a warning.
+1. Build the prompt (section 7) from the context and grounding toggle (winning Stage 3 variant applied in Stage 4; also supporting proofreading just the active selection when text is selected in the input editor).
+2. Chunk long texts at paragraph boundaries with capped read-only neighbouring paragraph context (~120 words / 2–3 sentences from `<before>` and `<after>`), preserving every byte of original whitespace in separators. Cache completed chunks in memory keyed by `(chunk_text, neighbour_context, settings_hash)` so local edits only re-run affected chunks.
+3. Stream tokens from the endpoint with dynamic `max_tokens` headroom and report truncated replies (`finish_reason: length`) as errors rather than silently applying partial output. Emit completed chunks progressively so the user can begin reviewing earlier chunks while later chunks run; Stop cancels remaining work while keeping already-completed chunks.
+4. Temperature is `0.1` in the baseline and evaluated at `0.0` in Stage 3 for run-to-run stability (Stage 4 adopts `0.0` if confirmed).
+5. Safety check on completion: if output length differs from the input by more than 40 % (for full-chunk rewrite; Stage 3 also evaluates sparse sentence-indexed edits and post-edit linter reconciliation), or the model emitted preamble/markdown fences, strip fences and retry once with a stricter prompt; otherwise surface a warning.
 
-**Stage C: diff and corrections**
+**Stage C: diff, sentence grouping and guards**
 
 1. Tokenise original and corrected text into words, whitespace and punctuation tokens. Run a word-level diff (the `similar` crate, Patience or Myers).
 2. Group adjacent changed tokens into **hunks**. Do not merge separate word changes just because only whitespace separates them (e.g. `laptpop anyways` → `laptop anyway` is two corrections). Split per word unless the combined change is one edit: one side is at most a single word/punctuation token (e.g. `I’d` → `I wouldn’t`), or a single linter diagnostic spans the multi-word change (e.g. `ryzen asi` → `Ryzen AI`).
-3. Each hunk becomes a `Correction { id, origStart, origEnd, orig, replacement, category, severity, explanation?, optional, warnings[] }`. `optional` is set only by the optional decision check below; `warnings` carries new linter diagnostics found by Stage E verification.
-4. Categorise: a change that differs only in capitalisation is `Capitalisation` (never `Punctuation`); otherwise if the hunk overlaps a Harper/Vale diagnostic, take its category (Grammar, Spelling, Punctuation, Capitalisation, Style); else classify by heuristic (only punctuation changed → Punctuation); else `Style`.
-5. Severity: Spelling/Grammar → Medium, Punctuation/Capitalisation/Style → Low; High only for linter diagnostics flagged as errors. Keep this a small lookup table in one file.
-6. Header shows `N corrections (+A/-R)`, where A and R are the added and removed word counts.
+3. Each hunk becomes a `Correction { id, origStart, origEnd, orig, replacement, category, severity, explanation?, optional, protected?, warnings[] }`. `optional` is set only by the optional decision check below; `protected` (Stage 5) marks edits touching protected spans; `warnings` carries new linter diagnostics from Stage E verification and deterministic sanity guards.
+4. **Sentence-group cards (Stage 4)**: group hunks into aligned sentence groups (a contiguous span of 1..N original sentences mapped to 1..M revised sentences so sentence splits and merges stay coherent). Each group renders as one review card with before/after text, accepted or rejected as a whole and expandable to individual hunks, while output reconstruction still operates on the immutable original UTF-16 hunk offsets so reject-all stays byte-exact.
+5. **Deterministic guards (Stage 5, zero LLM cost)**:
+   - *Protected spans*: edits touching numbers/dates/units, URLs, email addresses, code, proper nouns/diacritics, or text *inside* direct quotations start rejected, tagged “Protected”. Distinguish quotation interior from UK outer quote punctuation, and avoid false triggers on contractions or scare quotes.
+   - *Introduced word duplication*: edits that create an immediate repeated word (e.g. `as, as` or `the the`) not present in the original start rejected with a warning.
+   - *Internal paragraph-break loss*: edits that drop an internal blank line start rejected with a warning.
+6. Categorise: a change that differs only in capitalisation is `Capitalisation` (never `Punctuation`); otherwise if the hunk overlaps a Harper/Vale diagnostic, take its category (Grammar, Spelling, Punctuation, Capitalisation, Style); else classify by heuristic (only punctuation changed → Punctuation); else `Style`.
+7. Severity: Spelling/Grammar → Medium, Punctuation/Capitalisation/Style → Low; High only for linter diagnostics flagged as errors. Keep this a small lookup table in one file.
+8. Header shows `N corrections (+A/-R)`, where A and R are the added and removed word counts.
 
 **Optional decision check (off by default, non-blocking)**
 
 Controlled by `settings.decisionModel { enabled, provider, model }`; `enabled` is false by default. When enabled and configured it runs after every successful proofread; no mode gate applies.
 
-1. After the Stage C diff is displayed, select all eligible corrections. The selection is unlimited. Never check changes categorised as `Capitalisation` or `Punctuation`, changes that differ only in whitespace or typography, changes backed by a Harper `Spelling` or `Grammar` diagnostic, or single-word typo fixes (a one-word replacement within edit distance `MAX_TYPO_EDIT_DISTANCE = 2`).
-2. Light rules check all remaining word insertions, deletions and replacements. A change's span is the larger of its original and replacement word counts.
-3. Prioritise selected changes: deletions first, then insertions, then longest spans; ties keep document order. Unchecked corrections stay applied as normal cards and are never marked optional or rejected by this check.
-4. Check each selected correction with a separate `POST {base}/v1/systemone` request (alias `/v1/decisions`; base URLs ending in `/v1` are not doubled), in priority order. Any server implementing the shared System One API works (Ollama 0.35+, llama.cpp, LocalAI, FastFlowLM); never branch on provider name. Request body: `{"model": "<configured model>", "state": "<JSON string>", "questions": { "<hunkId>": { "type": "noul", "instructions": "<question + context instruction>" } }}`. `state` is JSON `{"changes":[{"id","originalSentence","changedSentence"}]}` built from the original text and the sentence with the corrections applied. Prompt/state builders live in `llm/prompts.rs`; use the exact Light question:
-   - Light: “Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.”
+1. After the Stage C diff is displayed, select all eligible changes. The selection is unlimited. Never check changes categorised as `Capitalisation` or `Punctuation`, changes that differ only in whitespace or typography, changes backed by a Harper `Spelling` or `Grammar` diagnostic, or single-word typo fixes (a one-word replacement within edit distance `MAX_TYPO_EDIT_DISTANCE = 2`).
+2. Prioritise selected changes: deletions first, then insertions, then longest spans; ties keep document order. Unchecked corrections stay applied as normal cards and are never marked optional or rejected by this check.
+3. **Current (Light) behaviour**: checks each selected correction with `POST {base}/v1/systemone` (alias `/v1/decisions`; base URLs ending in `/v1` are not doubled), using the Light question (“Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.”) and marking `optional = true` below `0.35` (exactly `0.35` stays pending).
+4. **Stage 5 copy-edit update**: switch to one check **per changed sentence group** (rather than per word hunk), batching multiple sentences per `/v1/systemone` request where supported (falling back cleanly to single-item requests if needed), and replace the question with “Does the revised sentence change what the author means?”, flagging only confident yeses. Optionally support a lightweight JSON critic fallback via the configured proofreading model for large/substantive sentence rewrites when no System One endpoint is configured.
 5. Parse only the fields defined by the shared System One API: `answers.<id>.noul` (the probability of “yes”) and `error`/`message` on error payloads, plus `model` for display only. Ignore extra fields (`usage`, `confidence`, `probabilities`, `legend`, extra answers, provider-specific metadata). Every requested id must have a finite `noul` from 0 to 1. Never require the returned `model` name to match the typed name exactly (some servers omit `model` or return an alias). Non-2xx HTTP statuses, HTTP 200 error payloads (`{"type":"error","error":"...","message":"..."}`, including per-answer errors), malformed JSON and missing/invalid answers are failures.
-6. Threshold: set `Correction.optional = true` when the score is below `0.35`. Exactly `0.35` is left pending. Optional corrections start `rejected` in the UI and are tagged “Optional”; the original text stays in the output until the user accepts them. Other scored corrections stay pending/applied.
-7. Non-blocking, progress and cancellation: corrections appear immediately from the normal `done` event. The decision check runs afterwards, emitting progress events (`Checking corrections X of N…`) for each selected correction. Stop stays available for the whole check and cancels it between checks or mid-request; manual accept/reject choices made while it runs are preserved. A `decisionStatus` event reports how many changes were checked, or a plain failure reason (unreachable, no `/v1/systemone` endpoint, unknown or non-decision model, timeout, server error) for the status bar. If the check changes any correction, a `decisions` event sends the updated diff; a late result never overrides a manual choice. If the call fails, is cancelled, or its provider/model is not configured, no update is sent and corrections remain unchanged. A new proofread run cancels the previous decision check.
+6. Non-blocking, progress and cancellation: corrections appear immediately from the normal `done` event. The decision check runs afterwards, emitting progress events (`Checking corrections X of N…`) for each selected item. Stop stays available for the whole check and cancels it between checks or mid-request; manual accept/reject choices made while it runs are preserved. A `decisionStatus` event reports how many changes were checked, or a plain failure reason (unreachable, no `/v1/systemone` endpoint, unknown or non-decision model, timeout, server error) for the status bar. If the check changes any correction, a `decisions` event sends the updated diff; a late result never overrides a manual choice. If the call fails, is cancelled, or its provider/model is not configured, no update is sent and corrections remain unchanged. A new proofread run cancels the previous decision check.
 
 **Stage D: explanation pass (optional, non-blocking)**
 
-When a proofreading model is configured, summarise the corrections and give each hunk a short reason. Failure never blocks the proofread.
+When a proofreading model is configured, summarise the corrections and give each changed sentence group / hunk a short reason. From Stage 4, pass each item's before/after sentence context (not bare `orig -> replacement` strings) and support running explanations on demand per card or for substantive edits only. Failure never blocks the proofread.
 
 **Stage E: verification**
 
-Re-run Harper and Vale on the corrected text. Flag any new diagnostic that the original did not have (for example Oxford comma lost, US spelling introduced) as a warning chip on the corresponding correction.
+Re-run Harper and Vale on the corrected text. Flag any new diagnostic that the original did not have (for example Oxford comma lost, US spelling introduced) as a warning chip on the corresponding correction. From Stage 5, a change that introduces a new *substantive* finding (Harper `Spelling`/`Grammar`/`Agreement`/`WordOrder` or Vale `error`/`warning`) starts rejected with a warning chip, whereas new `Style`/`Suggestion` findings (such as `long-sentence`, `WeaselWords` or unrequested `OxfordComma`) remain informational warning chips without auto-rejecting the edit.
 
 **Analysis (separate, runs after every successful proofread and on demand)**
 
@@ -110,7 +116,7 @@ The Settings dialog exposes the providers list, the proofreading provider and mo
 
 A **Test** button sends one tiny yes/no request (`POST {base}/v1/systemone`) using the provider and model currently on screen, saved or not. It shows progress (including elapsed seconds), then the returned model name and time taken, or the server's own error message plus a plain explanation: unreachable, no `/v1/systemone` endpoint, unknown or non-decision model, timeout, or server error. Use at least the configured `requestTimeoutSec` (120 s by default, idle-read timeouts) so a slow first model load is allowed, and never require the returned `model` name to match the typed name exactly.
 
-**Linter grounding** (toggle, default on): inject the Stage A diagnostics into the prompt as hints, not orders; the model judges each from context, ignores false positives and may choose its own fix when a suggestion is wrong, without breaking user context rules. Spelling findings give only the flagged word with no suggested replacement; other findings stay as hints the model may ignore.
+**Linter grounding** (toggle, default on): inject Stage A diagnostics into the prompt as hints, not orders; the model judges each from context, ignores false positives and may choose its own fix when a suggestion is wrong, without breaking user context rules. Spelling findings give only the flagged word with no suggested replacement; from Stage 4, Style/WeaselWords/FillerPhrases rules are excluded from rewrite grounding altogether (remaining UI-only diagnostics). Stage 3 also evaluates error-only suggestion-free grounding and post-edit linter reconciliation (running ungrounded and surfacing high-confidence missed linter errors afterwards).
 
 ## 6. Settings and data model
 
@@ -118,6 +124,8 @@ Files live in `~/.config/proofread/`:
 
 ```
 settings.json
+dictionary.txt          (Stage 6: personal dictionary, one term per line)
+feedback.jsonl          (Stage 6: optional off-by-default accept/reject log)
 vale/default-uk.ini
 vale/styles/            (StylesPath, includes LocalProof/ custom rules)
 ```
@@ -171,15 +179,16 @@ A rule-based checker found these issues. Treat them as hints, not orders: judge 
 
 Fragments:
 
-- Fixed Light correction rule: “Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not "complete" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have "and" or "or". Do not simplify the text; only correct errors.” Keep these rules general; never mention sample text.
+- Fixed Light correction rule (current baseline): “Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not "complete" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have "and" or "or". Do not simplify the text; only correct errors.” Keep these rules general; never mention sample text.
+- Stage 3–4 copy-edit principles (evaluated in `experiments/` before replacing the baseline in Stage 4): the 8 editing principles in `PLAN.md`, explicitly preserving lists without a final conjunction, fragments used for effect, deliberate repetition, quotations, titles, names and paragraph breaks. Stage 3 also tests a sparse sentence-indexed output format (numbered sentences, returning only changed sentences) alongside full-chunk rewrites.
 - Linter grounding MUST present findings as hints, not orders: the model must judge each from context, ignore false positives and choose its own fix when a suggestion is wrong.
-- Spelling findings in the grounding list MUST show only the flagged word, with no suggested replacement or replacement-bearing message. Other categories keep their hint message and suggestions, except a naive capitalisation suggestion on a word that also has a substantive finding.
+- Spelling findings in the grounding list MUST show only the flagged word, with no suggested replacement or replacement-bearing message. Other categories keep their hint message and suggestions, except a naive capitalisation suggestion on a word that also has a substantive finding. From Stage 4, Style/WeaselWords/FillerPhrases findings are omitted from rewrite grounding; Stage 3 also evaluates suggestion-free Grammar hints and ungrounded post-edit reconciliation.
 
-**User message**: the raw text, wrapped in `<text>...</text>`; strip the tags from the response if the model echoes them.
+**User message**: the raw text, wrapped in `<text>...</text>` (with optional capped `<before>...</before>` and `<after>...</after>` read-only neighbouring paragraph context when chunking); strip the tags from the response if the model echoes them.
 
-**Decision check prompt**: uses the single exact Light `noul` question: “Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.” The request state supplies each hunk's `originalSentence` and `changedSentence`; each `noul` question's instructions repeat the exact question and tell the model to judge that change from the state. It must contain no sample text. Prompt/state builders in `llm/prompts.rs` have snapshot tests.
+**Decision check prompt**: currently uses the Light `noul` question (“Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.”) and switches in Stage 5 to the per-sentence meaning-change question (“Does the revised sentence change what the author means?”). The request state supplies each item's `originalSentence` and `changedSentence`; each `noul` question's instructions repeat the exact question and tell the model to judge that change from the state. It must contain no sample text. Prompt/state builders in `llm/prompts.rs` have snapshot tests.
 
-**Explanation pass** uses `response_format: json_schema` when the server supports it, otherwise instructs “return JSON only” and parses defensively (strip fences, extract the first `{...}`). Schema:
+**Explanation pass** uses `response_format: json_schema` when the server supports it, otherwise instructs “return JSON only” and parses defensively (strip fences, extract the first `{...}`). From Stage 4, supply each item's before/after sentence context (not bare hunks) so explanations are accurate. Schema:
 
 ```json
 { "summary": "string", "reasons": [{ "hunkId": "string", "reason": "string" }] }
@@ -249,6 +258,12 @@ Other Repetition tab behaviour:
 
 - Voice consistency: detect passive voice with a regex/POS heuristic (a form of *be* + past participle). Show Active % and Passive %.
 
+**Consistency notes (Stage 6, pure Rust, note-only)**
+
+- Flag inconsistent capitalisation or hyphenation of the same term across the document (e.g. `self-critique` vs `self critique`).
+- Flag mixed UK `-ise`/`-ize` spellings (e.g. `organised` vs `aggrandized`) and numeral vs. spelled-out drift for the same pattern (e.g. `issue 10` vs `issue ten`).
+- Consistency notes NEVER auto-change the text; clicking a note highlights its occurrences in the output pane.
+
 ## 9. UI specification
 
 Dark theme by default, follow system theme. Native window decorations are disabled (`decorations: false`). Layout is a two-pane split with a draggable divider and a circular collapse button on the divider. The vertical divider runs the full height of the window. Each pane has its own header with the same background as the pane and no divider line underneath. Empty header space drags the window and double-clicking it maximises it (`data-tauri-drag-region`); buttons remain clickable. Window resizing and all keyboard shortcuts keep working, and headers wrap cleanly in a narrow window.
@@ -274,13 +289,14 @@ Changes apply to settings immediately and persist. Re-run proofread automaticall
 **Left pane: input**
 
 - CodeMirror 6, placeholder “Start typing some text…”, large readable font (18–20 px, 1.6 line height), no line numbers, soft wrap.
-- Harper/Vale diagnostics as wavy underlines (colour by source or category). Hover shows a tooltip with the message and suggestion buttons; clicking a suggestion applies it to the input.
+- Harper/Vale diagnostics as wavy underlines (colour by source or category). Hover shows a tooltip with the message, suggestion buttons (clicking a suggestion applies it to the input), and in Stage 6 an “Add to dictionary” button for unrecognised words.
+- Selection-only proofreading (Stage 4): when text is selected in the input pane, allow proofreading just the selected span in place without re-running the whole document.
 - The empty state shows a centred magnifier-and-checkmark icon on the right pane.
 
 **Right pane: output**
 
 - Shows the corrected text with the diff inline: removed text in red with strikethrough, added text in green. The Diff / Clean toggle lives in the right pane header's second row.
-- Streaming state: plain text with a subtle cursor, then it swaps to the diff view when Stage C completes.
+- Streaming & progressive state: shows plain streaming text for the active chunk alongside chunk progress (`Chunk X of N…`); from Stage 4, completed chunks render progressively into the diff/cards while later chunks run, and Stop cancels remaining work while keeping already-completed chunks.
 - While the optional decision check runs after the diff appears, the output shows `Checking corrections X of N…` without blocking accept/reject or Copy; Stop cancels the check.
 - Bottom toolbar in its own row below the scrollable output (never overlapping the output text): Copy (copies the clean corrected text, with accepted/rejected state applied), and Export (save as .txt or .md). No TTS.
 - Clicking a hunk in the output selects the matching correction card, and vice versa. Each hunk shows an accept/reject popover.
@@ -289,14 +305,14 @@ Changes apply to settings immediately and persist. Re-run proofread automaticall
 
 Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, **Statistics (n)**. When tabs overflow, the tab strip scrolls horizontally and a chevron opens an overflow menu.
 
-- *Corrections*: summary box (info icon plus the Stage D sentence), then a toolbar with Accept all (green circle ✓), Reject all (red circle ✕), and a gear (settings: which categories to show) and a chevron (sort/filter). Then cards: category pill (Grammar / Spelling / Punctuation / Style), severity pill (Low / Medium / High), an Optional tag when the decision check marked the change optional, the change as `~~I'd~~ → I wouldn't`, a green ✓ button to accept and a ✕ to reject. Accepted cards dim and show an undo. Low-confidence optional cards start rejected, remain visible under All and Rejected, and can be accepted or undone like any other correction. New-linter warning chips appear on cards that introduce a diagnostic in verification.
+- *Corrections*: summary box (info icon plus the Stage D sentence), then a toolbar with Accept all (green circle ✓), Reject all (red circle ✕), and a gear (settings: which categories to show) and a chevron (sort/filter). From Stage 4, cards group edits into **one card per changed sentence group** (before and after, accepted or rejected as a whole, expandable to individual hunks) with keyboard review shortcuts (`Alt+Down`/`Alt+Up` or `j`/`k`, accept, reject, expand). Cards show category pill (Grammar / Spelling / Punctuation / Style), severity pill (Low / Medium / High), an Optional tag when flagged by the decision check, a Protected tag when Stage 5's protected-span guard matches, a green ✓ button to accept and a ✕ to reject. Accepted cards dim and show an undo. Low-confidence optional cards, protected-span cards, and cards rejected by Stage 5's substantive-warning / duplication / paragraph-break guards start rejected, remain visible under All and Rejected, and can be accepted or undone like any other correction. New-linter warning chips appear on cards that introduce a diagnostic in verification; Stage 6 adds an “Add to dictionary” action on rejected spelling/proper-noun cards.
 - *Style*: Tone Analysis card (overall tone label plus description) and Voice Consistency card (Active %, Passive %, note).
 - *Repetition*: Repeated Words and Repeated Phrases lists with severity pills; reviewed items also show an intentional/distracting tag and reason. The tab badge counts only Medium/High items after adjustment.
 - *Statistics*: cards as in section 8. Reading level and Complexity Score show the LLM assessment with a subtle loading indicator, or the local formula tagged “estimate” when the pass cannot run or fails (with a retry on failure).
 
 **Footer/status bar**: Harper count, Vale count, active model, last latency (ms to first token and total), decision check status (off, checking progress, number of changes checked, or a plain failure reason with the server's message in the tooltip), endpoint health dot.
 
-**Keyboard shortcuts**: Ctrl+Enter proofread, Ctrl+Shift+V paste and proofread, Ctrl+Shift+C copy output, Ctrl+, settings, Esc closes popover.
+**Keyboard shortcuts**: Ctrl+Enter proofread (or proofread selection when text is selected, Stage 4), Ctrl+Shift+V paste and proofread, Ctrl+Shift+C copy output, Ctrl+, settings, Esc closes popover; in Corrections review (Stage 4), `Alt+Down`/`Alt+Up` (or `j`/`k` when focus is in the cards list) to navigate cards, plus shortcuts to accept, reject and expand.
 
 ## 10. Accept / reject semantics
 
@@ -311,13 +327,13 @@ Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, 
 ## 11. LLM client requirements
 
 - Endpoint: any OpenAI-compatible server (`/v1/chat/completions`, `/v1/models`). Defaults: ollama `http://localhost:11434`, llama.cpp `http://localhost:8080`. Allow custom base URL, optional bearer token, and several providers (the user has more than one local server). FastFlowLM's decision server defaults to `http://localhost:52625`; add it as a provider to use the optional check.
-- Optional decision check (`/v1/systemone`, off by default): one request per selected correction with `POST` `model`, `state` plus `questions` (each `{ "type": "noul", "instructions": "..." }`), the fixed Light question and 0.35 threshold, progress/cancellation support, defensive parsing of `answers.<id>.noul`, and non-2xx responses or HTTP 200 error payloads treated as failures that leave corrections unchanged.
+- Optional decision check (`/v1/systemone`, off by default): `POST` `model`, `state` plus `questions` (each `{ "type": "noul", "instructions": "..." }`), progress/cancellation support, defensive parsing of `answers.<id>.noul`, and non-2xx responses or HTTP 200 error payloads treated as failures that leave corrections unchanged. Currently sent one request per selected correction with the Light question and 0.35 threshold; from Stage 5, sent per changed sentence group with the meaning-change question and batched per request where the server supports multiple questions (falling back to single-item calls if rejected).
 - The shared System One request uses only `model` (string), `state` (non-empty string or JSON text) and `questions`. Responses are parsed only for `answers.<id>.noul` (number `0..=1`), `error`/`message` on error payloads and `model` for display. Documented server differences that the client tolerates without branching on provider name:
   - Ollama 0.35+ requires `model`, returns `model`, `answers` and `usage`, and reports errors as `{"error":"..."}` (404 for missing model, 400 for unsupported model or runner).
   - FastFlowLM accepts and ignores `model`, may omit `model` in the reply (d1), adds extra fields (`usage`, `confidence`, `probabilities`, `legend`, extra answers and question types), lists decision models on `GET /v1/systemone/models` rather than `/v1/models`, and reports validation errors as `{"detail":...}` (422) or HTTP 200 error answers (`{"type":"error","error":"max_length_exceeded","message":"..."}`).
   - Therefore typed model names are always allowed, extra fields and extra answers are ignored, returned `model` names are never compared to the typed name, and HTTP status plus error text (not provider identity) determine the plain explanation shown for failures.
 - Settings Test button: `test_decision_model` sends one tiny yes/no System One request with the unsaved on-screen provider and model, returns `ok`, the returned model name (or typed fallback), elapsed time in ms, and on failure a plain explanation plus the server's own message.
-- Stream with SSE; support cancellation (a Stop button and starting a new run cancels the old one).
+- Stream with SSE with dynamic `max_tokens` headroom (Stage 4) so chunks are neither cut off by low server defaults nor allowed to loop indefinitely; treat `finish_reason: length` as a truncation error rather than applying a partial reply; support cancellation (Stop cancels remaining work while retaining completed chunks in Stage 4; starting a new run cancels the old one).
 - Disable thinking/reasoning output where the model supports it, and always strip `<think>...</think>` blocks from the response before diffing.
 - Timeouts and clear errors in the UI: endpoint unreachable, model not found, empty output, malformed JSON.
 - No request logging of text content by default; a debug flag may log to the console only.
@@ -326,6 +342,7 @@ Tabs with count badges: **Corrections (n)**, **Style (n)**, **Repetition (n)**, 
 
 - Detect with `which vale` or the configured path. Write the input to a temp file (or use stdin with `--ext=.txt`), run with the fixed `vale/default-uk.ini`, parse the JSON object keyed by file.
 - Ship defaults: `default-uk.ini` with `StylesPath = styles`, `MinAlertLevel = suggestion`, a custom style `LocalProof` containing an **Oxford comma** rule (only for lists that already contain “and” or “or”) and a few plain-style rules (the agent should check the current Vale docs for rule syntax and for which packages, such as Google or write-good, are available via `vale sync` before relying on them).
+- Style-only Vale rules (`WeaselWords`, `WordyPhrases`, `FillerPhrases`, and other `suggestion`-level style checks) are for UI underlines only: from Stage 4 they MUST NOT be injected into Stage B rewrite grounding, and from Stage 5 they MUST NOT auto-reject edits in Stage E verification.
 - Spelling for en-GB is covered by Harper’s British dialect; do not depend on Vale dictionaries unless the user adds them.
 - Prefer a settings screen button “Run `vale sync`” that shells out and streams the output.
 
@@ -370,10 +387,10 @@ Work one stage at a time as defined in `PLAN.md`; after each stage run `cargo te
 
 1. **Stage 1: Evaluation set and baseline (complete)**: opt-in `eval_samples` runner over `samples/eval/` uses the real pipeline (lint, chunked rewrite with retries, diff and verification), runs every case three times, writes every output to `samples/eval/out/` and records the baseline in `samples/eval/BASELINE.md`. Short cases run with an empty context and are checked against expected results (`PROOFREAD_EVAL_SHORT_ONLY=1` skips long inputs); `essay.txt` is compared with `essay.kagi.txt` as a reference, not an answer key, reporting sentences changed, overlap with Kagi's changes, paragraph breaks lost and time. The optional decision check is not run because it never changes the corrected text.
 2. **Stage 2: Stop linter guesses steering the model (complete)**: confirmed from prompt logs that Harper suggested `tithes`, `tithe` and `tit's` for `tiths`, and the grounding list showed them as replacement arrows. Spelling findings now give the model only the flagged word with no suggested replacement or message, while other findings stay hints with their suggestions (except naive capitalisation on a substantive match); compared against the baseline.
-3. **Stage 3: Copy-edit experiment**: script in `experiments/` with the app unchanged, comparing prompt variants on the whole evaluation set; list changes that look like new errors or changed meaning and let the user pick the winner.
-4. **Stage 4: Put the winner in the app**: chunk at paragraph boundaries, show progress, make Stop cancel everything, keep whitespace exact, report truncated replies as errors, and show one card per changed sentence with expandable edits.
-5. **Stage 5: Guards that suit copy editing**: start changes to numbers, URLs, email addresses, code or quotations rejected as protected; start changes that introduce a new linter finding rejected with a warning; replace the optional decision question with “Does the revised sentence change what the author means?”; no over-editing limit.
-6. **Stage 6: Consistency notes and feedback log**: note inconsistent term capitalisation or hyphenation without auto-changing it; optional off-by-default feedback log in `~/.config/proofread/feedback.jsonl` with a delete button and a note that it stores user text.
+3. **Stage 3: Copy-edit experiment**: script in `experiments/` with the app unchanged, comparing prompt and output variants on the whole evaluation set (including capped neighbour context, error-only suggestion-free grounding, ungrounded post-edit linter reconciliation, sentence-indexed sparse edits, and temperature `0.0` vs `0.1`), with expanded regression cases and automated red-flag checks; list changes that look like new errors or changed meaning and let the user pick the winner.
+4. **Stage 4: Put the winner in the app**: chunk at paragraph boundaries with capped neighbour context and dynamic `max_tokens` headroom, separate UI lints from LLM grounding (and wire post-edit reconciliation if chosen), emit completed chunks progressively with partial-cancel retention on Stop, add per-chunk in-memory caching and selection-only proofreading, keep whitespace exact, report truncated replies as errors, show one card per aligned changed sentence group with expandable edits and keyboard review, and supply sentence context to Stage D explanations (or run on demand).
+5. **Stage 5: Guards that suit copy editing**: start changes to numbers/dates/units, URLs, email addresses, code, proper nouns/diacritics or text inside direct quotations rejected as protected (distinguishing quote interior from UK outer quote punctuation); start edits that introduce an immediate repeated word or drop an internal paragraph break rejected with a warning; start changes that introduce a new *substantive* linter finding (Spelling/Grammar/Agreement/WordOrder or Vale error/warning) rejected with a warning while keeping Style/Suggestion findings informational; replace the optional decision check with per-sentence-group “Does the revised sentence change what the author means?” (batched where supported, plus optional main-model JSON fallback on large rewrites); no over-editing limit.
+6. **Stage 6: Consistency notes, personal dictionary and feedback log**: note inconsistent term capitalisation/hyphenation, mixed UK `-ise`/`-ize` spellings and numeral vs. spelled-out drift without auto-changing them; add a plain-file personal dictionary (`~/.config/proofread/dictionary.txt`) merged into Harper with one-click “Add to dictionary”; add an optional off-by-default feedback log in `~/.config/proofread/feedback.jsonl` (edited sentence pairs + metadata only, never raw full documents) with a delete button and an explicit note that it stores user text.
 
 Optional later ideas (disagreements between linters and the model, LanguageTool, GECToR, voice history) remain off by default and are only considered if they beat the baseline. See `PLAN.md` for full requirements.
 
@@ -391,6 +408,9 @@ Use the following sample paragraph as a fixture (the Kagi screenshot text). With
 - The Decision model field in Settings accepts free text with suggestions from `/v1/models`, works when the decision model is absent from that list, disables all decision fields when the checkbox is off, and shows a note beside the field when enabled with no model. The Test button sends one tiny yes/no request using the unsaved on-screen values and shows the returned model name and time taken, or the server's own error message plus a plain explanation, tolerating slow first loads, extra response fields and returned model names that differ from the typed name.
 - Linter underlines appear within 200 ms of a 10,000-character paste.
 - UTF-16 offset tests pass with emoji, accented letters and curly quotes/dashes (the fixture uses ’ and —).
+- (Stage 4+) Editing a single paragraph of a multi-chunk document reuses cached unaffected chunks; clicking Stop mid-run retains already-completed chunks cleanly; aligned sentence-group cards handle 1→N splits and N→1 merges while keeping reject-all byte-exact.
+- (Stage 5+) Protected-span edits (numbers, URLs, emails, code, proper nouns/diacritics, quote interiors), introduced word duplicates, dropped internal blank lines and substantive new linter warnings start rejected; Style/Suggestion verification findings stay informational without auto-rejecting.
+- (Stage 6+) Terms added to `~/.config/proofread/dictionary.txt` stop triggering Harper spelling warnings immediately; consistency notes never auto-modify text; feedback logging stays off by default, never logs raw full documents, and clears cleanly via the delete button.
 
 ## 17. Notes for AGENTS.md
 

@@ -1,0 +1,13 @@
+[package]
+name = "copyedit_experiment"
+version = "0.1.0"
+edition = "2024"
+description = "Stage 3 copy-edit prompt experiment (uses the app library without changing the app)"
+
+[dependencies]
+proofread_lib = { package = "proofread", path = "../src-tauri" }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

@@ -65,6 +65,14 @@ cargo test --manifest-path src-tauri/Cargo.toml --test eval_samples -- --ignored
 
 The runner covers the fixed short cases and every `samples/eval/*.txt` input; a matching `<name>.kagi.txt` is used as a reference, not an answer key. Short cases run with an empty context; set `PROOFREAD_EVAL_SHORT_ONLY=1` to skip the long inputs. Every run's output and `report.md` are written to `samples/eval/out/` (override the directory with `PROOFREAD_EVAL_OUT_DIR`), reporting short-case pass/fail, sentences changed, Kagi overlap, paragraph breaks lost and time. The baseline is recorded in `samples/eval/BASELINE.md`. The optional decision check is not run because it never changes the corrected text.
 
+Stage 3 comparison of five prompt variants runs from `experiments/` without changing the app:
+
+```fish
+cargo run --manifest-path experiments/Cargo.toml --release
+```
+
+It writes one folder per variant under `experiments/out/` with every run's output, unified diffs against the original for long inputs, and a summary; see `experiments/README.md` and `experiments/REPORT.md`.
+
 `pnpm test:rust` runs the Rust tests and regenerates `src/lib/types.ts` via ts-rs. Do not edit that file by hand.
 
 Config is plain JSON under `~/.config/proofread/` (`settings.json` and `vale/`). Missing files are created with defaults on load; malformed files are reported and left untouched. Legacy settings files and their active preset context/toggles migrate once into `settings.json`; old preset files are left untouched.
