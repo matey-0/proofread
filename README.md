@@ -65,7 +65,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --test eval_samples -- --ignored
 
 The runner covers the fixed short cases and every `samples/eval/*.txt` input; a matching `<name>.kagi.txt` is used as a reference, not an answer key. Short cases run with an empty context; set `PROOFREAD_EVAL_SHORT_ONLY=1` to skip the long inputs. Every run's output and `report.md` are written to `samples/eval/out/` (override the directory with `PROOFREAD_EVAL_OUT_DIR`), reporting short-case pass/fail, sentences changed, Kagi overlap, paragraph breaks lost and time. The baseline is recorded in `samples/eval/BASELINE.md`. The optional decision check is not run because it never changes the corrected text.
 
-Stage 3 comparison of five prompt variants runs from `experiments/` without changing the app:
+Stage 3 comparison of seven prompt and output variants runs from `experiments/` without changing the app:
 
 ```fish
 cargo run --manifest-path experiments/Cargo.toml --release
