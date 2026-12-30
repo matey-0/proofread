@@ -14,6 +14,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(commands::LlmRuns::default())
         .manage(commands::AnalysisRuns::default())
+        .manage(llm::chunk::ChunkCache::default())
         .invoke_handler(tauri::generate_handler![
             commands::load_config,
             commands::load_settings,

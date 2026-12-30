@@ -141,6 +141,10 @@
       app.setInputText(update.state.doc.toString());
       scheduleLint();
     }
+    if (update.selectionSet || update.docChanged) {
+      const sel = update.state.selection.main;
+      app.setInputSelection(sel.from, sel.to);
+    }
   });
 
   function clearDiagnostics(editor: EditorView): void {

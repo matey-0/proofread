@@ -62,7 +62,9 @@
       class="primary-wrap"
       title={proofreadDisabled
         ? "Type or paste text first"
-        : "Proofread (Ctrl+Enter)"}
+        : app.hasSelection
+          ? "Proofread selection (Ctrl+Enter)"
+          : "Proofread (Ctrl+Enter)"}
     >
       <button
         type="button"
@@ -70,7 +72,7 @@
         onclick={() => app.runProofread()}
         disabled={proofreadDisabled}
       >
-        Proofread
+        {app.hasSelection ? "Proofread selection" : "Proofread"}
       </button>
     </span>
     {#if app.isStreaming}

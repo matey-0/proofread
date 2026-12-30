@@ -10,7 +10,11 @@
       app.output.removedWords,
     ),
   );
-  const hasResult = $derived(app.output.status === "done");
+  const hasResult = $derived(
+    app.output.status === "done" ||
+      (app.output.status === "streaming" && app.output.corrections.length > 0),
+  );
+  const isSelection = $derived(app.output.selectionRange !== null);
 
   async function closeWindow(): Promise<void> {
     try {
@@ -76,7 +80,10 @@
 
   {#if hasResult}
     <div class="result-row" data-tauri-drag-region>
-      <span class="summary">{summary}</span>
+      <span class="summary">
+        {#if isSelection}<span class="selection-tag">Selection</span>{/if}
+        {summary}
+      </span>
       <div class="view-toggle" role="group" aria-label="Output view">
         <button
           type="button"
@@ -173,11 +180,28 @@
   }
 
   .summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     min-width: 0;
     font-size: 13px;
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
+  }
+
+  .selection-tag {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 600;
+    flex-shrink: 0;
   }
 
   .view-toggle {

@@ -2,7 +2,7 @@
 
 **Goal:** one mode that does a conservative copy edit of UK English: fix errors and repair awkward writing without changing the author's voice.
 
-**Done:** the app was cut to a single mode (commit 8961d31), Stage 1 evaluation baseline (commit 539142e), and Stage 2 spelling-guess removal (commit 9f79121).
+**Done:** the app was cut to a single mode (commit 8961d31), Stage 1 evaluation baseline (commit 539142e), Stage 2 spelling-guess removal (commit 9f79121), Stage 3 copy-edit experiment (commits bb26615, 4928da0), and Stage 4 copy-edit integration (variant `(d)` at temperature `0.0`).
 
 This file replaces FOCUS.md, AFTER-FOCUS.md and COPYEDIT.md.
 
@@ -44,7 +44,7 @@ This file replaces FOCUS.md, AFTER-FOCUS.md and COPYEDIT.md.
 - For spelling findings, give the model the flagged word only, with no suggested replacement. Other findings are hints it may ignore.
 - Compare with the baseline.
 
-## Stage 3: Copy-edit experiment (script in `experiments/`, app unchanged)
+## Stage 3: Copy-edit experiment (complete)
 
 Compare on the whole evaluation set (and test temperature `0.0` vs `0.1` for run-to-run stability):
 
@@ -65,7 +65,7 @@ Add automated red-flag checks to the summary: introduced word duplicates (`as, a
 
 List changes that look like new errors or changed meaning. Don't rank by Kagi overlap. **I pick the winner.**
 
-## Stage 4: Put the winner in the app
+## Stage 4: Put the winner in the app (complete)
 
 - **Chunking & reliability**: chunk at paragraph boundaries with capped neighbour context, temperature `0.0` (if confirmed in Stage 3), dynamic `max_tokens` headroom, exact whitespace preservation, and truncated replies reported as errors.
 - **Linter grounding separation**: separate UI underline lints from LLM grounding lints so Style/WeaselWords/FillerPhrases rules never steer the rewrite; wire in post-edit linter reconciliation if that wins Stage 3.

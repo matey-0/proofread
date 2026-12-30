@@ -1,12 +1,17 @@
-//! Split long proofreading input into ~600-word chunks at paragraph
-//! boundaries, preserving every byte of original whitespace when rejoining.
-//!
-//! The model sees each chunk without the leading/trailing whitespace that
-//! separates it from the next chunk. Those exact separators are stored and put
-//! back between the corrected chunk texts, so paragraph breaks, extra blank
-//! lines, spaces and CRLF endings are never rewritten by chunking.
+//! Split long proofreading input into ~400-word chunks at paragraph
+//! boundaries, preserving every byte of original whitespace when rejoining,
+//! exposing capped neighbouring paragraphs as read-only context, and caching
+//! completed chunks in memory so local edits only re-query affected chunks.
 
-pub const TARGET_CHUNK_WORDS: usize = 600;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+use crate::analysis::stats::sentence_spans;
+
+pub const TARGET_CHUNK_WORDS: usize = 400;
+pub const DEFAULT_CONTEXT_WORDS: usize = 120;
+pub const DEFAULT_CONTEXT_SENTENCES: usize = 3;
+const DEFAULT_CACHE_CAPACITY: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
@@ -15,6 +20,10 @@ pub struct Chunk {
     /// Exact original whitespace after this chunk (before the next chunk, or
     /// trailing whitespace for the final chunk).
     pub separator_after: String,
+    /// Capped trailing context from the preceding paragraph/unit, if any.
+    pub before: Option<String>,
+    /// Capped leading context from the following paragraph/unit, if any.
+    pub after: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +56,23 @@ impl ChunkedText {
         self.join_so_far(corrected, "")
     }
 
+    /// Rejoin completed chunks `0..completed.len()` with their corrected text
+    /// while leaving remaining chunks `completed.len()..` as their exact
+    /// original text. Used for progressive chunk diffs and retaining completed
+    /// chunks when Stop is pressed mid-run.
+    pub fn join_completed_partial(&self, completed: &[String]) -> String {
+        let mut out = String::new();
+        out.push_str(&self.leading);
+        for (index, chunk) in self.chunks.iter().enumerate() {
+            match completed.get(index) {
+                Some(text) => out.push_str(text),
+                None => out.push_str(&chunk.text),
+            }
+            out.push_str(&chunk.separator_after);
+        }
+        out
+    }
+
     /// UTF-16 ranges of each chunk's text in the original input, matching the
     /// offsets used by diagnostics and the UI. Leading and separator
     /// whitespace are excluded.
@@ -59,6 +85,89 @@ impl ChunkedText {
             cursor += length + chunk.separator_after.encode_utf16().count();
         }
         ranges
+    }
+}
+
+/// Exact structural cache key for a single chunk rewrite.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ChunkCacheKey {
+    pub provider_id: String,
+    pub base_url: String,
+    pub model: String,
+    pub context: String,
+    pub ground_with_linters: bool,
+    pub text: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// Grounding diagnostics signature (empty when grounding is off).
+    pub grounding_signature: String,
+}
+
+/// Bounded in-memory cache of completed chunk rewrites so editing one
+/// paragraph in a long document only re-queries the affected chunk(s).
+pub struct ChunkCache {
+    capacity: usize,
+    inner: Mutex<ChunkCacheInner>,
+}
+
+#[derive(Default)]
+struct ChunkCacheInner {
+    entries: HashMap<ChunkCacheKey, String>,
+    order: VecDeque<ChunkCacheKey>,
+}
+
+impl Default for ChunkCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_CACHE_CAPACITY)
+    }
+}
+
+impl ChunkCache {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            inner: Mutex::new(ChunkCacheInner::default()),
+        }
+    }
+
+    pub fn get(&self, key: &ChunkCacheKey) -> Option<String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let value = guard.entries.get(key).cloned()?;
+        if let Some(pos) = guard.order.iter().position(|existing| existing == key) {
+            guard.order.remove(pos);
+        }
+        guard.order.push_back(key.clone());
+        Some(value)
+    }
+
+    pub fn insert(&self, key: ChunkCacheKey, value: String) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = guard.order.iter().position(|existing| existing == &key) {
+            guard.order.remove(pos);
+        }
+        guard.entries.insert(key.clone(), value);
+        guard.order.push_back(key);
+        while guard.entries.len() > self.capacity {
+            let Some(oldest) = guard.order.pop_front() else {
+                break;
+            };
+            guard.entries.remove(&oldest);
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entries.clear();
+        guard.order.clear();
     }
 }
 
@@ -162,6 +271,98 @@ fn word_count(text: &str) -> usize {
     text.split_whitespace().count()
 }
 
+fn take_last_words(text: &str, max_words: usize) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() <= max_words {
+        return text.trim().to_owned();
+    }
+    words[words.len() - max_words..].join(" ")
+}
+
+fn take_first_words(text: &str, max_words: usize) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() <= max_words {
+        return text.trim().to_owned();
+    }
+    words[..max_words].join(" ")
+}
+
+/// Cap preceding read-only neighbour context to at most `max_sentences`
+/// trailing sentences and `max_words` words.
+pub fn cap_before_context(paragraph: &str, max_words: usize, max_sentences: usize) -> String {
+    let trimmed = paragraph.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let max_words = max_words.max(1);
+    let max_sentences = max_sentences.max(1);
+    let spans = sentence_spans(trimmed);
+    if spans.is_empty() {
+        return take_last_words(trimmed, max_words);
+    }
+    if spans.len() <= max_sentences && word_count(trimmed) <= max_words {
+        return trimmed.to_owned();
+    }
+
+    let mut chosen_start = None;
+    let mut total_words = 0usize;
+    let mut count = 0usize;
+    for span in spans.iter().rev() {
+        let slice = trimmed[span.clone()].trim();
+        let words = word_count(slice);
+        if count > 0 && (count >= max_sentences || total_words + words > max_words) {
+            break;
+        }
+        chosen_start = Some(span.start);
+        total_words += words;
+        count += 1;
+        if total_words > max_words {
+            return take_last_words(slice, max_words);
+        }
+    }
+    let start = chosen_start.unwrap_or(0);
+    let end = spans.last().map_or(trimmed.len(), |span| span.end);
+    trimmed[start..end].trim().to_owned()
+}
+
+/// Cap following read-only neighbour context to at most `max_sentences` leading
+/// sentences and `max_words` words.
+pub fn cap_after_context(paragraph: &str, max_words: usize, max_sentences: usize) -> String {
+    let trimmed = paragraph.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let max_words = max_words.max(1);
+    let max_sentences = max_sentences.max(1);
+    let spans = sentence_spans(trimmed);
+    if spans.is_empty() {
+        return take_first_words(trimmed, max_words);
+    }
+    if spans.len() <= max_sentences && word_count(trimmed) <= max_words {
+        return trimmed.to_owned();
+    }
+
+    let mut chosen_end = None;
+    let mut total_words = 0usize;
+    let mut count = 0usize;
+    for span in &spans {
+        let slice = trimmed[span.clone()].trim();
+        let words = word_count(slice);
+        if count > 0 && (count >= max_sentences || total_words + words > max_words) {
+            break;
+        }
+        chosen_end = Some(span.end);
+        total_words += words;
+        count += 1;
+        if total_words > max_words {
+            return take_first_words(slice, max_words);
+        }
+    }
+    let start = spans.first().map_or(0, |span| span.start);
+    let end = chosen_end.unwrap_or(trimmed.len());
+    trimmed[start..end].trim().to_owned()
+}
+
 /// Break one oversized paragraph at line, sentence or word boundaries,
 /// preserving the exact whitespace in every separator.
 fn atomize_body(body: &str, target: usize) -> Vec<(String, String)> {
@@ -191,14 +392,15 @@ fn atomize_body(body: &str, target: usize) -> Vec<(String, String)> {
     vec![(body.to_owned(), String::new())]
 }
 
-/// Split using the default ~600-word target.
+/// Split using the default ~400-word target.
 pub fn split_text(text: &str) -> ChunkedText {
     split_text_with_target(text, TARGET_CHUNK_WORDS)
 }
 
 /// Split at paragraph boundaries into chunks of at most `target_words` words
-/// where possible. A single oversized paragraph falls back to line, sentence
-/// then word boundaries; a single oversized word remains one chunk.
+/// where possible, attaching capped read-only context from the immediate
+/// neighbouring units. A single oversized paragraph falls back to line,
+/// sentence then word boundaries; a single oversized word remains one chunk.
 pub fn split_text_with_target(text: &str, target_words: usize) -> ChunkedText {
     let target = target_words.max(1);
     let (leading, units) = split_units(text, |_, ws| newline_count(ws) >= 2);
@@ -215,6 +417,7 @@ pub fn split_text_with_target(text: &str, target_words: usize) -> ChunkedText {
     let mut chunks = Vec::new();
     let mut index = 0;
     while index < atoms.len() {
+        let start = index;
         let mut chunk_text = atoms[index].0.clone();
         let mut words = word_count(&atoms[index].0);
         let mut end = index;
@@ -228,9 +431,29 @@ pub fn split_text_with_target(text: &str, target_words: usize) -> ChunkedText {
             words += next_words;
             end += 1;
         }
+        let before = (start > 0)
+            .then(|| {
+                cap_before_context(
+                    &atoms[start - 1].0,
+                    DEFAULT_CONTEXT_WORDS,
+                    DEFAULT_CONTEXT_SENTENCES,
+                )
+            })
+            .filter(|context| !context.is_empty());
+        let after = (end + 1 < atoms.len())
+            .then(|| {
+                cap_after_context(
+                    &atoms[end + 1].0,
+                    DEFAULT_CONTEXT_WORDS,
+                    DEFAULT_CONTEXT_SENTENCES,
+                )
+            })
+            .filter(|context| !context.is_empty());
         chunks.push(Chunk {
             text: chunk_text,
             separator_after: atoms[end].1.clone(),
+            before,
+            after,
         });
         index = end + 1;
     }
@@ -264,6 +487,15 @@ mod tests {
             .join(" ")
     }
 
+    fn sentence(words: usize, tag: &str) -> String {
+        let mut out = (0..words)
+            .map(|index| format!("{tag}{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push('.');
+        out
+    }
+
     #[test]
     fn short_text_is_one_chunk_and_keeps_leading_and_trailing_whitespace() {
         let text = "  Hello world.\n\nSecond paragraph.\n";
@@ -272,6 +504,8 @@ mod tests {
         assert_eq!(chunked.chunks.len(), 1);
         assert_eq!(chunked.chunks[0].text, "Hello world.\n\nSecond paragraph.");
         assert_eq!(chunked.chunks[0].separator_after, "\n");
+        assert_eq!(chunked.chunks[0].before, None);
+        assert_eq!(chunked.chunks[0].after, None);
         assert_eq!(reconstitute(&chunked), text);
     }
 
@@ -285,12 +519,32 @@ mod tests {
     }
 
     #[test]
-    fn long_text_splits_at_paragraph_boundaries_near_target_words() {
+    fn long_text_splits_at_paragraph_boundaries_and_caps_neighbours() {
         let paragraphs = [
-            paragraph(250, "a"),
-            paragraph(250, "b"),
-            paragraph(250, "c"),
-            paragraph(250, "d"),
+            format!(
+                "{} {} {} {}",
+                sentence(40, "a1_"),
+                sentence(40, "a2_"),
+                sentence(40, "a3_"),
+                sentence(40, "a4_")
+            ),
+            format!(
+                "{} {} {} {} {}",
+                sentence(40, "b1_"),
+                sentence(40, "b2_"),
+                sentence(40, "b3_"),
+                sentence(40, "b4_"),
+                sentence(40, "b5_")
+            ),
+            format!(
+                "{} {} {} {} {}",
+                sentence(40, "c1_"),
+                sentence(40, "c2_"),
+                sentence(40, "c3_"),
+                sentence(40, "c4_"),
+                sentence(40, "c5_")
+            ),
+            paragraph(150, "d"),
         ];
         let separators = ["\r\n\r\n  ", "\n\n\n", "\n \n", "\r\n  "];
         let mut text = String::from("  \r\n");
@@ -301,17 +555,60 @@ mod tests {
             }
         }
 
-        let chunked = split_text_with_target(&text, 600);
+        let chunked = split_text_with_target(&text, 400);
         assert_eq!(chunked.leading, "  \r\n");
-        // 250 + 250 = 500 fits; adding the third would be 750.
+        // 160 + 200 = 360 fits; 200 + 150 = 350 fits.
         assert_eq!(chunked.chunks.len(), 2);
-        assert_eq!(chunked.chunks[0].text.split_whitespace().count(), 500);
-        assert_eq!(chunked.chunks[1].text.split_whitespace().count(), 500);
         assert_eq!(chunked.chunks[0].separator_after, "\n\n\n");
         assert_eq!(chunked.chunks[1].separator_after, "\r\n  ");
-        assert!(chunked.chunks[0].text.starts_with("astart "));
-        assert!(chunked.chunks[1].text.starts_with("cstart "));
+        assert_eq!(chunked.chunks[0].before, None);
+        let after = chunked.chunks[0].after.as_deref().unwrap();
+        assert!(word_count(after) <= DEFAULT_CONTEXT_WORDS, "{after}");
+        assert!(after.contains("c1_0") && after.contains("c3_0"));
+        assert!(!after.contains("c4_0"));
+        let before = chunked.chunks[1].before.as_deref().unwrap();
+        assert!(word_count(before) <= DEFAULT_CONTEXT_WORDS, "{before}");
+        assert!(before.contains("b5_0") && before.contains("b3_0"));
+        assert!(!before.contains("b1_0"));
+        assert_eq!(chunked.chunks[1].after, None);
         assert_eq!(reconstitute(&chunked), text);
+    }
+
+    #[test]
+    fn join_completed_partial_keeps_remaining_chunks_exact() {
+        let text = "  one\n\n\n  two\r\n\t \r\nthree\n";
+        let chunked = split_text_with_target(text, 1);
+        assert_eq!(
+            chunked.join_completed_partial(&["ONE".to_owned()]),
+            "  ONE\n\n\n  two\r\n\t \r\nthree\n"
+        );
+        assert_eq!(chunked.join_completed_partial(&[]), text);
+    }
+
+    #[test]
+    fn chunk_cache_hits_and_evicts_oldest() {
+        let cache = ChunkCache::with_capacity(2);
+        let key = |text: &str| ChunkCacheKey {
+            provider_id: "p".to_owned(),
+            base_url: "http://localhost:1".to_owned(),
+            model: "m".to_owned(),
+            context: String::new(),
+            ground_with_linters: false,
+            text: text.to_owned(),
+            before: None,
+            after: None,
+            grounding_signature: String::new(),
+        };
+        cache.insert(key("a"), "A".to_owned());
+        cache.insert(key("b"), "B".to_owned());
+        // Touch "a" so "b" becomes oldest.
+        assert_eq!(cache.get(&key("a")).as_deref(), Some("A"));
+        cache.insert(key("c"), "C".to_owned());
+        assert_eq!(cache.get(&key("b")), None);
+        assert_eq!(cache.get(&key("a")).as_deref(), Some("A"));
+        assert_eq!(cache.get(&key("c")).as_deref(), Some("C"));
+        cache.clear();
+        assert_eq!(cache.get(&key("a")), None);
     }
 
     #[test]
@@ -353,8 +650,8 @@ mod tests {
 
     #[test]
     fn oversized_single_paragraph_falls_back_to_sentence_then_word_splits() {
-        let sentence = "This sentence has seven words.";
-        let body = std::iter::repeat_n(sentence, 100)
+        let sentence_text = "This sentence has seven words.";
+        let body = std::iter::repeat_n(sentence_text, 100)
             .collect::<Vec<_>>()
             .join("  ");
         let text = format!("{body}\n\nShort.");

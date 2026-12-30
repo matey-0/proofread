@@ -10,7 +10,7 @@ use crate::analysis::LocalAnalysis;
 use crate::analysis::repetition::RepetitionResult;
 use crate::diff::{self, Correction, DiffResult};
 use crate::lint::{Diagnostic, LintResult};
-use crate::llm::chunk;
+use crate::llm::chunk::{self, ChunkCache, ChunkCacheKey};
 use crate::llm::client::{self, CancellationToken};
 use crate::llm::decision;
 use crate::llm::json::{self, ExplanationResult, ReadabilityAssessment, StyleAnalysis};
@@ -32,6 +32,7 @@ pub enum LlmEventKind {
     Started,
     Progress,
     Snapshot,
+    ChunkDone,
     Retry,
     Done,
     Decisions,
@@ -123,6 +124,20 @@ impl LlmEvent {
         Self {
             text: Some(text.to_owned()),
             ..Self::new(run_id, LlmEventKind::Snapshot)
+        }
+    }
+
+    fn chunk_done(
+        run_id: u32,
+        index: u32,
+        total: u32,
+        text: String,
+        diff: DiffResult,
+    ) -> Self {
+        Self {
+            text: Some(text),
+            diff: Some(diff),
+            ..Self::new(run_id, LlmEventKind::ChunkDone).with_chunk(index, total)
         }
     }
 
@@ -633,12 +648,14 @@ async fn run_repetition_analysis_inner(
 }
 
 /// Run the non-blocking Stage D explanation pass for the given correction
-/// hunks. It returns a one-sentence summary and optional per-hunk reasons.
+/// hunks, supplying the original text so the model receives before/after
+/// sentence context.
 #[tauri::command]
 pub async fn run_explanation(
     state: State<'_, AnalysisRuns>,
     corrections: Vec<Correction>,
     settings: Settings,
+    original: Option<String>,
 ) -> Result<ExplanationResult, String> {
     state.cancel_kind(AnalysisKind::Explanation);
     if corrections.is_empty() {
@@ -647,7 +664,15 @@ pub async fn run_explanation(
     let (provider, model) = proofread_target(&settings)?;
     let cancel = CancellationToken::new();
     let id = state.begin(AnalysisKind::Explanation, cancel.clone());
-    let result = run_explanation_inner(&provider, &model, &corrections, &settings, &cancel).await;
+    let result = run_explanation_inner(
+        &provider,
+        &model,
+        original.as_deref(),
+        &corrections,
+        &settings,
+        &cancel,
+    )
+    .await;
     state.clear(AnalysisKind::Explanation, id);
     result
 }
@@ -655,12 +680,18 @@ pub async fn run_explanation(
 async fn run_explanation_inner(
     provider: &Provider,
     model: &str,
+    original: Option<&str>,
     corrections: &[Correction],
     settings: &Settings,
     cancel: &CancellationToken,
 ) -> Result<ExplanationResult, String> {
     let system_prompt = prompts::build_explanation_system_prompt();
-    let user_message = prompts::build_explanation_user_message(corrections);
+    let user_message = match original {
+        Some(text) if !text.trim().is_empty() => {
+            prompts::build_explanation_user_message_with_context(text, corrections)
+        }
+        _ => prompts::build_explanation_user_message(corrections),
+    };
     let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
     let outcome = client::stream_json_chat(
         provider,
@@ -729,12 +760,12 @@ pub async fn start_proofread(
     Ok(())
 }
 
-#[derive(Debug)]
-struct ProofreadOutcome {
-    corrected: String,
-    first_token_ms: u32,
-    total_ms: u32,
-    warning: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofreadOutcome {
+    pub corrected: String,
+    pub first_token_ms: u32,
+    pub total_ms: u32,
+    pub warning: Option<String>,
 }
 
 /// Result of the headless proofreading pipeline (Stages A, B, C and E).
@@ -752,13 +783,18 @@ pub struct ProofreadResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProofreadFailure {
     Cancelled,
+    /// Cancelled after one or more chunks finished; carries the partial
+    /// corrected text so the UI can retain completed chunks cleanly.
+    CancelledPartial(ProofreadOutcome),
     Error(String),
 }
 
 impl std::fmt::Display for ProofreadFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProofreadFailure::Cancelled => write!(f, "Cancelled."),
+            ProofreadFailure::Cancelled | ProofreadFailure::CancelledPartial(_) => {
+                write!(f, "Cancelled.")
+            }
             ProofreadFailure::Error(message) => write!(f, "{message}"),
         }
     }
@@ -833,6 +869,7 @@ async fn proofread_chunks<E>(
     timeout: Duration,
     cancel: &CancellationToken,
     run_id: u32,
+    cache: Option<&ChunkCache>,
     emit: &mut E,
 ) -> Result<ProofreadOutcome, ProofreadFailure>
 where
@@ -852,40 +889,104 @@ where
     let mut first_token_ms: Option<u32> = None;
     let run_started = Instant::now();
 
+    let cancelled_outcome = |corrected: &[String],
+                             warnings: &[String],
+                             first_token_ms: Option<u32>|
+     -> ProofreadFailure {
+        if corrected.is_empty() {
+            return ProofreadFailure::Cancelled;
+        }
+        let partial = chunked.join_completed_partial(corrected);
+        let total_ms = elapsed_ms(run_started);
+        let first_token_ms = first_token_ms.unwrap_or(total_ms);
+        let mut all_warnings = warnings.to_vec();
+        all_warnings.push(format!(
+            "Stopped after chunk {} of {total_u32}. Completed chunks were kept.",
+            corrected.len()
+        ));
+        ProofreadFailure::CancelledPartial(ProofreadOutcome {
+            corrected: partial,
+            first_token_ms,
+            total_ms,
+            warning: Some(all_warnings.join(" ")),
+        })
+    };
+
     for (index, chunk) in chunked.chunks.iter().enumerate() {
         if cancel.is_cancelled() {
-            return Err(ProofreadFailure::Cancelled);
+            return Err(cancelled_outcome(&corrected, &warnings, first_token_ms));
         }
         let chunk_number = (index + 1) as u32;
         emit(LlmEvent::progress(run_id, chunk_number, total_u32));
         if cancel.is_cancelled() {
-            return Err(ProofreadFailure::Cancelled);
+            return Err(cancelled_outcome(&corrected, &warnings, first_token_ms));
         }
 
         let (range_start, range_end) = ranges.get(index).copied().unwrap_or((0, 0));
         let chunk_diagnostics = localize_diagnostics(diagnostics, range_start, range_end);
-        let user_message = prompts::build_user_message(&chunk.text);
+        let grounding_sig = prompts::grounding_signature(
+            settings.ground_with_linters,
+            &chunk.text,
+            &chunk_diagnostics,
+        );
+        let cache_key = ChunkCacheKey {
+            provider_id: provider.id.clone(),
+            base_url: provider.base_url.clone(),
+            model: model.to_owned(),
+            context: settings.context.trim().to_owned(),
+            ground_with_linters: settings.ground_with_linters,
+            text: chunk.text.clone(),
+            before: chunk.before.clone(),
+            after: chunk.after.clone(),
+            grounding_signature: grounding_sig,
+        };
+
+        if let Some(cached) = cache.and_then(|c| c.get(&cache_key)) {
+            if first_token_ms.is_none() {
+                first_token_ms = Some(elapsed_ms(run_started));
+            }
+            corrected.push(cached);
+            let partial_text = chunked.join_completed_partial(&corrected);
+            let partial_diff = diff::diff_corrections(text, &partial_text, diagnostics);
+            emit(LlmEvent::chunk_done(
+                run_id,
+                chunk_number,
+                total_u32,
+                partial_text,
+                partial_diff,
+            ));
+            continue;
+        }
+
+        let has_neighbours = chunk.before.is_some() || chunk.after.is_some();
+        let user_message = prompts::build_chunk_user_message(
+            &chunk.text,
+            chunk.before.as_deref(),
+            chunk.after.as_deref(),
+        );
         let temperature = prompts::PROOFREAD_TEMPERATURE;
         let mut attempts = 0;
 
         loop {
             if cancel.is_cancelled() {
-                return Err(ProofreadFailure::Cancelled);
+                return Err(cancelled_outcome(&corrected, &warnings, first_token_ms));
             }
             attempts += 1;
             let system_prompt = if attempts == 1 {
-                prompts::build_system_prompt(
+                prompts::build_chunk_system_prompt(
                     &settings.context,
                     settings.ground_with_linters,
                     &chunk.text,
                     &chunk_diagnostics,
+                    has_neighbours,
                 )
             } else {
-                prompts::build_retry_system_prompt(
+                prompts::build_chunk_retry_system_prompt(
                     &settings.context,
                     settings.ground_with_linters,
                     &chunk.text,
                     &chunk_diagnostics,
+                    has_neighbours,
                 )
             };
             let result = client::stream_chat(
@@ -904,7 +1005,9 @@ where
             .await;
 
             match result {
-                Err(client::LlmError::Cancelled) => return Err(ProofreadFailure::Cancelled),
+                Err(client::LlmError::Cancelled) => {
+                    return Err(cancelled_outcome(&corrected, &warnings, first_token_ms));
+                }
                 Err(error) => {
                     return Err(ProofreadFailure::Error(chunk_error(
                         chunk_number,
@@ -923,15 +1026,31 @@ where
                         );
                         continue;
                     }
+                    let mut clean = true;
                     if attempts > 1
                         && let Some(reason) = retry_reason(&chunk.text, &outcome.cleanup)
                     {
+                        clean = false;
                         warnings.push(chunk_warning(chunk_number, total_u32, &reason));
                     }
                     if first_token_ms.is_none() {
                         first_token_ms = Some(outcome.first_token_ms);
                     }
+                    if clean && let Some(cache) = cache {
+                        cache.insert(cache_key.clone(), outcome.cleanup.text.clone());
+                    }
                     corrected.push(outcome.cleanup.text);
+                    if total > 1 {
+                        let partial_text = chunked.join_completed_partial(&corrected);
+                        let partial_diff = diff::diff_corrections(text, &partial_text, diagnostics);
+                        emit(LlmEvent::chunk_done(
+                            run_id,
+                            chunk_number,
+                            total_u32,
+                            partial_text,
+                            partial_diff,
+                        ));
+                    }
                     break;
                 }
             }
@@ -1000,6 +1119,23 @@ pub async fn proofread_text<E>(
 where
     E: FnMut(LlmEvent) + Send,
 {
+    proofread_text_with_cache(provider, model, settings, text, run_id, cancel, None, emit).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proofread_text_with_cache<E>(
+    provider: &Provider,
+    model: &str,
+    settings: &Settings,
+    text: &str,
+    run_id: u32,
+    cancel: &CancellationToken,
+    cache: Option<&ChunkCache>,
+    emit: &mut E,
+) -> Result<ProofreadResult, ProofreadFailure>
+where
+    E: FnMut(LlmEvent) + Send,
+{
     // Stage A always runs: its diagnostics ground the prompt when enabled
     // and categorise Stage C hunks even when prompt grounding is off.
     let (diagnostics, vale_notice) = lint_for_proofread(settings, text).await;
@@ -1020,6 +1156,7 @@ where
         timeout,
         cancel,
         run_id,
+        cache,
         emit,
     )
     .await?;
@@ -1062,9 +1199,34 @@ async fn run_proofread(
     let mut emit = |event: LlmEvent| {
         let _ = app.emit("llm:event", event);
     };
+    let cache = app.state::<ChunkCache>();
 
-    match proofread_text(&provider, &model, &settings, &text, run_id, &cancel, &mut emit).await {
+    match proofread_text_with_cache(
+        &provider,
+        &model,
+        &settings,
+        &text,
+        run_id,
+        &cancel,
+        Some(cache.inner()),
+        &mut emit,
+    )
+    .await
+    {
         Err(ProofreadFailure::Cancelled) => emit(LlmEvent::cancelled(run_id)),
+        Err(ProofreadFailure::CancelledPartial(outcome)) => {
+            let (diagnostics, _) = lint_for_proofread(&settings, &text).await;
+            let diff_result = diff::diff_corrections(&text, &outcome.corrected, &diagnostics);
+            emit(LlmEvent::decision_status_off(run_id));
+            emit(LlmEvent::done(
+                run_id,
+                outcome.first_token_ms,
+                outcome.total_ms,
+                outcome.corrected,
+                outcome.warning,
+                diff_result,
+            ));
+        }
         Err(ProofreadFailure::Error(message)) => emit(LlmEvent::error(run_id, message)),
         Ok(ProofreadResult {
             corrected,
@@ -1321,6 +1483,12 @@ mod tests {
         format!("\n  {}\r\n\r\n  {}\n", paragraph(), paragraph())
     }
 
+    fn extract_text_block(message: &str) -> &str {
+        let start = message.find("<text>\n").expect("<text> open") + "<text>\n".len();
+        let end = message[start..].find("\n</text>").expect("</text> close") + start;
+        &message[start..end]
+    }
+
     #[test]
     fn proofread_chunks_processes_in_order_and_preserves_original_whitespace() {
         use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
@@ -1328,11 +1496,7 @@ mod tests {
         let server = MockServer::start(|request| {
             let body = request.json();
             let user = body["messages"][1]["content"].as_str().unwrap();
-            let inner = user
-                .strip_prefix("<text>\n")
-                .unwrap()
-                .strip_suffix("\n</text>")
-                .unwrap();
+            let inner = extract_text_block(user);
             let corrected = inner.replace("teh", "the");
             let split = corrected.len() / 2;
             assert!(corrected.is_char_boundary(split));
@@ -1364,6 +1528,7 @@ mod tests {
             Duration::from_secs(2),
             &cancel,
             run_id,
+            None,
             &mut |event| events.push(event),
         ))
         .unwrap();
@@ -1386,15 +1551,12 @@ mod tests {
                     .to_owned()
             })
             .collect();
-        let paragraph = {
-            let mut words = vec!["word"; 399];
-            words.push("teh");
-            words.join(" ")
-        };
-        let expected_message = prompts::build_user_message(&paragraph);
-        assert_eq!(sent, vec![expected_message.clone(), expected_message]);
-        // Each request was a single chunk (the outer whitespace is restored
-        // locally, not sent to the model).
+        // First chunk carries <after> neighbour context, second carries <before>.
+        assert!(sent[0].contains("<after>\n"), "{}", sent[0]);
+        assert!(!sent[0].contains("<before>\n"), "{}", sent[0]);
+        assert!(sent[1].contains("<before>\n"), "{}", sent[1]);
+        assert!(!sent[1].contains("<after>\n"), "{}", sent[1]);
+        // Outer whitespace is restored locally, not sent to the model.
         assert!(sent.iter().all(|message| !message.contains("\r\n\r\n")));
 
         let progress: Vec<(u32, u32)> = events
@@ -1403,6 +1565,12 @@ mod tests {
             .map(|event| (event.chunk_index.unwrap(), event.chunk_total.unwrap()))
             .collect();
         assert_eq!(progress, vec![(1, 2), (2, 2)]);
+        let chunk_dones: Vec<u32> = events
+            .iter()
+            .filter(|event| event.kind == LlmEventKind::ChunkDone)
+            .map(|event| event.chunk_index.unwrap())
+            .collect();
+        assert_eq!(chunk_dones, vec![1, 2]);
         let snapshots: Vec<&str> = events
             .iter()
             .filter_map(|event| event.text.as_deref())
@@ -1425,6 +1593,130 @@ mod tests {
     }
 
     #[test]
+    fn chunk_cache_reuses_unaffected_chunks_and_partial_cancel_keeps_completed_chunks() {
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        let p1 = format!("first {}", vec!["alpha"; 399].join(" "));
+        let p2 = format!("second {}", vec!["beta"; 399].join(" "));
+        let p3 = format!("third {} teh", vec!["gamma"; 398].join(" "));
+        let text_v1 = format!("{p1}\n\n{p2}\n\n{p3}");
+        let p3_edited = format!("third {} teh edited", vec!["gamma"; 397].join(" "));
+        let text_v2 = format!("{p1}\n\n{p2}\n\n{p3_edited}");
+
+        let server = MockServer::start(|request| {
+            let body = request.json();
+            let user = body["messages"][1]["content"].as_str().unwrap();
+            let inner = extract_text_block(user);
+            let corrected = inner.replace("teh", "the");
+            MockResponse::Sse {
+                chunks: vec![sse_delta(&corrected), sse_done()],
+                delay_ms: 0,
+            }
+        });
+        let provider = Provider {
+            id: "test".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let settings = Settings::default();
+        let cache = ChunkCache::default();
+
+        // First run: all 3 chunks hit the server.
+        let out1 = tauri::async_runtime::block_on(proofread_chunks(
+            &provider,
+            "model",
+            &text_v1,
+            &[],
+            &settings,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            1,
+            Some(&cache),
+            &mut |_| {},
+        ))
+        .unwrap();
+        assert_eq!(out1.corrected, text_v1.replace("teh", "the"));
+        assert_eq!(server.requests().len(), 3);
+
+        // Second run after editing the end of paragraph 3: chunk 1 and chunk 2
+        // both hit the cache (chunk 2's capped <after> context only sees the
+        // unchanged start of paragraph 3), so only chunk 3 runs (3 + 1 = 4).
+        let out2 = tauri::async_runtime::block_on(proofread_chunks(
+            &provider,
+            "model",
+            &text_v2,
+            &[],
+            &settings,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            2,
+            Some(&cache),
+            &mut |_| {},
+        ))
+        .unwrap();
+        assert_eq!(out2.corrected, text_v2.replace("teh", "the"));
+        assert_eq!(server.requests().len(), 4);
+
+        // Partial cancel after chunk 1 completes retains chunk 1's fix and keeps
+        // remaining chunks verbatim.
+        let cancel = CancellationToken::new();
+        let slow_server = MockServer::start(|request| {
+            let body = request.json();
+            let user = body["messages"][1]["content"].as_str().unwrap();
+            let inner = extract_text_block(user);
+            if inner.starts_with("first ") {
+                MockResponse::Sse {
+                    chunks: vec![sse_delta(&inner.replace("first", "FIRST")), sse_done()],
+                    delay_ms: 0,
+                }
+            } else {
+                MockResponse::Sse {
+                    chunks: vec![sse_delta("slow "), sse_delta("chunk"), sse_done()],
+                    delay_ms: 400,
+                }
+            }
+        });
+        let slow_provider = Provider {
+            id: "slow".to_owned(),
+            base_url: slow_server.url(),
+            bearer_token: None,
+        };
+        let cancel_clone = cancel.clone();
+        let result = tauri::async_runtime::block_on(proofread_chunks(
+            &slow_provider,
+            "model",
+            &text_v1,
+            &[],
+            &settings,
+            Duration::from_secs(5),
+            &cancel,
+            3,
+            None,
+            &mut |event| {
+                if event.kind == LlmEventKind::ChunkDone && event.chunk_index == Some(1) {
+                    cancel_clone.cancel();
+                }
+            },
+        ));
+        match result {
+            Err(ProofreadFailure::CancelledPartial(outcome)) => {
+                assert!(outcome.corrected.starts_with("FIRST "), "{}", outcome.corrected);
+                assert!(outcome.corrected.contains(&p2));
+                assert!(outcome.corrected.contains(&p3));
+                assert!(
+                    outcome
+                        .warning
+                        .as_deref()
+                        .is_some_and(|w| w.contains("Stopped after chunk 1 of 3")),
+                    "{:?}",
+                    outcome.warning
+                );
+            }
+            other => panic!("expected CancelledPartial, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn first_word_non_word_fixture_is_grounded_and_fixed_from_context() {
         use crate::lint::Category;
         use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
@@ -1434,8 +1726,7 @@ mod tests {
 
         let mut settings = Settings::default();
         settings.enable_vale = false;
-
-        // Stage A: `tiths` is an unrecognised word, not a capitalisation fix.
+        settings.ground_with_linters = true;
         let diagnostics = crate::lint::harper::lint(INPUT);
         let first = diagnostics
             .iter()
@@ -1486,6 +1777,7 @@ mod tests {
             Duration::from_secs(2),
             &CancellationToken::new(),
             1,
+            None,
             &mut |event| events.push(event),
         ))
         .unwrap();
@@ -1553,12 +1845,8 @@ mod tests {
         let server = MockServer::start(|request| {
             let body = request.json();
             let user = body["messages"][1]["content"].as_str().unwrap();
-            if user.contains("firstchunk") {
-                let inner = user
-                    .strip_prefix("<text>\n")
-                    .unwrap()
-                    .strip_suffix("\n</text>")
-                    .unwrap();
+            let inner = extract_text_block(user);
+            if inner.contains("firstchunk") {
                 MockResponse::Sse {
                     chunks: vec![sse_delta(inner), sse_done()],
                     delay_ms: 0,
@@ -1594,6 +1882,7 @@ mod tests {
             Duration::from_secs(2),
             &cancel,
             1,
+            None,
             &mut |event| events.push(event),
         ))
         .unwrap_err();
@@ -1653,6 +1942,7 @@ mod tests {
                 Duration::from_secs(5),
                 &task_cancel,
                 1,
+                None,
                 &mut emit,
             )
             .await

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 use ts_rs::TS;
 
+use crate::analysis::stats::sentence_spans;
 use crate::lint::{
     Category, Diagnostic, DiagnosticSource, Severity as DiagnosticSeverity,
 };
@@ -58,11 +59,27 @@ pub struct Correction {
     pub warnings: Vec<String>,
 }
 
+/// A contiguous aligned sentence group in the original text (1..N original
+/// sentences mapped to 1..M revised sentences) owning one or more ordered
+/// correction hunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct SentenceGroup {
+    pub id: String,
+    pub orig_start: usize,
+    pub orig_end: usize,
+    pub orig: String,
+    pub correction_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "types.ts", rename_all = "camelCase")]
 pub struct DiffResult {
     pub corrections: Vec<Correction>,
+    #[serde(default)]
+    pub groups: Vec<SentenceGroup>,
     pub added_words: usize,
     pub removed_words: usize,
 }
@@ -776,11 +793,109 @@ pub fn diff_corrections(
         });
     }
 
+    let groups = group_corrections_by_sentence(original, &corrections);
     DiffResult {
         corrections,
+        groups,
         added_words,
         removed_words,
     }
+}
+
+/// Group ordered correction hunks into aligned sentence groups (1..N original
+/// sentences mapped to 1..M revised sentences).
+///
+/// Every hunk belongs to exactly one group in document order, and any hunk
+/// spanning across a sentence boundary merges the touched original sentences
+/// into one coherent group while leaving all hunk UTF-16 offsets untouched.
+pub fn group_corrections_by_sentence(
+    original: &str,
+    corrections: &[Correction],
+) -> Vec<SentenceGroup> {
+    if corrections.is_empty() {
+        return Vec::new();
+    }
+    let byte_sentences = sentence_spans(original);
+    let utf16_sentences: Vec<(usize, usize)> = byte_sentences
+        .iter()
+        .map(|span| (byte_to_utf16(original, span.start), byte_to_utf16(original, span.end)))
+        .collect();
+
+    struct PendingGroup {
+        start: usize,
+        end: usize,
+        ids: Vec<String>,
+    }
+
+    let mut groups: Vec<PendingGroup> = Vec::new();
+    for correction in corrections {
+        let c_start = correction.orig_start;
+        let c_end = correction.orig_end;
+        let mut span_start: Option<usize> = None;
+        let mut span_end: Option<usize> = None;
+
+        for &(s_start, s_end) in &utf16_sentences {
+            let overlaps = if c_start == c_end {
+                s_start <= c_start && c_start <= s_end
+            } else {
+                s_start < c_end && c_start < s_end
+            };
+            if overlaps {
+                span_start = Some(span_start.map_or(s_start, |prev| prev.min(s_start)));
+                span_end = Some(span_end.map_or(s_end, |prev| prev.max(s_end)));
+            }
+        }
+
+        let (g_start, g_end) = match (span_start, span_end) {
+            (Some(s), Some(e)) => (s.min(c_start), e.max(c_end)),
+            _ => {
+                // Hunk sits strictly between sentences (e.g. inter-sentence whitespace):
+                // attach to the preceding sentence if available, otherwise the hunk itself.
+                if let Some(&(s_start, s_end)) = utf16_sentences
+                    .iter()
+                    .rev()
+                    .find(|&&(_, s_end)| s_end <= c_start)
+                {
+                    (s_start.min(c_start), s_end.max(c_end))
+                } else {
+                    (c_start, c_end)
+                }
+            }
+        };
+
+        if let Some(last) = groups.last_mut()
+            && g_start <= last.end
+        {
+            last.start = last.start.min(g_start);
+            last.end = last.end.max(g_end);
+            last.ids.push(correction.id.clone());
+        } else {
+            groups.push(PendingGroup {
+                start: g_start,
+                end: g_end,
+                ids: vec![correction.id.clone()],
+            });
+        }
+    }
+
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(index, group)| {
+            let byte_start = utf16_to_byte(original, group.start);
+            let byte_end = utf16_to_byte(original, group.end);
+            SentenceGroup {
+                id: format!("sent-{}", index + 1),
+                orig_start: group.start,
+                orig_end: group.end,
+                orig: original
+                    .get(byte_start..byte_end)
+                    .unwrap_or_default()
+                    .to_owned(),
+                correction_ids: group.ids,
+            }
+        })
+        .collect()
 }
 
 /// Rebuild the displayed output from the original text and the ordered hunk
@@ -1760,5 +1875,39 @@ mod tests {
         assert!(!is_single_word_typo_fix("alpha beta", "gamma delta"));
         assert!(!is_single_word_typo_fix("", "word"));
         assert_eq!(count_words("one two, 'three'"), 3);
+    }
+
+    #[test]
+    fn sentence_groups_align_single_multi_split_merge_and_unicode_edits() {
+        // Two edits inside one sentence + one edit in a second sentence.
+        let orig = "😀 Tiths is a sentince. Keep this one. Another typo her.";
+        let corr = "😀 This is a sentence. Keep this one. Another typo here.";
+        let result = diff_corrections(orig, corr, &[]);
+        assert_eq!(result.groups.len(), 2, "{:?}", result.groups);
+        assert_eq!(result.groups[0].orig, "😀 Tiths is a sentince.");
+        assert_eq!(result.groups[0].correction_ids.len(), 2);
+        assert_eq!(
+            utf16_slice(orig, result.groups[0].orig_start, result.groups[0].orig_end),
+            result.groups[0].orig
+        );
+        assert_eq!(result.groups[1].orig, "Another typo her.");
+        assert_eq!(result.groups[1].correction_ids.len(), 1);
+        assert_accept_all("sentence-groups", orig, corr, &result.corrections);
+
+        // Merging two original sentences into one yields a single aligned group.
+        let merge_orig = "It rained. We stayed in.";
+        let merge_corr = "It rained, so we stayed in.";
+        let merged = diff_corrections(merge_orig, merge_corr, &[]);
+        assert_eq!(merged.groups.len(), 1, "{:?}", merged.groups);
+        assert_eq!(merged.groups[0].orig, merge_orig);
+        assert_accept_all("sentence-merge", merge_orig, merge_corr, &merged.corrections);
+
+        // Splitting one run-on sentence into two yields a single aligned group.
+        let split_orig = "We left early we missed the rain.";
+        let split_corr = "We left early. We missed the rain.";
+        let split = diff_corrections(split_orig, split_corr, &[]);
+        assert_eq!(split.groups.len(), 1, "{:?}", split.groups);
+        assert_eq!(split.groups[0].orig, split_orig);
+        assert_accept_all("sentence-split", split_orig, split_corr, &split.corrections);
     }
 }

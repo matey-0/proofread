@@ -24,6 +24,7 @@ import {
   readabilityLevelLabel,
 } from "../analysis";
 import {
+  applySelectionReplacement,
   initialCorrectionStates,
   mergeDecisionStates,
   resolveOutput,
@@ -44,6 +45,7 @@ import {
   type ReadabilityState,
   type RepetitionAnalysisState,
   type RepetitionSelection,
+  type SelectionRange,
   type StyleAnalysisState,
 } from "../derived";
 import {
@@ -99,6 +101,7 @@ export class AppStore {
   valeCount = $state(0);
   valeNotice = $state<string | null>(null);
   inputText = $state("");
+  inputSelection = $state<SelectionRange | null>(null);
   output = $state<OutputState>(emptyOutput());
   outputView = $state<"diff" | "clean">("diff");
   analysisTab = $state<AnalysisTab>("corrections");
@@ -176,11 +179,20 @@ export class AppStore {
     );
   }
 
+  get hasSelection(): boolean {
+    return this.inputSelection !== null;
+  }
+
   /** True when the input has changed since the run that produced the corrections. */
   get correctionsStale(): boolean {
-    return (
-      this.output.status === "done" && this.inputText !== this.output.sourceText
-    );
+    if (this.output.status !== "done") {
+      return false;
+    }
+    if (this.output.selectionRange) {
+      const { from, to } = this.output.selectionRange;
+      return this.inputText.slice(from, to) !== this.output.sourceText;
+    }
+    return this.inputText !== this.output.sourceText;
   }
 
   get displayedText(): string {
@@ -449,8 +461,50 @@ export class AppStore {
   clearAll(): void {
     this.cancelAutoProofread();
     this.inputText = "";
+    this.inputSelection = null;
     this.resetDerivedForEmptyInput();
     this.focusInputNonce += 1;
+  }
+
+  setInputSelection(from: number, to: number): void {
+    const start = Math.max(0, Math.min(from, this.inputText.length));
+    const end = Math.max(start, Math.min(to, this.inputText.length));
+    if (start >= end || this.inputText.slice(start, end).trim().length === 0) {
+      if (this.inputSelection !== null) {
+        this.inputSelection = null;
+      }
+      return;
+    }
+    if (
+      this.inputSelection &&
+      this.inputSelection.from === start &&
+      this.inputSelection.to === end
+    ) {
+      return;
+    }
+    this.inputSelection = { from: start, to: end };
+  }
+
+  /** Splice the resolved selection proofread back into the input editor. */
+  applySelectionToInput(): void {
+    if (
+      this.output.status !== "done" ||
+      !this.output.selectionRange ||
+      this.correctionsStale
+    ) {
+      return;
+    }
+    const { from, to } = this.output.selectionRange;
+    const replacement = this.displayedText;
+    const updated = applySelectionReplacement(
+      this.inputText,
+      from,
+      to,
+      replacement,
+    );
+    this.inputSelection = null;
+    this.setInputText(updated);
+    this.showOutputNotice("Applied to input");
   }
 
   explanationReason(id: string): string | null {
@@ -857,7 +911,11 @@ export class AppStore {
       error: null,
     };
     try {
-      const result = await runExplanation(output.corrections, settings);
+      const result = await runExplanation(
+        output.corrections,
+        settings,
+        output.sourceText,
+      );
       if (
         requestId !== this.explanationRequestId ||
         this.output.status !== "done" ||
@@ -922,6 +980,30 @@ export class AppStore {
 
   undoCorrection(id: string): void {
     this.setCorrectionState(id, "pending");
+  }
+
+  acceptGroup(ids: string[]): void {
+    this.acceptAll(ids);
+  }
+
+  rejectGroup(ids: string[]): void {
+    this.rejectAll(ids);
+  }
+
+  undoGroup(ids: string[]): void {
+    if (this.correctionsStale || ids.length === 0) {
+      return;
+    }
+    const target = new Set(ids);
+    const correctionStates: Record<string, CorrectionState> = {
+      ...this.output.correctionStates,
+    };
+    for (const correction of this.output.corrections) {
+      if (target.has(correction.id)) {
+        correctionStates[correction.id] = "pending";
+      }
+    }
+    this.output = { ...this.output, correctionStates };
   }
 
   /** Accept every visible correction; ids scopes the action to a filtered subset. */
@@ -1046,14 +1128,18 @@ export class AppStore {
     if (!settings) {
       return;
     }
-    const text = this.inputText;
+    const selection = this.inputSelection;
+    const selectionRange = selection ? { ...selection } : null;
+    const text = selectionRange
+      ? this.inputText.slice(selectionRange.from, selectionRange.to)
+      : this.inputText;
     if (text.trim().length === 0) {
       return;
     }
     this.cancelAutoProofread();
     this.cancelPendingAnalysisPasses();
     this.clearOutputNotice();
-    this.lastProofreadText = text;
+    this.lastProofreadText = selectionRange ? null : text;
     this.requestLint();
     this.resetAnalysisState();
     this.decisionStatus = emptyDecisionStatus();
@@ -1063,6 +1149,7 @@ export class AppStore {
       status: "streaming",
       runId,
       sourceText: text,
+      selectionRange,
       model: settings.model.trim() || null,
       provider: settings.provider || null,
     };
@@ -1087,10 +1174,21 @@ export class AppStore {
       return;
     }
     const runId = this.output.runId;
+    const hasCompletedChunks =
+      stoppingStream &&
+      this.output.chunkTotal !== null &&
+      this.output.chunkTotal > 1 &&
+      (this.output.corrections.length > 0 || (this.output.chunkIndex ?? 1) > 1);
     this.decisionStatus = emptyDecisionStatus();
     try {
       const stopped = await stopProofread();
-      if (stoppingStream && stopped && this.output.status === "streaming" && this.output.runId === runId) {
+      if (
+        stoppingStream &&
+        stopped &&
+        !hasCompletedChunks &&
+        this.output.status === "streaming" &&
+        this.output.runId === runId
+      ) {
         this.output = {
           ...this.output,
           status: "cancelled",
@@ -1196,6 +1294,27 @@ export class AppStore {
           };
         }
         break;
+      case "chunkDone": {
+        const corrections = event.diff?.corrections ?? output.corrections;
+        const groups = event.diff?.groups ?? output.groups;
+        const correctionStates = mergeDecisionStates(
+          output.correctionStates,
+          corrections,
+        );
+        this.output = {
+          ...output,
+          status: "streaming",
+          text: event.text ?? output.text,
+          corrections,
+          groups,
+          addedWords: event.diff?.addedWords ?? output.addedWords,
+          removedWords: event.diff?.removedWords ?? output.removedWords,
+          correctionStates,
+          chunkIndex: event.chunkIndex ?? output.chunkIndex,
+          chunkTotal: event.chunkTotal ?? output.chunkTotal,
+        };
+        break;
+      }
       case "retry":
         this.output = {
           ...output,
@@ -1209,12 +1328,21 @@ export class AppStore {
       case "done": {
         this.endpointHealth = "ok";
         const corrections = event.diff?.corrections ?? [];
-        const correctionStates = initialCorrectionStates(corrections);
+        const groups = event.diff?.groups ?? [];
+        const hadProgressive =
+          output.status === "streaming" &&
+          Object.keys(output.correctionStates).length > 0;
+        const correctionStates = hadProgressive
+          ? mergeDecisionStates(output.correctionStates, corrections)
+          : initialCorrectionStates(corrections);
+        const partialStop =
+          event.warning !== null && event.warning.includes("Stopped after chunk");
         this.output = {
           ...output,
           status: "done",
           text: event.text ?? output.text,
           corrections,
+          groups,
           addedWords: event.diff?.addedWords ?? 0,
           removedWords: event.diff?.removedWords ?? 0,
           correctionStates,
@@ -1231,9 +1359,10 @@ export class AppStore {
         };
         this.outputView = "diff";
         this.resetAnalysisState();
-        this.decisionStatus = this.settings?.decisionModel.enabled
-          ? { state: "running", checked: 0, total: 0, explanation: null, detail: null }
-          : emptyDecisionStatus();
+        this.decisionStatus =
+          !partialStop && this.settings?.decisionModel.enabled
+            ? { state: "running", checked: 0, total: 0, explanation: null, detail: null }
+            : emptyDecisionStatus();
         void this.refreshLocalAnalysis();
         void this.requestExplanation();
         if (this.analysisTab === "style") {
@@ -1253,6 +1382,7 @@ export class AppStore {
         this.output = {
           ...output,
           corrections,
+          groups: event.diff.groups,
           addedWords: event.diff.addedWords,
           removedWords: event.diff.removedWords,
           correctionStates: mergeDecisionStates(

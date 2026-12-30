@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  applySelectionReplacement,
+  buildSentenceCards,
   initialCorrectionStates,
   mergeDecisionStates,
   resolveOutput,
 } from "./corrections.ts";
-import type { Correction, CorrectionState } from "./types.ts";
+import type { Correction, CorrectionState, SentenceGroup } from "./types.ts";
 
 function correction(
   id: string,
@@ -81,4 +83,55 @@ test("unchecked corrections stay applied after a decision update", () => {
   assert.equal(merged.checked, "rejected");
   assert.equal(merged.unchecked, "pending");
   assert.equal(resolveOutput(original, corrections, merged), "teh dog");
+});
+
+test("buildSentenceCards groups multi-edit sentences and updates live afterText", () => {
+  const source = "😀 Tiths is a sentince. Keep this.";
+  // 😀 is 2 UTF-16 code units. "Tiths" = [3, 8], "sentince" = [14, 22].
+  const corrections: Correction[] = [
+    { ...correction("h1", 3, 8, "Tiths", "This"), category: "spelling", severity: "medium" },
+    { ...correction("h2", 14, 22, "sentince", "sentence"), category: "spelling", severity: "medium" },
+  ];
+  const groups: SentenceGroup[] = [
+    {
+      id: "sent-1",
+      origStart: 0,
+      origEnd: 23,
+      orig: "😀 Tiths is a sentince.",
+      correctionIds: ["h1", "h2"],
+    },
+  ];
+
+  const allPending = buildSentenceCards(source, corrections, groups, {
+    h1: "pending",
+    h2: "pending",
+  });
+  assert.equal(allPending.length, 1);
+  assert.equal(allPending[0].state, "pending");
+  assert.equal(allPending[0].beforeText, "😀 Tiths is a sentince.");
+  assert.equal(allPending[0].afterText, "😀 This is a sentence.");
+
+  const mixed = buildSentenceCards(source, corrections, groups, {
+    h1: "accepted",
+    h2: "rejected",
+  });
+  assert.equal(mixed[0].state, "mixed");
+  assert.equal(mixed[0].afterText, "😀 This is a sentince.");
+
+  // Fallback when groups is empty produces one card per hunk.
+  const fallback = buildSentenceCards(source, corrections, [], {
+    h1: "pending",
+    h2: "pending",
+  });
+  assert.equal(fallback.length, 2);
+});
+
+test("applySelectionReplacement splices corrected selection back cleanly", () => {
+  const full = "First para.\n\n😀 Teh middle.\n\nLast para.";
+  const from = full.indexOf("😀");
+  const to = from + "😀 Teh middle.".length;
+  assert.equal(
+    applySelectionReplacement(full, from, to, "😀 The middle."),
+    "First para.\n\n😀 The middle.\n\nLast para.",
+  );
 });

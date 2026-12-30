@@ -58,6 +58,12 @@
     ),
   );
   const stale = $derived(app.correctionsStale);
+  const showDiffView = $derived(
+    app.output.status === "done" ||
+      (app.output.status === "streaming" && app.output.corrections.length > 0),
+  );
+  const isDone = $derived(app.output.status === "done");
+  const isSelection = $derived(app.output.selectionRange !== null);
   const highlightQueries = $derived(
     app.selectedRepetition?.variants ?? [],
   );
@@ -206,7 +212,7 @@
   </span>
 {/snippet}
 
-{#if app.output.status === "done"}
+{#if showDiffView}
   <div class="done-view">
     {#if stale}
       <p class="stale-banner" role="status">Text changed: re-run</p>
@@ -265,52 +271,65 @@
       {/if}
     </div>
 
-    <div class="output-toolbar">
-      {#if app.outputNotice}
-        <span class="output-notice" role="status">{app.outputNotice}</span>
-      {/if}
-      <button
-        type="button"
-        class="toolbar-button"
-        onclick={() => copyFromToolbar()}
-        title="Copy corrected text (Ctrl+Shift+C)"
-      >
-        Copy
-      </button>
-      <div class="export-wrap" bind:this={exportWrapEl}>
+    {#if isDone}
+      <div class="output-toolbar">
+        {#if app.outputNotice}
+          <span class="output-notice" role="status">{app.outputNotice}</span>
+        {/if}
+        {#if isSelection}
+          <button
+            type="button"
+            class="toolbar-button apply-selection"
+            disabled={stale}
+            onclick={() => app.applySelectionToInput()}
+            title="Replace the selected passage in the input editor"
+          >
+            Apply to input
+          </button>
+        {/if}
         <button
           type="button"
           class="toolbar-button"
-          aria-haspopup="menu"
-          aria-expanded={exportMenuOpen}
-          aria-label="Export corrected text"
-          title="Export corrected text"
-          onclick={() => toggleExportMenu()}
+          onclick={() => copyFromToolbar()}
+          title="Copy corrected text (Ctrl+Shift+C)"
         >
-          Export
+          Copy
         </button>
-        {#if exportMenuOpen}
-          <div class="export-menu" role="menu" aria-label="Export format">
-            <button
-              type="button"
-              role="menuitem"
-              class="export-option"
-              onclick={() => chooseExport("txt")}
-            >
-              Text (.txt)
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="export-option"
-              onclick={() => chooseExport("md")}
-            >
-              Markdown (.md)
-            </button>
-          </div>
-        {/if}
+        <div class="export-wrap" bind:this={exportWrapEl}>
+          <button
+            type="button"
+            class="toolbar-button"
+            aria-haspopup="menu"
+            aria-expanded={exportMenuOpen}
+            aria-label="Export corrected text"
+            title="Export corrected text"
+            onclick={() => toggleExportMenu()}
+          >
+            Export
+          </button>
+          {#if exportMenuOpen}
+            <div class="export-menu" role="menu" aria-label="Export format">
+              <button
+                type="button"
+                role="menuitem"
+                class="export-option"
+                onclick={() => chooseExport("txt")}
+              >
+                Text (.txt)
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="export-option"
+                onclick={() => chooseExport("md")}
+              >
+                Markdown (.md)
+              </button>
+            </div>
+          {/if}
+        </div>
       </div>
-    </div>
+    {/if}
   </div>
 {:else if app.output.status === "idle"}
   <div class="empty-state">
@@ -456,6 +475,20 @@
     font: inherit;
     font-size: 12px;
     cursor: pointer;
+  }
+
+  .toolbar-button.apply-selection {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .toolbar-button.apply-selection:hover:not(:disabled) {
+    background: var(--selection);
+  }
+
+  .toolbar-button.apply-selection:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 
   .toolbar-button:hover {

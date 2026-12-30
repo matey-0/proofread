@@ -37,7 +37,7 @@ export type DiagnosticSource = "harper" | "vale";
 
 export type DiagnosticSuggestion = { label: string, replacement: string, };
 
-export type DiffResult = { corrections: Array<Correction>, addedWords: number, removedWords: number, };
+export type DiffResult = { corrections: Array<Correction>, groups: Array<SentenceGroup>, addedWords: number, removedWords: number, };
 
 export type ExplanationReason = { hunkId: string, reason: string, };
 
@@ -50,7 +50,7 @@ export type LintResult = { diagnostics: Array<Diagnostic>, valeNotice: string | 
  */
 export type LlmEvent = { runId: number, kind: LlmEventKind, text: string | null, message: string | null, provider: string | null, model: string | null, chunkIndex: number | null, chunkTotal: number | null, decisionIndex: number | null, decisionTotal: number | null, decisionCount: number | null, decisionError: string | null, firstTokenMs: number | null, totalMs: number | null, warning: string | null, diff: DiffResult | null, };
 
-export type LlmEventKind = "started" | "progress" | "snapshot" | "retry" | "done" | "decisions" | "decisionStatus" | "error" | "cancelled";
+export type LlmEventKind = "started" | "progress" | "snapshot" | "chunkDone" | "retry" | "done" | "decisions" | "decisionStatus" | "error" | "cancelled";
 
 export type LocalAnalysis = { repetition: RepetitionResult, statistics: Statistics, voice: VoiceStats, };
 
@@ -85,6 +85,13 @@ kind: string, term: string, count: number, severity: RepetitionSeverity, sentenc
 export type RepetitionSeverity = "low" | "medium" | "high";
 
 export type RepetitionVerdict = "intentional" | "distracting";
+
+/**
+ * A contiguous aligned sentence group in the original text (1..N original
+ * sentences mapped to 1..M revised sentences) owning one or more ordered
+ * correction hunks.
+ */
+export type SentenceGroup = { id: string, origStart: number, origEnd: number, orig: string, correctionIds: Array<string>, };
 
 export type Settings = { providers: Array<Provider>, provider: string, model: string, decisionModel: DecisionModelConfig, theme: Theme, valePath: string | null, requestTimeoutSec: number, context: string, enableHarper: boolean, enableVale: boolean, groundWithLinters: boolean, };
 

@@ -108,7 +108,7 @@ impl Default for Settings {
             context: DEFAULT_CONTEXT.to_owned(),
             enable_harper: true,
             enable_vale: true,
-            ground_with_linters: true,
+            ground_with_linters: false,
         }
     }
 }
@@ -337,7 +337,7 @@ mod tests {
                 "context": "Use Oxford commas",
                 "enableHarper": true,
                 "enableVale": true,
-                "groundWithLinters": true
+                "groundWithLinters": false
             })
         );
     }
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(settings.context, DEFAULT_CONTEXT);
         assert!(settings.enable_harper);
         assert!(settings.enable_vale);
-        assert!(settings.ground_with_linters);
+        assert!(!settings.ground_with_linters);
     }
 
     #[test]
@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(settings.context, DEFAULT_CONTEXT);
         assert!(settings.enable_harper);
         assert!(settings.enable_vale);
-        assert!(settings.ground_with_linters);
+        assert!(!settings.ground_with_linters);
     }
 
     #[test]

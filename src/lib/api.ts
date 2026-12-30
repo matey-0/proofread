@@ -98,10 +98,12 @@ export function runRepetitionAnalysis(
 export function runExplanation(
   corrections: Correction[],
   settings: Settings,
+  original?: string,
 ): Promise<ExplanationResult> {
   return invoke<ExplanationResult>("run_explanation", {
     corrections,
     settings,
+    original: original ?? null,
   });
 }
 

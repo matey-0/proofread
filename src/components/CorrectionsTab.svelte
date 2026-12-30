@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { CATEGORY_LABELS, SEVERITY_LABELS } from "$lib/corrections";
+  import {
+    CATEGORY_LABELS,
+    SEVERITY_LABELS,
+    buildSentenceCards,
+    type SentenceCardData,
+  } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
-  import type {
-    Category,
-    Correction,
-    CorrectionSeverity,
-    CorrectionState,
-  } from "$lib/types";
+  import type { Category, CorrectionSeverity } from "$lib/types";
 
   type SortMode = "order" | "category" | "severity";
   type StateFilter = "all" | "pending" | "accepted" | "rejected";
@@ -37,7 +37,7 @@
     { value: "severity", label: "Severity" },
   ];
   const FILTER_OPTIONS: { value: StateFilter; label: string }[] = [
-    { value: "all", label: "All corrections" },
+    { value: "all", label: "All sentences" },
     { value: "pending", label: "Pending" },
     { value: "accepted", label: "Accepted" },
     { value: "rejected", label: "Rejected" },
@@ -53,47 +53,100 @@
   let sortMode = $state<SortMode>("order");
   let stateFilter = $state<StateFilter>("all");
   let openMenu = $state<OpenMenu>(null);
+  let expandedGroups = $state<Record<string, boolean>>({});
   let menuWrapEl: HTMLDivElement | undefined = $state();
   let listEl: HTMLDivElement | undefined = $state();
-
-  interface CardItem {
-    correction: Correction;
-    state: CorrectionState;
-    selected: boolean;
-    reason: string | null;
-  }
 
   const count = $derived(app.output.corrections.length);
   const stale = $derived(app.correctionsStale);
   const filtersActive = $derived(
-    stateFilter !== "all" || CATEGORIES.some((category) => !visibleCategories[category]),
+    stateFilter !== "all" ||
+      CATEGORIES.some((category) => !visibleCategories[category]),
   );
-  const cards = $derived.by<CardItem[]>(() => {
-    const items: CardItem[] = app.output.corrections.map((correction) => ({
-      correction,
-      state: app.correctionState(correction.id),
-      selected: app.output.selectedCorrectionId === correction.id,
-      reason: app.explanationReason(correction.id),
-    }));
-    const visible = items.filter(
-      (item) =>
-        visibleCategories[item.correction.category] &&
-        (stateFilter === "all" || item.state === stateFilter),
-    );
+
+  const allCards = $derived(
+    buildSentenceCards(
+      app.output.sourceText,
+      app.output.corrections,
+      app.output.groups,
+      app.output.correctionStates,
+    ),
+  );
+
+  interface RenderedHunk {
+    hunk: SentenceCardData["corrections"][number];
+    state: ReturnType<typeof app.correctionState>;
+    selected: boolean;
+    reason: string | null;
+  }
+
+  interface RenderedCard {
+    data: SentenceCardData;
+    selected: boolean;
+    expanded: boolean;
+    ids: string[];
+    reasons: string[];
+    label: string | null;
+    hunks: RenderedHunk[];
+  }
+
+  const cards = $derived.by<RenderedCard[]>(() => {
+    const selectedId = app.output.selectedCorrectionId;
+    const visible = allCards.filter((card) => {
+      const matchesCategory = card.categories.some((c) => visibleCategories[c]);
+      if (!matchesCategory) {
+        return false;
+      }
+      if (stateFilter === "all") {
+        return true;
+      }
+      if (card.state === stateFilter) {
+        return true;
+      }
+      return card.corrections.some(
+        (correction) => app.correctionState(correction.id) === stateFilter,
+      );
+    });
     if (sortMode === "category") {
       visible.sort(
         (a, b) =>
-          CATEGORY_ORDER[a.correction.category] -
-          CATEGORY_ORDER[b.correction.category],
+          CATEGORY_ORDER[a.primaryCategory] - CATEGORY_ORDER[b.primaryCategory],
       );
     } else if (sortMode === "severity") {
       visible.sort(
-        (a, b) =>
-          SEVERITY_ORDER[a.correction.severity] -
-          SEVERITY_ORDER[b.correction.severity],
+        (a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity],
       );
     }
-    return visible;
+    return visible.map((data) => ({
+      data,
+      selected:
+        selectedId !== null &&
+        data.corrections.some((c) => c.id === selectedId),
+      expanded: Boolean(expandedGroups[data.group.id]),
+      ids: data.corrections.map((c) => c.id),
+      reasons: groupReasons(data),
+      label: stateLabel(data.state),
+      hunks: data.corrections.map((hunk) => ({
+        hunk,
+        state: app.correctionState(hunk.id),
+        selected: selectedId === hunk.id,
+        reason: app.explanationReason(hunk.id),
+      })),
+    }));
+  });
+
+  const visibleCorrectionIds = $derived(
+    cards.flatMap((card) => card.ids),
+  );
+
+  const selectedCardIndex = $derived.by(() => {
+    return cards.findIndex((card) => card.selected);
+  });
+
+  $effect(() => {
+    // Clear manual expand state on a brand-new proofread run.
+    void app.output.runId;
+    expandedGroups = {};
   });
 
   $effect(() => {
@@ -101,23 +154,63 @@
     if (!id || !listEl) {
       return;
     }
-    const card = listEl.querySelector<HTMLElement>(
-      `[data-correction-id="${id}"]`,
-    );
-    card?.scrollIntoView({ block: "nearest" });
+    const parent = cards.find((card) => card.ids.includes(id));
+    if (parent) {
+      // Auto-expand a multi-edit card when one of its non-first hunks is
+      // clicked from the output pane.
+      if (
+        parent.ids.length > 1 &&
+        parent.ids[0] !== id &&
+        !expandedGroups[parent.data.group.id]
+      ) {
+        expandedGroups = { ...expandedGroups, [parent.data.group.id]: true };
+      }
+      const el = listEl.querySelector<HTMLElement>(
+        `[data-group-id="${parent.data.group.id}"]`,
+      );
+      el?.scrollIntoView({ block: "nearest" });
+    }
   });
 
-  function select(id: string): void {
-    app.selectCorrection(id);
+  function selectCard(card: RenderedCard): void {
+    const first = card.ids[0];
+    if (first) {
+      app.selectCorrection(first);
+    }
   }
 
-  /** Bulk actions apply only to corrections visible under the current filters. */
+  function toggleExpand(groupId: string): void {
+    expandedGroups = {
+      ...expandedGroups,
+      [groupId]: !expandedGroups[groupId],
+    };
+  }
+
   function acceptVisible(): void {
-    app.acceptAll(cards.map((item) => item.correction.id));
+    app.acceptAll(visibleCorrectionIds);
   }
 
   function rejectVisible(): void {
-    app.rejectAll(cards.map((item) => item.correction.id));
+    app.rejectAll(visibleCorrectionIds);
+  }
+
+  function stepSelection(delta: number): void {
+    if (cards.length === 0) {
+      return;
+    }
+    let nextIndex: number;
+    if (selectedCardIndex < 0) {
+      nextIndex = delta > 0 ? 0 : cards.length - 1;
+    } else {
+      nextIndex = Math.max(
+        0,
+        Math.min(cards.length - 1, selectedCardIndex + delta),
+      );
+    }
+    const nextCard = cards[nextIndex];
+    if (nextCard) {
+      selectCard(nextCard);
+    }
   }
 
   function toggleMenu(menu: Exclude<OpenMenu, null>): void {
@@ -149,14 +242,99 @@
     }
   }
 
+  function isTextEditingTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) {
+      return false;
+    }
+    return Boolean(
+      target.closest(
+        "input, textarea, select, [contenteditable='true'], .cm-editor",
+      ),
+    );
+  }
+
   function onWindowKeydown(event: KeyboardEvent): void {
     if (openMenu && event.key === "Escape") {
       openMenu = null;
+      return;
     }
+    if (app.settingsOpen || app.optionsPopoverOpen || cards.length === 0) {
+      return;
+    }
+    if (
+      event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      (event.key === "ArrowDown" || event.key === "ArrowUp")
+    ) {
+      event.preventDefault();
+      stepSelection(event.key === "ArrowDown" ? 1 : -1);
+    }
+  }
+
+  function onListKeydown(event: KeyboardEvent): void {
+    if (
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      cards.length === 0 ||
+      isTextEditingTarget(event.target)
+    ) {
+      return;
+    }
+    const key = event.key.toLowerCase();
+    if (key === "j" || event.key === "ArrowDown") {
+      event.preventDefault();
+      stepSelection(1);
+      return;
+    }
+    if (key === "k" || event.key === "ArrowUp") {
+      event.preventDefault();
+      stepSelection(-1);
+      return;
+    }
+    const current = selectedCardIndex >= 0 ? cards[selectedCardIndex] : null;
+    if (!current || stale) {
+      return;
+    }
+    if (key === "a") {
+      event.preventDefault();
+      app.acceptGroup(current.ids);
+    } else if (key === "r" || event.key === "Backspace") {
+      event.preventDefault();
+      app.rejectGroup(current.ids);
+    } else if (key === "u") {
+      event.preventDefault();
+      app.undoGroup(current.ids);
+    } else if (key === "e" && current.ids.length > 1) {
+      event.preventDefault();
+      toggleExpand(current.data.group.id);
+    }
+  }
+
+  function groupReasons(card: SentenceCardData): string[] {
+    const out: string[] = [];
+    for (const correction of card.corrections) {
+      const reason = app.explanationReason(correction.id);
+      if (reason && !out.includes(reason)) {
+        out.push(reason);
+      }
+    }
+    return out;
+  }
+
+  function stateLabel(state: SentenceCardData["state"]): string | null {
+    if (state === "accepted") return "Accepted";
+    if (state === "rejected") return "Rejected";
+    if (state === "mixed") return "Mixed";
+    return null;
   }
 </script>
 
-<svelte:window onpointerdown={onWindowPointerDown} onkeydown={onWindowKeydown} />
+<svelte:window
+  onpointerdown={onWindowPointerDown}
+  onkeydown={onWindowKeydown}
+/>
 
 <div class="corrections-tab">
   {#if count > 0}
@@ -196,7 +374,11 @@
           </button>
         {:else}
           <span class="summary-text muted">
-            {stale ? "Re-run proofread to summarise the corrections." : "No summary yet."}
+            {stale
+              ? "Re-run proofread to summarise the corrections."
+              : app.isStreaming
+                ? "Summary runs once all chunks finish."
+                : "No summary yet."}
           </span>
         {/if}
       </div>
@@ -207,7 +389,7 @@
     <button
       type="button"
       class="bulk-button"
-      disabled={stale || cards.length === 0}
+      disabled={stale || visibleCorrectionIds.length === 0}
       onclick={acceptVisible}
     >
       <span class="round-icon accept" aria-hidden="true">
@@ -224,12 +406,14 @@
           <path d="M3 8.5 6.5 12 13 4.5" />
         </svg>
       </span>
-      {filtersActive ? `Accept shown (${cards.length})` : `Accept all (${cards.length})`}
+      {filtersActive
+        ? `Accept shown (${cards.length})`
+        : `Accept all (${cards.length})`}
     </button>
     <button
       type="button"
       class="bulk-button"
-      disabled={stale || cards.length === 0}
+      disabled={stale || visibleCorrectionIds.length === 0}
       onclick={rejectVisible}
     >
       <span class="round-icon reject" aria-hidden="true">
@@ -247,7 +431,9 @@
           <path d="M12 4L4 12" />
         </svg>
       </span>
-      {filtersActive ? `Reject shown (${cards.length})` : `Reject all (${cards.length})`}
+      {filtersActive
+        ? `Reject shown (${cards.length})`
+        : `Reject all (${cards.length})`}
     </button>
     {#if stale}
       <span class="stale-note" role="status">Text changed: re-run</span>
@@ -303,7 +489,11 @@
       </button>
 
       {#if openMenu === "categories"}
-        <div class="popover categories-popover" role="menu" aria-label="Visible categories">
+        <div
+          class="popover categories-popover"
+          role="menu"
+          aria-label="Visible categories"
+        >
           {#each CATEGORIES as category (category)}
             <label class="check-row">
               <input
@@ -317,7 +507,11 @@
           {/each}
         </div>
       {:else if openMenu === "sort"}
-        <div class="popover sort-popover" role="menu" aria-label="Sort and filter corrections">
+        <div
+          class="popover sort-popover"
+          role="menu"
+          aria-label="Sort and filter corrections"
+        >
           <div class="menu-section">
             <span class="menu-heading">Sort by</span>
             {#each SORT_OPTIONS as option (option.value)}
@@ -383,125 +577,315 @@
     </div>
   </div>
 
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     class="cards {stale ? 'stale' : ''} {cards.length === 0 ? 'empty' : ''}"
+    role="region"
     bind:this={listEl}
+    tabindex={cards.length > 0 ? 0 : undefined}
+    aria-label="Changed sentences (j/k or Alt+Up/Down to move, a accept, r reject, e expand)"
+    onkeydown={onListKeydown}
   >
     {#if cards.length === 0}
       <p class="no-corrections">
-        {count === 0 ? "Nothing to change." : "No corrections match these filters."}
+        {count === 0
+          ? "Nothing to change."
+          : "No corrections match these filters."}
       </p>
     {:else}
-      {#each cards as item (item.correction.id)}
+      {#each cards as card (card.data.group.id)}
         <article
-          class="card {item.selected ? 'selected' : ''} {item.state === 'accepted' ? 'accepted' : ''} {item.state === 'rejected' ? 'rejected' : ''}"
-          data-correction-id={item.correction.id}
+          class="card {card.selected ? 'selected' : ''} {card.data.state === 'accepted'
+            ? 'accepted'
+            : ''} {card.data.state === 'rejected' ? 'rejected' : ''}"
+          data-group-id={card.data.group.id}
         >
-          <button
-            type="button"
-            class="card-select"
-            aria-pressed={item.selected}
-            onclick={() => select(item.correction.id)}
-          >
-            <span class="card-top">
-              <span class="pill category cat-{item.correction.category}">
-                {CATEGORY_LABELS[item.correction.category]}
+          <div class="card-main">
+            <button
+              type="button"
+              class="card-select"
+              aria-pressed={card.selected}
+              onclick={() => selectCard(card)}
+            >
+              <span class="card-top">
+                {#each card.data.categories as category (category)}
+                  <span class="pill category cat-{category}">
+                    {CATEGORY_LABELS[category]}
+                  </span>
+                {/each}
+                <span class="pill severity sev-{card.data.severity}">
+                  {SEVERITY_LABELS[card.data.severity]}
+                </span>
+                {#if card.ids.length > 1}
+                  <span class="pill count-pill">
+                    {card.ids.length} edits
+                  </span>
+                {/if}
+                {#if card.data.optional}
+                  <span class="pill optional-pill">Optional</span>
+                {/if}
+                {#if card.data.warnings.length > 0}
+                  <span class="pill warning-pill">Verify</span>
+                {/if}
+                {#if card.label}
+                  <span class="state-label">{card.label}</span>
+                {/if}
               </span>
-              <span class="pill severity sev-{item.correction.severity}">
-                {SEVERITY_LABELS[item.correction.severity]}
-              </span>
-              {#if item.correction.optional}
-                <span class="pill optional-pill">Optional</span>
-              {/if}
-              {#if item.correction.warnings.length > 0}
-                <span class="pill warning-pill">Verify</span>
-              {/if}
-              {#if item.state === "accepted"}
-                <span class="state-label">Accepted</span>
-              {:else if item.state === "rejected"}
-                <span class="state-label">Rejected</span>
-              {/if}
-            </span>
-            <span class="change">
-              {#if item.correction.orig.length > 0}
-                <del class="before">{item.correction.orig}</del>
-              {:else}
-                <span class="empty-change" aria-label="nothing">∅</span>
-              {/if}
-              <span class="arrow" aria-hidden="true">→</span>
-              {#if item.correction.replacement.length > 0}
-                <ins class="after">{item.correction.replacement}</ins>
-              {:else}
-                <span class="empty-change" aria-label="nothing">∅</span>
-              {/if}
-            </span>
-            {#if item.reason}
-              <span class="reason">{item.reason}</span>
-            {/if}
-            {#each item.correction.warnings as warning, index (index)}
-              <span class="warning" role="status">New lint issue: {warning}</span>
-            {/each}
-          </button>
 
-          <div class="card-actions">
-            <button
-              type="button"
-              class="state-button accept {item.state === 'accepted' ? 'active' : ''}"
-              aria-label="Accept correction"
-              aria-pressed={item.state === "accepted"}
-              title="Accept"
-              disabled={stale}
-              onclick={() => app.acceptCorrection(item.correction.id)}
-            >
-              <svg
-                viewBox="0 0 16 16"
-                width="13"
-                height="13"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M3 8.5 6.5 12 13 4.5" />
-              </svg>
+              <div class="sentence-compare">
+                <p class="sentence-row before-row">
+                  <span class="row-tag" aria-hidden="true">Before</span>
+                  <span class="sentence-body">
+                    {#each card.data.segments as seg, i (i)}{#if seg.kind === "equal"}{seg.text}{:else if seg.correction.orig.length > 0}<del
+                          class="before">{seg.correction.orig}</del
+                        >{/if}{/each}
+                  </span>
+                </p>
+                <p class="sentence-row after-row">
+                  <span class="row-tag" aria-hidden="true">After</span>
+                  <span class="sentence-body">
+                    {#each card.data.segments as seg, i (i)}{#if seg.kind === "equal"}{seg.text}{:else if seg.state === "rejected"}{seg.correction.orig}{:else if seg.correction.replacement.length > 0}<ins
+                          class="after">{seg.correction.replacement}</ins
+                        >{/if}{/each}
+                  </span>
+                </p>
+              </div>
+
+              {#if card.ids.length === 1 && card.reasons.length > 0}
+                <span class="reason">{card.reasons[0]}</span>
+              {/if}
+              {#if !card.expanded}
+                {#each card.data.warnings as warning, index (index)}
+                  <span class="warning" role="status"
+                    >New lint issue: {warning}</span
+                  >
+                {/each}
+              {/if}
             </button>
-            <button
-              type="button"
-              class="state-button reject {item.state === 'rejected' ? 'active' : ''}"
-              aria-label="Reject correction"
-              aria-pressed={item.state === "rejected"}
-              title="Reject"
-              disabled={stale}
-              onclick={() => app.rejectCorrection(item.correction.id)}
-            >
-              <svg
-                viewBox="0 0 16 16"
-                width="13"
-                height="13"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M4 4l8 8" />
-                <path d="M12 4L4 12" />
-              </svg>
-            </button>
-            {#if item.state !== "pending"}
+
+            <div class="card-actions">
               <button
                 type="button"
-                class="undo-button"
+                class="state-button accept {card.data.state === 'accepted'
+                  ? 'active'
+                  : ''}"
+                aria-label="Accept sentence"
+                aria-pressed={card.data.state === "accepted"}
+                title="Accept sentence (a)"
                 disabled={stale}
-                onclick={() => app.undoCorrection(item.correction.id)}
+                onclick={() => app.acceptGroup(card.ids)}
               >
-                Undo
+                <svg
+                  viewBox="0 0 16 16"
+                  width="13"
+                  height="13"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3 8.5 6.5 12 13 4.5" />
+                </svg>
               </button>
-            {/if}
+              <button
+                type="button"
+                class="state-button reject {card.data.state === 'rejected'
+                  ? 'active'
+                  : ''}"
+                aria-label="Reject sentence"
+                aria-pressed={card.data.state === "rejected"}
+                title="Reject sentence (r)"
+                disabled={stale}
+                onclick={() => app.rejectGroup(card.ids)}
+              >
+                <svg
+                  viewBox="0 0 16 16"
+                  width="13"
+                  height="13"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M4 4l8 8" />
+                  <path d="M12 4L4 12" />
+                </svg>
+              </button>
+              {#if card.data.state !== "pending"}
+                <button
+                  type="button"
+                  class="undo-button"
+                  title="Reset sentence (u)"
+                  disabled={stale}
+                  onclick={() => app.undoGroup(card.ids)}
+                >
+                  Undo
+                </button>
+              {/if}
+            </div>
           </div>
+
+          {#if card.ids.length > 1}
+            <div class="card-footer">
+              <button
+                type="button"
+                class="expand-toggle"
+                aria-expanded={card.expanded}
+                onclick={() => toggleExpand(card.data.group.id)}
+              >
+                <svg
+                  class="expand-chevron {card.expanded ? 'open' : ''}"
+                  viewBox="0 0 16 16"
+                  width="12"
+                  height="12"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M6 4l4 4-4 4" />
+                </svg>
+                {card.expanded
+                  ? "Hide individual edits"
+                  : `Show ${card.ids.length} edits`}
+              </button>
+            </div>
+
+            {#if card.expanded}
+              <div class="sub-edits" role="list" aria-label="Individual edits">
+                {#each card.hunks as item (item.hunk.id)}
+                  <div
+                    class="sub-edit {item.selected
+                      ? 'selected'
+                      : ''} {item.state}"
+                    role="listitem"
+                    data-correction-id={item.hunk.id}
+                  >
+                    <button
+                      type="button"
+                      class="sub-select"
+                      aria-pressed={item.selected}
+                      onclick={() => app.selectCorrection(item.hunk.id)}
+                    >
+                      <span class="sub-top">
+                        <span class="pill category cat-{item.hunk.category}">
+                          {CATEGORY_LABELS[item.hunk.category]}
+                        </span>
+                        {#if item.hunk.optional}
+                          <span class="pill optional-pill">Optional</span>
+                        {/if}
+                        {#if item.state !== "pending"}
+                          <span class="state-label">
+                            {item.state === "accepted"
+                              ? "Accepted"
+                              : "Rejected"}
+                          </span>
+                        {/if}
+                      </span>
+                      <span class="change">
+                        {#if item.hunk.orig.length > 0}
+                          <del class="before">{item.hunk.orig}</del>
+                        {:else}
+                          <span class="empty-change" aria-label="nothing"
+                            >∅</span
+                          >
+                        {/if}
+                        <span class="arrow" aria-hidden="true">→</span>
+                        {#if item.hunk.replacement.length > 0}
+                          <ins class="after">{item.hunk.replacement}</ins>
+                        {:else}
+                          <span class="empty-change" aria-label="nothing"
+                            >∅</span
+                          >
+                        {/if}
+                      </span>
+                      {#if item.reason}
+                        <span class="reason">{item.reason}</span>
+                      {/if}
+                      {#each item.hunk.warnings as warning, index (index)}
+                        <span class="warning" role="status"
+                          >New lint issue: {warning}</span
+                        >
+                      {/each}
+                    </button>
+
+                    <div class="sub-actions">
+                      <button
+                        type="button"
+                        class="state-button compact accept {item.state ===
+                        'accepted'
+                          ? 'active'
+                          : ''}"
+                        aria-label="Accept edit"
+                        aria-pressed={item.state === "accepted"}
+                        title="Accept edit"
+                        disabled={stale}
+                        onclick={() => app.acceptCorrection(item.hunk.id)}
+                      >
+                        <svg
+                          viewBox="0 0 16 16"
+                          width="12"
+                          height="12"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.75"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M3 8.5 6.5 12 13 4.5" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        class="state-button compact reject {item.state ===
+                        'rejected'
+                          ? 'active'
+                          : ''}"
+                        aria-label="Reject edit"
+                        aria-pressed={item.state === "rejected"}
+                        title="Reject edit"
+                        disabled={stale}
+                        onclick={() => app.rejectCorrection(item.hunk.id)}
+                      >
+                        <svg
+                          viewBox="0 0 16 16"
+                          width="12"
+                          height="12"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.75"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M4 4l8 8" />
+                          <path d="M12 4L4 12" />
+                        </svg>
+                      </button>
+                      {#if item.state !== "pending"}
+                        <button
+                          type="button"
+                          class="undo-button compact"
+                          disabled={stale}
+                          onclick={() => app.undoCorrection(item.hunk.id)}
+                        >
+                          Undo
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          {/if}
         </article>
       {/each}
     {/if}
@@ -578,6 +962,7 @@
     color: var(--text);
     font: inherit;
     font-size: 12px;
+    font-variant-numeric: tabular-nums;
     cursor: pointer;
   }
 
@@ -782,6 +1167,12 @@
     gap: 8px;
   }
 
+  .cards:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    border-radius: 6px;
+  }
+
   .cards.stale {
     opacity: 0.5;
   }
@@ -800,14 +1191,13 @@
 
   .card {
     display: flex;
-    align-items: flex-start;
-    gap: 10px;
+    flex-direction: column;
     flex-shrink: 0;
-    padding: 10px 10px 10px 12px;
     border: 1px solid var(--border);
     border-left: 3px solid transparent;
     border-radius: 6px;
     background: var(--bg-output);
+    transition: border-color 120ms ease, background-color 120ms ease;
   }
 
   .card:hover {
@@ -835,12 +1225,19 @@
     color: var(--diff-del);
   }
 
+  .card-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 10px 10px 12px;
+  }
+
   .card-select {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 7px;
     padding: 0;
     border: none;
     background: none;
@@ -854,7 +1251,8 @@
     opacity: 0.55;
   }
 
-  .card-top {
+  .card-top,
+  .sub-top {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
@@ -872,6 +1270,7 @@
     color: var(--text-muted);
     font-size: 11px;
     line-height: 1;
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
 
@@ -911,9 +1310,47 @@
     color: var(--lint-grammar);
   }
 
+  .sentence-compare {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .sentence-row {
+    margin: 0;
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr);
+    gap: 8px;
+    align-items: baseline;
+    font-size: 13.5px;
+    line-height: 1.5;
+    text-wrap: pretty;
+    overflow-wrap: anywhere;
+  }
+
+  .row-tag {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-faint);
+    user-select: none;
+  }
+
+  .sentence-body {
+    color: var(--text);
+    white-space: pre-wrap;
+  }
+
+  .before-row .sentence-body {
+    color: var(--text-muted);
+  }
+
+  .card.rejected .after-row .sentence-body {
+    color: var(--text-muted);
+  }
+
   .warning {
     display: block;
-    margin-top: 6px;
+    margin-top: 2px;
     font-size: 12px;
     line-height: 1.45;
     color: var(--lint-grammar);
@@ -925,7 +1362,7 @@
   }
 
   .change {
-    font-size: 14px;
+    font-size: 13px;
     line-height: 1.45;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
@@ -937,6 +1374,7 @@
     background: var(--diff-del-bg);
     text-decoration: line-through;
     border-radius: 3px;
+    padding: 0 2px;
   }
 
   .after {
@@ -944,9 +1382,11 @@
     background: var(--diff-add-bg);
     text-decoration: none;
     border-radius: 3px;
+    padding: 0 2px;
   }
 
-  .card.rejected .after {
+  .card.rejected .after,
+  .sub-edit.rejected .after {
     color: var(--text-muted);
     text-decoration: line-through;
   }
@@ -967,12 +1407,85 @@
     color: var(--text-muted);
   }
 
-  .card-actions {
+  .card-actions,
+  .sub-actions {
     display: flex;
     align-items: center;
     gap: 4px;
     flex-shrink: 0;
     padding-top: 1px;
+  }
+
+  .card-footer {
+    border-top: 1px solid var(--border);
+    padding: 4px 10px 4px 12px;
+  }
+
+  .expand-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 4px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .expand-toggle:hover {
+    color: var(--text);
+  }
+
+  .expand-chevron {
+    transition: transform 120ms ease;
+  }
+
+  .expand-chevron.open {
+    transform: rotate(90deg);
+  }
+
+  .sub-edits {
+    border-top: 1px solid var(--border);
+    background: var(--bg);
+    border-radius: 0 0 5px 5px;
+  }
+
+  .sub-edit {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px 8px 14px;
+  }
+
+  .sub-edit + .sub-edit {
+    border-top: 1px solid var(--border);
+  }
+
+  .sub-edit.selected {
+    background: var(--selection);
+  }
+
+  .sub-edit.accepted .sub-select {
+    opacity: 0.55;
+  }
+
+  .sub-select {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
   }
 
   .state-button {
@@ -987,6 +1500,11 @@
     font-size: 13px;
     line-height: 1;
     cursor: pointer;
+  }
+
+  .state-button.compact {
+    width: 22px;
+    height: 22px;
   }
 
   .state-button.accept {
@@ -1023,6 +1541,11 @@
     cursor: pointer;
   }
 
+  .undo-button.compact {
+    height: 22px;
+    padding: 0 6px;
+  }
+
   .undo-button:hover:not(:disabled) {
     color: var(--text);
     background: var(--bg);
@@ -1037,5 +1560,12 @@
   button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .card,
+    .expand-chevron {
+      transition: none;
+    }
   }
 </style>

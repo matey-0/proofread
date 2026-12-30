@@ -20,6 +20,18 @@ use super::stream::{ChatChunk, Cleanup, SseParser, clean_output, parse_chat_chun
 pub const MODELS_PATH: &str = "/v1/models";
 pub const CHAT_PATH: &str = "/v1/chat/completions";
 pub const SYSTEMONE_PATH: &str = "/v1/systemone";
+pub const MIN_MAX_TOKENS: u64 = 1_024;
+pub const MAX_MAX_TOKENS: u64 = 16_384;
+pub const JSON_ANALYSIS_MAX_TOKENS: u64 = 4_096;
+
+/// Compute generous `max_tokens` headroom for a rewrite chunk so low server
+/// defaults never truncate valid replies while runaway loops stay bounded.
+pub fn recommended_max_tokens(text: &str) -> u64 {
+    let words = text.split_whitespace().count() as u64;
+    let by_words = words.saturating_mul(4).saturating_add(512);
+    let by_chars = (text.chars().count() as u64 / 2).saturating_add(512);
+    by_words.max(by_chars).clamp(MIN_MAX_TOKENS, MAX_MAX_TOKENS)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmError {
@@ -519,6 +531,11 @@ where
     F: FnMut(&str),
 {
     let client = build_client(timeout)?;
+    let max_tokens = if response_format.is_some() {
+        JSON_ANALYSIS_MAX_TOKENS
+    } else {
+        recommended_max_tokens(user_message)
+    };
     let mut body = json!({
         "model": model,
         "messages": [
@@ -528,6 +545,7 @@ where
         "temperature": temperature,
         "stream": true,
         "reasoning_effort": "none",
+        "max_tokens": max_tokens,
     });
     if let Some(format) = response_format {
         body["response_format"] = format.clone();

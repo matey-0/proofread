@@ -7,16 +7,32 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::analysis::repetition::RepetitionReviewItem;
+use crate::analysis::stats::sentence_spans;
 use crate::analysis::voice::VoiceStats;
-use crate::diff::Correction;
+use crate::diff::{Correction, group_corrections_by_sentence};
 use crate::lint::{Category, Diagnostic};
+use crate::offsets::utf16_to_byte;
 
-/// Fixed Light proofreading instruction. The app always proofreads UK English
-/// with these light-touch rules.
-const CORRECTION_INSTRUCTION: &str = "Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text; only correct errors.";
+/// Fixed copy-editing principles adopted from Stage 3 (variant d): fix errors
+/// and repair awkward writing without changing the author's voice.
+pub const EDITING_PRINCIPLES: [&str; 8] = [
+    "Fix errors of spelling, grammar and punctuation.",
+    "Fix words that don't mean what the author evidently intends, and non-standard word forms.",
+    "Use idiomatic prepositions and word combinations.",
+    "Repair sentences that make the reader stumble: broken constructions, non-parallel lists, unclear pronouns, agreement and tense slips, misplaced phrases, tangled clause order.",
+    "Remove words that only repeat what is already said.",
+    "Keep the argument, opinions, tone, register, humour, profanity, deliberate repetition, fragments used for effect, lists without a final conjunction, quotations, titles, names and paragraph breaks.",
+    "Don't swap a sound word for a synonym, add a cliché or smooth away a distinctive phrase. Every change must solve a problem. If the meaning is unclear, leave it.",
+    "UK English. Leave text inside quotations and titles as written.",
+];
 
-/// Temperature used for proofreading requests.
-pub const PROOFREAD_TEMPERATURE: f64 = 0.1;
+/// Standalone reminder that preserves asyndetic lists (which Stage 3 showed is
+/// ignored if buried only inside a long list of rules).
+const ASYNDETIC_LIST_RULE: &str = "Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\".";
+
+/// Temperature used for proofreading requests (0.0 eliminated run-to-run
+/// instability in Stage 3).
+pub const PROOFREAD_TEMPERATURE: f64 = 0.0;
 
 fn utf16_slice(text: &str, start: usize, end: usize) -> String {
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -78,15 +94,50 @@ fn has_substantive_overlap(diagnostic: &Diagnostic, diagnostics: &[Diagnostic]) 
         })
 }
 
-/// Build the system prompt, optionally grounding it with the diagnostics found
-/// by the rule-based checkers.
+/// Diagnostics allowed to participate in Stage B rewrite grounding.
+///
+/// Style-only diagnostics (such as Vale `WeaselWords`, `WordyPhrases`,
+/// `FillerPhrases` and Harper `Style`/`Enhancement`/`Readability`) stay as UI
+/// underlines only so they never steer the rewrite into voice or meaning
+/// changes.
+pub fn grounding_diagnostics(diagnostics: &[Diagnostic]) -> Vec<&Diagnostic> {
+    diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.category != Category::Style)
+        .collect()
+}
+
+/// Stable text signature of the grounding lines for a chunk, used as part of
+/// the in-memory chunk cache key.
+pub fn grounding_signature(
+    ground_with_linters: bool,
+    text: &str,
+    diagnostics: &[Diagnostic],
+) -> String {
+    if !ground_with_linters {
+        return String::new();
+    }
+    let filtered = grounding_diagnostics(diagnostics);
+    if filtered.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for diagnostic in filtered {
+        out.push_str(&format_diagnostic(diagnostic, text, diagnostics));
+        out.push('\n');
+    }
+    out
+}
+
+/// Build the system prompt for a single whole-text request, optionally
+/// grounding it with non-style diagnostics from Stage A.
 pub fn build_system_prompt(
     context: &str,
     ground_with_linters: bool,
     text: &str,
     diagnostics: &[Diagnostic],
 ) -> String {
-    build_system_prompt_inner(context, ground_with_linters, text, diagnostics, false)
+    build_system_prompt_inner(context, ground_with_linters, text, diagnostics, false, false)
 }
 
 /// Stricter variant used for the single retry when a model wrapped its answer
@@ -97,7 +148,44 @@ pub fn build_retry_system_prompt(
     text: &str,
     diagnostics: &[Diagnostic],
 ) -> String {
-    build_system_prompt_inner(context, ground_with_linters, text, diagnostics, true)
+    build_system_prompt_inner(context, ground_with_linters, text, diagnostics, true, false)
+}
+
+/// Build the system prompt for a chunked request (with optional read-only
+/// `<before>`/`<after>` neighbouring context).
+pub fn build_chunk_system_prompt(
+    context: &str,
+    ground_with_linters: bool,
+    text: &str,
+    diagnostics: &[Diagnostic],
+    has_neighbours: bool,
+) -> String {
+    build_system_prompt_inner(
+        context,
+        ground_with_linters,
+        text,
+        diagnostics,
+        false,
+        has_neighbours,
+    )
+}
+
+/// Stricter retry variant for a chunked request.
+pub fn build_chunk_retry_system_prompt(
+    context: &str,
+    ground_with_linters: bool,
+    text: &str,
+    diagnostics: &[Diagnostic],
+    has_neighbours: bool,
+) -> String {
+    build_system_prompt_inner(
+        context,
+        ground_with_linters,
+        text,
+        diagnostics,
+        true,
+        has_neighbours,
+    )
 }
 
 fn build_system_prompt_inner(
@@ -106,16 +194,29 @@ fn build_system_prompt_inner(
     text: &str,
     diagnostics: &[Diagnostic],
     strict: bool,
+    has_neighbours: bool,
 ) -> String {
     let mut prompt = String::new();
-    prompt.push_str("You are a meticulous proofreader and editor. Language/dialect: English (UK).\n");
-    prompt.push_str("Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.\n");
+    prompt
+        .push_str("You are a meticulous proofreader and editor. Language/dialect: English (UK).\n");
+    if has_neighbours {
+        prompt.push_str("Return ONLY the corrected editable text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.\n");
+    } else {
+        prompt.push_str("Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.\n");
+    }
     if strict {
         prompt.push_str("Strict reminder: your previous reply included extra text or a code fence. Reply with the corrected text and nothing else.\n");
     }
-    prompt.push_str("Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.\n\n");
-
-    prompt.push_str(CORRECTION_INSTRUCTION);
+    prompt.push_str("Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.\n");
+    if has_neighbours {
+        prompt.push_str("You are editing one part of a longer text. In the user message, <text> contains the editable section; <before> and <after>, when present, are neighbouring paragraphs supplied only as read-only context. Use them to understand the passage, but do not edit, quote or repeat them in your reply. Return only the corrected contents of <text>.\n");
+    }
+    prompt.push_str("\nEditing principles:\n");
+    for (index, principle) in EDITING_PRINCIPLES.iter().enumerate() {
+        prompt.push_str(&format!("{}. {principle}\n", index + 1));
+    }
+    prompt.push('\n');
+    prompt.push_str(ASYNDETIC_LIST_RULE);
     prompt.push('\n');
 
     let context = context.trim();
@@ -125,9 +226,14 @@ fn build_system_prompt_inner(
         prompt.push('\n');
     }
 
-    if ground_with_linters && !diagnostics.is_empty() {
+    let grounding = if ground_with_linters {
+        grounding_diagnostics(diagnostics)
+    } else {
+        Vec::new()
+    };
+    if !grounding.is_empty() {
         prompt.push_str("\nA rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. A capitalisation hint on an unrecognised word is not a fix: infer the intended word from the sentence rather than just capitalising it. The user rules take priority:\n");
-        for diagnostic in diagnostics {
+        for diagnostic in grounding {
             prompt.push_str(&format_diagnostic(diagnostic, text, diagnostics));
             prompt.push('\n');
         }
@@ -139,6 +245,30 @@ fn build_system_prompt_inner(
 /// Build the user message: the raw text wrapped in a `<text>` element.
 pub fn build_user_message(text: &str) -> String {
     format!("<text>\n{text}\n</text>")
+}
+
+/// Build the user message for a chunk, wrapping optional capped neighbouring
+/// paragraphs in `<before>` and `<after>` read-only context blocks.
+pub fn build_chunk_user_message(
+    text: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> String {
+    let mut message = String::new();
+    if let Some(before) = before.filter(|s| !s.trim().is_empty()) {
+        message.push_str("<before>\n");
+        message.push_str(before);
+        message.push_str("\n</before>\n");
+    }
+    message.push_str("<text>\n");
+    message.push_str(text);
+    message.push_str("\n</text>");
+    if let Some(after) = after.filter(|s| !s.trim().is_empty()) {
+        message.push_str("\n<after>\n");
+        message.push_str(after);
+        message.push_str("\n</after>");
+    }
+    message
 }
 
 /// System prompt for the on-demand Statistics tab readability assessment.
@@ -298,6 +428,73 @@ pub fn build_explanation_user_message(corrections: &[Correction]) -> String {
             correction.id,
             category_label(correction.category)
         ));
+    }
+    prompt
+}
+
+/// Sentence-aware user message for the Stage D explanation pass: groups hunks
+/// by their aligned sentence group and supplies each sentence's before/after
+/// text so the model understands why each edit was made.
+pub fn build_explanation_user_message_with_context(
+    original: &str,
+    corrections: &[Correction],
+) -> String {
+    if original.trim().is_empty() || corrections.is_empty() {
+        return build_explanation_user_message(corrections);
+    }
+    let groups = group_corrections_by_sentence(original, corrections);
+    if groups.is_empty() {
+        return build_explanation_user_message(corrections);
+    }
+    let _ = sentence_spans;
+    let by_id: std::collections::HashMap<&str, &Correction> = corrections
+        .iter()
+        .map(|correction| (correction.id.as_str(), correction))
+        .collect();
+    let mut prompt = String::from("Changed sentences and hunks to explain:\n");
+    for group in &groups {
+        let group_start = utf16_to_byte(original, group.orig_start);
+        let group_end = utf16_to_byte(original, group.orig_end);
+        let mut changed = String::new();
+        let mut cursor = group_start;
+        for id in &group.correction_ids {
+            let Some(correction) = by_id.get(id.as_str()) else {
+                continue;
+            };
+            let start = utf16_to_byte(original, correction.orig_start);
+            let end = utf16_to_byte(original, correction.orig_end);
+            if start < cursor || end < start || end > group_end {
+                continue;
+            }
+            changed.push_str(&original[cursor..start]);
+            changed.push_str(&correction.replacement);
+            cursor = end;
+        }
+        if cursor <= group_end {
+            changed.push_str(&original[cursor..group_end]);
+        }
+        let before_json =
+            serde_json::to_string(&group.orig).unwrap_or_else(|_| format!("{:?}", group.orig));
+        let after_json =
+            serde_json::to_string(&changed).unwrap_or_else(|_| format!("{changed:?}"));
+        prompt.push_str(&format!(
+            "\nSentence ({}):\n  before: {before_json}\n  after: {after_json}\n",
+            group.id
+        ));
+        for id in &group.correction_ids {
+            let Some(correction) = by_id.get(id.as_str()) else {
+                continue;
+            };
+            let orig = serde_json::to_string(&correction.orig)
+                .unwrap_or_else(|_| format!("{:?}", correction.orig));
+            let replacement = serde_json::to_string(&correction.replacement)
+                .unwrap_or_else(|_| format!("{:?}", correction.replacement));
+            prompt.push_str(&format!(
+                "  - hunkId: {} | category: {} | {orig} -> {replacement}\n",
+                correction.id,
+                category_label(correction.category)
+            ));
+        }
     }
     prompt
 }
@@ -463,7 +660,17 @@ You are a meticulous proofreader and editor. Language/dialect: English (UK).
 Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
-Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text; only correct errors.
+Editing principles:
+1. Fix errors of spelling, grammar and punctuation.
+2. Fix words that don't mean what the author evidently intends, and non-standard word forms.
+3. Use idiomatic prepositions and word combinations.
+4. Repair sentences that make the reader stumble: broken constructions, non-parallel lists, unclear pronouns, agreement and tense slips, misplaced phrases, tangled clause order.
+5. Remove words that only repeat what is already said.
+6. Keep the argument, opinions, tone, register, humour, profanity, deliberate repetition, fragments used for effect, lists without a final conjunction, quotations, titles, names and paragraph breaks.
+7. Don't swap a sound word for a synonym, add a cliché or smooth away a distinctive phrase. Every change must solve a problem. If the meaning is unclear, leave it.
+8. UK English. Leave text inside quotations and titles as written.
+
+Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\".
 
 User rules (highest priority, follow exactly): Use Oxford commas
 
@@ -486,7 +693,17 @@ You are a meticulous proofreader and editor. Language/dialect: English (UK).
 Return ONLY the corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
-Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text; only correct errors.
+Editing principles:
+1. Fix errors of spelling, grammar and punctuation.
+2. Fix words that don't mean what the author evidently intends, and non-standard word forms.
+3. Use idiomatic prepositions and word combinations.
+4. Repair sentences that make the reader stumble: broken constructions, non-parallel lists, unclear pronouns, agreement and tense slips, misplaced phrases, tangled clause order.
+5. Remove words that only repeat what is already said.
+6. Keep the argument, opinions, tone, register, humour, profanity, deliberate repetition, fragments used for effect, lists without a final conjunction, quotations, titles, names and paragraph breaks.
+7. Don't swap a sound word for a synonym, add a cliché or smooth away a distinctive phrase. Every change must solve a problem. If the meaning is unclear, leave it.
+8. UK English. Leave text inside quotations and titles as written.
+
+Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\".
 
 User rules (highest priority, follow exactly): Use Oxford commas
 ";
@@ -502,31 +719,76 @@ Return ONLY the corrected text. No preamble, no explanations, no markdown fences
 Strict reminder: your previous reply included extra text or a code fence. Reply with the corrected text and nothing else.
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
-Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas. Do not add, remove or replace words except to fix a clear error. Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions. If the text is already correct, return it unchanged. Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\". Do not simplify the text; only correct errors.
+Editing principles:
+1. Fix errors of spelling, grammar and punctuation.
+2. Fix words that don't mean what the author evidently intends, and non-standard word forms.
+3. Use idiomatic prepositions and word combinations.
+4. Repair sentences that make the reader stumble: broken constructions, non-parallel lists, unclear pronouns, agreement and tense slips, misplaced phrases, tangled clause order.
+5. Remove words that only repeat what is already said.
+6. Keep the argument, opinions, tone, register, humour, profanity, deliberate repetition, fragments used for effect, lists without a final conjunction, quotations, titles, names and paragraph breaks.
+7. Don't swap a sound word for a synonym, add a cliché or smooth away a distinctive phrase. Every change must solve a problem. If the meaning is unclear, leave it.
+8. UK English. Leave text inside quotations and titles as written.
+
+Lists without a final conjunction are intentional. The Oxford comma rule applies only to lists that already have \"and\" or \"or\".
 ";
         assert_eq!(prompt, expected);
     }
 
     #[test]
-    fn light_rules_fix_clear_errors_and_forbid_unnecessary_word_changes() {
+    fn editing_principles_preserve_voice_and_exclude_sample_text() {
         let prompt = build_system_prompt("", false, "Text.", &[]);
-        assert!(prompt.contains(
-            "Fix every clear error: typos, mistyped words (including ones that happen to form another word or acronym), capitalisation, run-on sentences, missing full stops and required commas."
-        ));
-        assert!(prompt.contains(
-            "Do not add, remove or replace words except to fix a clear error."
-        ));
-        assert!(prompt.contains(
-            "Do not rephrase, reorder or change word choice otherwise, and do not \"complete\" intentional stylistic constructions."
-        ));
+        for principle in EDITING_PRINCIPLES {
+            assert!(prompt.contains(principle), "{prompt}");
+        }
         assert!(prompt.contains("Lists without a final conjunction are intentional."));
         assert!(
             prompt.contains("The Oxford comma rule applies only to lists that already have \"and\" or \"or\".")
         );
-        assert!(prompt.contains("Do not simplify the text; only correct errors."));
-        for sample_text in ["The Mill", "The Gadfly", "when I was little", "Spoon"] {
+        for sample_text in ["The Mill", "The Gadfly", "when I was little", "Spoon", "tiths", "layout"] {
             assert!(!prompt.contains(sample_text), "{prompt}");
         }
+    }
+
+    #[test]
+    fn grounding_excludes_style_rules_from_rewrite_prompt() {
+        let text = "This is very teh best.";
+        let style_diag = Diagnostic {
+            source: DiagnosticSource::Vale,
+            start: 8,
+            end: 12,
+            category: Category::Style,
+            message: "Consider removing 'very'.".to_owned(),
+            suggestions: Vec::new(),
+            severity: Severity::Suggestion,
+            rule: Some("LocalProof.WeaselWords".to_owned()),
+        };
+        let prompt = build_system_prompt("", true, text, &[style_diag.clone()]);
+        assert!(!prompt.contains("A rule-based checker found these issues."));
+        assert!(!prompt.contains("Consider removing"));
+
+        let spelling = Diagnostic {
+            start: 13,
+            end: 16,
+            ..sample_diagnostic()
+        };
+        let mixed = build_system_prompt("", true, text, &[style_diag, spelling]);
+        assert!(mixed.contains("- [Spelling] “teh”\n"), "{mixed}");
+        assert!(!mixed.contains("Consider removing"), "{mixed}");
+    }
+
+    #[test]
+    fn chunk_prompt_and_user_message_include_read_only_neighbours() {
+        let prompt = build_chunk_system_prompt("", false, "Body.", &[], true);
+        assert!(prompt.contains("Return ONLY the corrected editable text."));
+        assert!(prompt.contains("<before> and <after>, when present, are neighbouring paragraphs supplied only as read-only context."));
+        assert_eq!(
+            build_chunk_user_message("Body.", Some("Prev."), Some("Next.")),
+            "<before>\nPrev.\n</before>\n<text>\nBody.\n</text>\n<after>\nNext.\n</after>"
+        );
+        assert_eq!(
+            build_chunk_user_message("Body.", None, None),
+            "<text>\nBody.\n</text>"
+        );
     }
 
     #[test]
@@ -713,6 +975,7 @@ Fix every clear error: typos, mistyped words (including ones that happen to form
         let text = "This is teh best.";
         let mut settings = crate::settings::Settings::default();
         settings.enable_vale = false;
+        settings.ground_with_linters = true;
         settings.context = String::new();
 
         let harper_on = crate::lint::lint_text(&dir, text, &settings);
@@ -752,8 +1015,8 @@ Fix every clear error: typos, mistyped words (including ones that happen to form
     }
 
     #[test]
-    fn proofread_temperature_is_light() {
-        assert_eq!(PROOFREAD_TEMPERATURE, 0.1);
+    fn proofread_temperature_is_deterministic_zero() {
+        assert_eq!(PROOFREAD_TEMPERATURE, 0.0);
     }
 
     #[test]
@@ -887,6 +1150,24 @@ Hunks to explain:
             build_explanation_user_message(&[]),
             "Hunks to explain:\n(none)\n"
         );
+
+        let sentence_orig = "This is teh best.";
+        let sentence_corr = vec![Correction {
+            id: "hunk-1".to_owned(),
+            orig_start: 8,
+            orig_end: 11,
+            orig: "teh".to_owned(),
+            replacement: "the".to_owned(),
+            category: Category::Spelling,
+            severity: CorrectionSeverity::Medium,
+            explanation: None,
+            optional: false,
+            warnings: Vec::new(),
+        }];
+        let with_ctx = build_explanation_user_message_with_context(sentence_orig, &sentence_corr);
+        assert!(with_ctx.contains("before: \"This is teh best.\""), "{with_ctx}");
+        assert!(with_ctx.contains("after: \"This is the best.\""), "{with_ctx}");
+        assert!(with_ctx.contains("- hunkId: hunk-1 | category: Spelling | \"teh\" -> \"the\""), "{with_ctx}");
     }
 
     #[test]

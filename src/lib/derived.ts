@@ -15,9 +15,15 @@ import type {
   LocalAnalysis,
   ReadabilityAssessment,
   RepetitionResult,
+  SentenceGroup,
   Statistics,
   StyleAnalysis,
 } from "./types";
+
+export interface SelectionRange {
+  from: number;
+  to: number;
+}
 
 export type OutputStatus = "idle" | "streaming" | "done" | "error" | "cancelled";
 export type OutputView = "diff" | "clean";
@@ -26,7 +32,10 @@ export interface OutputState {
   status: OutputStatus;
   text: string;
   sourceText: string;
+  /** Non-null when this run proofread only a selected range of inputText. */
+  selectionRange: SelectionRange | null;
   corrections: Correction[];
+  groups: SentenceGroup[];
   addedWords: number;
   removedWords: number;
   correctionStates: Record<string, CorrectionState>;
@@ -52,7 +61,9 @@ export function emptyOutput(): OutputState {
     status: "idle",
     text: "",
     sourceText: "",
+    selectionRange: null,
     corrections: [],
+    groups: [],
     addedWords: 0,
     removedWords: 0,
     correctionStates: {},

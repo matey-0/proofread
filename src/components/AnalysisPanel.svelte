@@ -122,7 +122,7 @@
   }
 </script>
 
-{#if app.output.status === "done"}
+{#if app.output.status === "done" || (app.output.status === "streaming" && app.output.corrections.length > 0)}
   <section class="analysis-panel" aria-label="Analysis">
     <header class="panel-header">
       <div class="tab-scroll" bind:this={stripEl} role="tablist" aria-label="Analysis tabs">

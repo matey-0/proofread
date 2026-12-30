@@ -797,6 +797,7 @@ mod tests {
         ];
         let diff_result = DiffResult {
             corrections: corrections.clone(),
+            groups: Vec::new(),
             added_words: 3,
             removed_words: 6,
         };
@@ -862,6 +863,7 @@ mod tests {
         ];
         let diff_result = DiffResult {
             corrections,
+            groups: Vec::new(),
             added_words: 0,
             removed_words: 4,
         };
