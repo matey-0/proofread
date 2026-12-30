@@ -1,6 +1,6 @@
 [package]
 name = "proofread"
-version = "0.2.4"
+version = "0.3.0"
 description = "Local-first desktop proofreader"
 authors = ["Mateo Grgic"]
 edition = "2024"
