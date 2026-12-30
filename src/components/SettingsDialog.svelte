@@ -39,8 +39,11 @@
   );
   let decision = $state<DecisionModelConfig>(
     initial
-      ? { ...initial.decisionModel }
-      : { enabled: false, provider: "", model: "" },
+      ? {
+          ...initial.decisionModel,
+          fallbackToMainModel: Boolean(initial.decisionModel.fallbackToMainModel),
+        }
+      : { enabled: false, provider: "", model: "", fallbackToMainModel: false },
   );
   let theme = $state<Theme>(initial?.theme ?? "system");
   const themeOptions: { value: Theme; label: string }[] = [
@@ -405,6 +408,7 @@
         enabled: decision.enabled,
         provider: decision.provider,
         model: decision.model.trim(),
+        fallbackToMainModel: Boolean(decision.fallbackToMainModel),
       },
       theme,
       valePath,
@@ -412,7 +416,7 @@
       context: initial?.context ?? "Use Oxford commas",
       enableHarper: initial?.enableHarper ?? true,
       enableVale: initial?.enableVale ?? true,
-      groundWithLinters: initial?.groundWithLinters ?? true,
+      groundWithLinters: initial?.groundWithLinters ?? false,
     };
 
     saving = true;
@@ -621,10 +625,10 @@
               invalidateTest();
             }}
           />
-          <span>Ask a decision model whether LLM changes are needed</span>
+          <span>Check whether revised sentences change your meaning</span>
         </label>
         <p class="section-note">
-          Runs after proofreading on every eligible change; changes it questions start rejected. Never checks capitalisation, punctuation, whitespace or typography, Harper spelling/grammar fixes, or small single-word typo fixes.
+          Runs after proofreading on each changed sentence group; edits flagged as changing your meaning start rejected. Skips capitalisation, punctuation, whitespace or typography, Harper spelling/grammar fixes, small typo fixes, and edits already caught by guards.
         </p>
         <div class="model-row decision-row">
           <span class="model-label">Decision</span>
@@ -762,9 +766,9 @@
             </div>
           </label>
           {#if decision.enabled}
-            {#if !decision.model.trim()}
+            {#if !decision.model.trim() && !decision.fallbackToMainModel}
               <p class="field-note">
-                Enter a model name to run the check. Some servers don't list decision models, so you can type one.
+                Enter a model name to run the check, or enable the proofreading-model fallback below.
               </p>
             {/if}
             {#if testRunning}
@@ -798,8 +802,21 @@
           {/if}
         </div>
         <p class="section-note">
-          Uses the selected provider's /v1/systemone decision endpoint.
+          Uses the selected provider's /v1/systemone decision endpoint (batched per sentence group, with single-item fallback).
         </p>
+        <label class="toggle-row {!decision.enabled ? 'disabled' : ''}">
+          <input
+            type="checkbox"
+            checked={Boolean(decision.fallbackToMainModel)}
+            disabled={!decision.enabled}
+            onchange={(event) => {
+              decision.fallbackToMainModel = (
+                event.currentTarget as HTMLInputElement
+              ).checked;
+            }}
+          />
+          <span>Fall back to proofreading model for large rewrites when no System One server is set</span>
+        </label>
       </section>
 
       <section class="section">
@@ -924,6 +941,11 @@
     font-size: 13px;
     color: var(--text);
     cursor: pointer;
+  }
+
+  .toggle-row.disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .toggle-row input {

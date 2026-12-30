@@ -50,6 +50,9 @@ const corrections: Correction[] = [
     severity: "medium",
     explanation: null,
     optional: false,
+    protected: false,
+    protectedReason: null,
+    guardRejected: false,
     warnings: [],
   },
   {
@@ -62,6 +65,9 @@ const corrections: Correction[] = [
     severity: "low",
     explanation: null,
     optional: false,
+    protected: false,
+    protectedReason: null,
+    guardRejected: false,
     warnings: [],
   },
 ];

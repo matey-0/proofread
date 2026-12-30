@@ -622,10 +622,20 @@
                     {card.ids.length} edits
                   </span>
                 {/if}
+                {#if card.data.protected}
+                  <span
+                    class="pill protected-pill"
+                    title={card.data.protectedReasons.join("; ") || "Protected span"}
+                  >
+                    Protected
+                  </span>
+                {/if}
                 {#if card.data.optional}
                   <span class="pill optional-pill">Optional</span>
                 {/if}
-                {#if card.data.warnings.length > 0}
+                {#if card.data.guardRejected}
+                  <span class="pill guard-pill">Guard</span>
+                {:else if card.data.warnings.length > 0}
                   <span class="pill warning-pill">Verify</span>
                 {/if}
                 {#if card.label}
@@ -656,10 +666,13 @@
                 <span class="reason">{card.reasons[0]}</span>
               {/if}
               {#if !card.expanded}
-                {#each card.data.warnings as warning, index (index)}
-                  <span class="warning" role="status"
-                    >New lint issue: {warning}</span
+                {#each card.data.protectedReasons as reason, index (index)}
+                  <span class="protected-note" role="status"
+                    >Protected: {reason}</span
                   >
+                {/each}
+                {#each card.data.warnings as warning, index (index)}
+                  <span class="warning" role="status">{warning}</span>
                 {/each}
               {/if}
             </button>
@@ -778,8 +791,21 @@
                         <span class="pill category cat-{item.hunk.category}">
                           {CATEGORY_LABELS[item.hunk.category]}
                         </span>
+                        {#if item.hunk.protected}
+                          <span
+                            class="pill protected-pill"
+                            title={item.hunk.protectedReason ?? "Protected span"}
+                          >
+                            Protected
+                          </span>
+                        {/if}
                         {#if item.hunk.optional}
                           <span class="pill optional-pill">Optional</span>
+                        {/if}
+                        {#if item.hunk.guardRejected}
+                          <span class="pill guard-pill">Guard</span>
+                        {:else if item.hunk.warnings.length > 0}
+                          <span class="pill warning-pill">Verify</span>
                         {/if}
                         {#if item.state !== "pending"}
                           <span class="state-label">
@@ -809,10 +835,13 @@
                       {#if item.reason}
                         <span class="reason">{item.reason}</span>
                       {/if}
-                      {#each item.hunk.warnings as warning, index (index)}
-                        <span class="warning" role="status"
-                          >New lint issue: {warning}</span
+                      {#if item.hunk.protected && item.hunk.protectedReason}
+                        <span class="protected-note" role="status"
+                          >Protected: {item.hunk.protectedReason}</span
                         >
+                      {/if}
+                      {#each item.hunk.warnings as warning, index (index)}
+                        <span class="warning" role="status">{warning}</span>
                       {/each}
                     </button>
 
@@ -1306,6 +1335,14 @@
     color: var(--accent);
   }
 
+  .pill.protected-pill {
+    color: var(--lint-punctuation);
+  }
+
+  .pill.guard-pill {
+    color: var(--diff-del);
+  }
+
   .pill.warning-pill {
     color: var(--lint-grammar);
   }
@@ -1346,6 +1383,14 @@
 
   .card.rejected .after-row .sentence-body {
     color: var(--text-muted);
+  }
+
+  .protected-note {
+    display: block;
+    margin-top: 2px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--lint-punctuation);
   }
 
   .warning {

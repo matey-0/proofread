@@ -1,9 +1,18 @@
 //! Optional decision-model check for LLM corrections.
 //!
-//! After the diff is shown, all eligible corrections are sent to the shared
-//! System One decision endpoint with the Light question. Changes in excluded
-//! categories, case, punctuation, whitespace or typography-only edits, Harper
-//! spelling/grammar fixes and small single-word typo fixes are never sent.
+//! After the diff is shown, eligible changed sentence groups are sent to the
+//! shared System One decision endpoint (batched per request where supported,
+//! with automatic single-item fallback) asking whether the revised sentence
+//! changes what the author means. Only confident yeses mark the sentence's
+//! eligible edits optional. Changes in excluded categories, case, punctuation,
+//! whitespace or typography-only edits, Harper spelling/grammar fixes, small
+//! single-word typo fixes, and edits already rejected by Stage 5 guards are
+//! never sent.
+//!
+//! When enabled with `fallback_to_main_model` and no System One endpoint is
+//! configured (or the server has no `/v1/systemone`), a lightweight JSON critic
+//! pass on the configured proofreading model checks only large sentence
+//! rewrites.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -13,8 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-use crate::analysis::stats::sentence_spans;
-use crate::diff::{self, Correction, DiffResult};
+use crate::diff::{self, Correction, DiffResult, SentenceGroup};
 use crate::lint::{Category, Diagnostic};
 use crate::offsets::utf16_to_byte;
 use crate::settings::Provider;
@@ -23,8 +31,21 @@ use super::client::{self, CancellationToken};
 use super::json;
 use super::prompts::{self, DecisionPromptItem};
 
-/// Mark a correction optional below this probability.
-pub const REJECT_BELOW_THRESHOLD: f64 = 0.35;
+/// Mark a sentence group's eligible corrections optional at or above this
+/// "changes author's meaning?" probability (confident yeses only).
+pub const MEANING_CHANGE_THRESHOLD: f64 = 0.70;
+
+/// Maximum number of changed sentence groups batched into one `/v1/systemone`
+/// request before falling back to single-item requests if unsupported.
+pub const DECISION_BATCH_SIZE: usize = 6;
+
+/// Minimum changed words in a sentence group for the lightweight main-model
+/// JSON critic fallback to inspect it.
+pub const LARGE_REWRITE_MIN_CHANGED_WORDS: usize = 3;
+
+/// Minimum fraction of original sentence words changed for the lightweight
+/// main-model JSON critic fallback to inspect it.
+pub const LARGE_REWRITE_MIN_RATIO: f64 = 0.25;
 
 /// Plain-language failure reasons, derived from HTTP status and error text
 /// rather than from the provider's name.
@@ -226,6 +247,7 @@ pub struct DecisionCheckOutcome {
 #[derive(Debug, Clone)]
 pub struct DecisionCheckFailure {
     pub checked: u32,
+    pub kind: Option<DecisionFailure>,
     pub explanation: String,
     pub message: String,
 }
@@ -254,47 +276,19 @@ struct DecisionCandidate {
     span_words: usize,
 }
 
-fn overlapping_sentence_range(
-    original: &str,
-    correction: &Correction,
-    sentences: &[Range<usize>],
-) -> Range<usize> {
-    if sentences.is_empty() {
-        return 0..original.len();
-    }
-    let start = utf16_to_byte(original, correction.orig_start);
-    let end = utf16_to_byte(original, correction.orig_end);
-    let mut first: Option<usize> = None;
-    let mut last: Option<usize> = None;
-    for span in sentences {
-        let overlaps = if start == end {
-            span.start <= start && start < span.end
-        } else {
-            span.start < end && start < span.end
-        };
-        if overlaps {
-            if first.is_none() {
-                first = Some(span.start);
-            }
-            last = Some(span.end);
-        }
-    }
-    if let (Some(start), Some(end)) = (first, last) {
-        return start..end;
-    }
-    if let Some(span) = sentences
-        .iter()
-        .find(|span| span.start <= start && start <= span.end)
-    {
-        return span.clone();
-    }
-    if let Some(span) = sentences.iter().rev().find(|span| span.end <= start) {
-        return span.clone();
-    }
-    sentences.first().cloned().unwrap_or(0..original.len())
+/// One changed sentence group selected for the Stage 5 meaning-change check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentenceDecisionCandidate {
+    pub group_id: String,
+    pub item: DecisionPromptItem,
+    pub eligible_correction_indices: Vec<usize>,
+    kind: ChangeKind,
+    pub span_words: usize,
+    pub sentence_words: usize,
+    order: usize,
 }
 
-fn rewrite_sentence(original: &str, range: &Range<usize>, corrections: &[Correction]) -> String {
+fn rewrite_span(original: &str, range: &Range<usize>, corrections: &[&Correction]) -> String {
     let mut output = String::new();
     let mut cursor = range.start;
     for correction in corrections {
@@ -344,6 +338,9 @@ fn candidate_for(
     correction: &Correction,
     diagnostics: &[Diagnostic],
 ) -> Option<DecisionCandidate> {
+    if correction.protected || correction.guard_rejected {
+        return None;
+    }
     if matches!(
         correction.category,
         Category::Capitalisation | Category::Punctuation
@@ -372,9 +369,8 @@ fn candidate_for(
     })
 }
 
-/// Indices into `corrections` selected for the decision check, in priority
-/// order: deletions, then insertions, then the longest changes. All eligible
-/// corrections are returned; the check is not capped.
+/// Indices into `corrections` eligible for the decision check, in priority
+/// order: deletions, then insertions, then the longest changes. Unlimited.
 pub fn select_decision_indices(
     corrections: &[Correction],
     diagnostics: &[Diagnostic],
@@ -397,54 +393,157 @@ pub fn select_decision_indices(
         .collect()
 }
 
-fn prompt_item_for(
+/// Select changed sentence groups that contain at least one eligible
+/// correction, in priority order: deletions, then insertions, then largest
+/// changed word spans; ties keep document order. Unlimited.
+pub fn select_decision_groups(
     original: &str,
-    sentences: &[Range<usize>],
-    corrections: &[Correction],
-    correction: &Correction,
-) -> DecisionPromptItem {
-    let range = overlapping_sentence_range(original, correction, sentences);
-    let original_sentence = original
-        .get(range.clone())
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    let changed_sentence = rewrite_sentence(original, &range, corrections)
-        .trim()
-        .to_owned();
-    DecisionPromptItem {
-        id: correction.id.clone(),
-        original_sentence,
-        changed_sentence,
+    diff_result: &DiffResult,
+    diagnostics: &[Diagnostic],
+) -> Vec<SentenceDecisionCandidate> {
+    if diff_result.corrections.is_empty() {
+        return Vec::new();
     }
+    let computed_groups: Vec<SentenceGroup>;
+    let groups: &[SentenceGroup] = if diff_result.groups.is_empty() {
+        computed_groups = diff::group_corrections_by_sentence(original, &diff_result.corrections);
+        &computed_groups
+    } else {
+        &diff_result.groups
+    };
+    let index_by_id: HashMap<&str, usize> = diff_result
+        .corrections
+        .iter()
+        .enumerate()
+        .map(|(index, c)| (c.id.as_str(), index))
+        .collect();
+
+    let mut selected = Vec::new();
+    for (order, group) in groups.iter().enumerate() {
+        let mut eligible_indices = Vec::new();
+        let mut group_corrections: Vec<&Correction> = Vec::new();
+        let mut best_kind: Option<ChangeKind> = None;
+        let mut span_words = 0usize;
+
+        for id in &group.correction_ids {
+            let Some(&index) = index_by_id.get(id.as_str()) else {
+                continue;
+            };
+            let correction = &diff_result.corrections[index];
+            group_corrections.push(correction);
+            if let Some(candidate) = candidate_for(index, correction, diagnostics) {
+                eligible_indices.push(index);
+                span_words += candidate.span_words;
+                best_kind = Some(match best_kind {
+                    Some(prev) if prev.priority() <= candidate.kind.priority() => prev,
+                    _ => candidate.kind,
+                });
+            }
+        }
+        let Some(kind) = best_kind else {
+            continue;
+        };
+
+        let start = utf16_to_byte(original, group.orig_start);
+        let end = utf16_to_byte(original, group.orig_end);
+        let range = start.min(original.len())..end.min(original.len());
+        let original_sentence = if group.orig.is_empty() {
+            original.get(range.clone()).unwrap_or_default().trim().to_owned()
+        } else {
+            group.orig.trim().to_owned()
+        };
+        let changed_sentence = rewrite_span(original, &range, &group_corrections)
+            .trim()
+            .to_owned();
+        if original_sentence.is_empty() && changed_sentence.is_empty() {
+            continue;
+        }
+        let sentence_words = diff::count_words(&original_sentence);
+        selected.push(SentenceDecisionCandidate {
+            group_id: group.id.clone(),
+            item: DecisionPromptItem {
+                id: group.id.clone(),
+                original_sentence,
+                changed_sentence,
+            },
+            eligible_correction_indices: eligible_indices,
+            kind,
+            span_words,
+            sentence_words,
+            order,
+        });
+    }
+
+    selected.sort_by(|a, b| {
+        a.kind
+            .priority()
+            .cmp(&b.kind.priority())
+            .then_with(|| b.span_words.cmp(&a.span_words))
+            .then_with(|| a.order.cmp(&b.order))
+    });
+    selected
 }
 
-/// Build the sentence-context items for the selected corrections, in priority
+/// Build the sentence-group items for the selected corrections, in priority
 /// order.
 pub fn build_decision_items(
     original: &str,
     corrections: &[Correction],
     diagnostics: &[Diagnostic],
 ) -> Vec<DecisionPromptItem> {
-    let sentences = sentence_spans(original);
-    select_decision_indices(corrections, diagnostics)
+    let diff_result = DiffResult {
+        corrections: corrections.to_vec(),
+        groups: diff::group_corrections_by_sentence(original, corrections),
+        added_words: 0,
+        removed_words: 0,
+    };
+    select_decision_groups(original, &diff_result, diagnostics)
         .into_iter()
-        .filter_map(|index| {
-            let correction = &corrections[index];
-            let item = prompt_item_for(original, &sentences, corrections, correction);
-            (!item.original_sentence.is_empty() || !item.changed_sentence.is_empty())
-                .then_some(item)
-        })
+        .map(|candidate| candidate.item)
         .collect()
 }
 
-/// Whether a decided probability should mark the correction optional and
-/// rejected.
-pub fn should_mark_optional(score: f64) -> bool {
-    score < REJECT_BELOW_THRESHOLD
+/// True when a sentence group is a large/substantive rewrite worth checking
+/// with the optional main-model JSON critic fallback.
+pub fn is_large_sentence_rewrite(candidate: &SentenceDecisionCandidate) -> bool {
+    if candidate.span_words >= LARGE_REWRITE_MIN_CHANGED_WORDS {
+        return true;
+    }
+    candidate.sentence_words > 0
+        && (candidate.span_words as f64 / candidate.sentence_words as f64)
+            >= LARGE_REWRITE_MIN_RATIO
 }
 
-/// Mark corrections whose score falls below the Light threshold as optional.
+/// Whether a "Does the revised sentence change what the author means?" score
+/// is a confident yes that should mark the sentence's eligible edits optional.
+pub fn should_mark_optional(score: f64) -> bool {
+    score >= MEANING_CHANGE_THRESHOLD
+}
+
+/// Mark eligible corrections in sentence groups flagged as meaning-changing as
+/// optional. Unchecked corrections in the same sentence stay untouched.
+pub fn apply_decision_group_flags(
+    corrections: &mut [Correction],
+    candidates: &[SentenceDecisionCandidate],
+    flagged_groups: &HashMap<String, bool>,
+) {
+    for candidate in candidates {
+        if flagged_groups
+            .get(&candidate.group_id)
+            .copied()
+            .unwrap_or(false)
+        {
+            for &index in &candidate.eligible_correction_indices {
+                if let Some(correction) = corrections.get_mut(index) {
+                    correction.optional = true;
+                }
+            }
+        }
+    }
+}
+
+/// Mark corrections whose direct score meets the meaning-change threshold as
+/// optional.
 pub fn apply_decision_answers(corrections: &mut [Correction], answers: &HashMap<String, f64>) {
     for correction in corrections {
         if answers
@@ -456,11 +555,40 @@ pub fn apply_decision_answers(corrections: &mut [Correction], answers: &HashMap<
     }
 }
 
-/// Ask the configured decision model about every selected correction and
-/// return an updated diff plus the number of changes checked. Failures return
-/// an error so the caller can leave the original corrections unchanged.
-/// `on_progress(completed, total)` is called at the start and after each
-/// individual check.
+/// True when a multi-item batch error looks like the server rejected batching
+/// or hit a prompt-length limit, so retrying items individually can succeed.
+fn should_fallback_to_single_item(kind: DecisionFailure) -> bool {
+    matches!(kind, DecisionFailure::ServerError)
+}
+
+async fn run_systemone_batch(
+    provider: &Provider,
+    model: &str,
+    items: &[DecisionPromptItem],
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<HashMap<String, f64>, (DecisionFailure, String)> {
+    let state = prompts::build_decision_state(items);
+    let questions = prompts::build_decision_questions(items);
+    let raw = client::decision(provider, model, &state, questions, timeout, cancel)
+        .await
+        .map_err(|error| (classify_decision_error(&error), decision_error_message(&error)))?;
+    let expected: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    json::parse_decision_answers(&raw, &expected).map_err(|message| {
+        (
+            classify_decision_failure(&message),
+            server_error_message(&message),
+        )
+    })
+}
+
+/// Ask the configured System One decision model about every eligible changed
+/// sentence group, batching up to [`DECISION_BATCH_SIZE`] groups per request
+/// and falling back cleanly to single-item requests if a server rejects
+/// multi-question batches. Failures return an error so the caller can leave
+/// the original corrections unchanged.
+/// `on_progress(completed, total)` is called at the start and after each batch
+/// or single-item check.
 #[allow(clippy::too_many_arguments)]
 pub async fn check_optional_corrections_detailed<F>(
     provider: &Provider,
@@ -475,65 +603,210 @@ pub async fn check_optional_corrections_detailed<F>(
 where
     F: FnMut(u32, u32) + Send,
 {
-    let selected = select_decision_indices(&diff_result.corrections, diagnostics);
-    if selected.is_empty() {
-        return Ok(DecisionCheckOutcome {
-            checked: 0,
-            updated: diff_result.clone(),
-        });
-    }
-    let sentences = sentence_spans(original);
-    let items: Vec<(usize, DecisionPromptItem)> = selected
-        .into_iter()
-        .filter_map(|index| {
-            let correction = &diff_result.corrections[index];
-            let item = prompt_item_for(original, &sentences, &diff_result.corrections, correction);
-            (!item.original_sentence.is_empty() || !item.changed_sentence.is_empty())
-                .then_some((index, item))
-        })
-        .collect();
-    if items.is_empty() {
+    let candidates = select_decision_groups(original, diff_result, diagnostics);
+    if candidates.is_empty() {
         return Ok(DecisionCheckOutcome {
             checked: 0,
             updated: diff_result.clone(),
         });
     }
 
-    let total = items.len() as u32;
+    let total = candidates.len() as u32;
     on_progress(0, total);
-    let mut answers = HashMap::with_capacity(items.len());
-    for (position, (_, item)) in items.iter().enumerate() {
-        let checked = position as u32;
+    let mut answers = HashMap::with_capacity(candidates.len());
+    let mut completed = 0u32;
+    let mut batching_supported = true;
+
+    for chunk in candidates.chunks(DECISION_BATCH_SIZE) {
         if cancel.is_cancelled() {
             return Err(DecisionCheckFailure {
-                checked,
+                checked: completed,
+                kind: None,
                 explanation: "Cancelled.".to_owned(),
                 message: String::new(),
             });
         }
-        let state = prompts::build_decision_state(std::slice::from_ref(item));
-        let questions = prompts::build_decision_questions(std::slice::from_ref(item));
-        let raw = client::decision(provider, model, &state, questions, timeout, cancel)
+
+        if batching_supported && chunk.len() > 1 {
+            let batch_items: Vec<DecisionPromptItem> =
+                chunk.iter().map(|candidate| candidate.item.clone()).collect();
+            match run_systemone_batch(provider, model, &batch_items, timeout, cancel).await {
+                Ok(parsed) => {
+                    answers.extend(parsed);
+                    completed += chunk.len() as u32;
+                    on_progress(completed, total);
+                    continue;
+                }
+                Err(_) if cancel.is_cancelled() => {
+                    return Err(DecisionCheckFailure {
+                        checked: completed,
+                        kind: None,
+                        explanation: "Cancelled.".to_owned(),
+                        message: String::new(),
+                    });
+                }
+                Err((kind, message)) => {
+                    if !should_fallback_to_single_item(kind) {
+                        return Err(DecisionCheckFailure {
+                            checked: completed,
+                            kind: Some(kind),
+                            explanation: kind.explanation().to_owned(),
+                            message,
+                        });
+                    }
+                    // Server rejected multi-item batch (e.g. max_length_exceeded
+                    // or single-question-only runner); fall back cleanly to one
+                    // sentence group per request for this and remaining chunks.
+                    batching_supported = false;
+                }
+            }
+        }
+
+        for candidate in chunk {
+            if cancel.is_cancelled() {
+                return Err(DecisionCheckFailure {
+                    checked: completed,
+                    kind: None,
+                    explanation: "Cancelled.".to_owned(),
+                    message: String::new(),
+                });
+            }
+            let parsed = run_systemone_batch(
+                provider,
+                model,
+                std::slice::from_ref(&candidate.item),
+                timeout,
+                cancel,
+            )
             .await
-            .map_err(|error| DecisionCheckFailure {
-                checked,
-                explanation: classify_decision_error(&error).explanation().to_owned(),
-                message: decision_error_message(&error),
+            .map_err(|(kind, message)| {
+                if cancel.is_cancelled() {
+                    DecisionCheckFailure {
+                        checked: completed,
+                        kind: None,
+                        explanation: "Cancelled.".to_owned(),
+                        message: String::new(),
+                    }
+                } else {
+                    DecisionCheckFailure {
+                        checked: completed,
+                        kind: Some(kind),
+                        explanation: kind.explanation().to_owned(),
+                        message,
+                    }
+                }
             })?;
-        let expected = [item.id.as_str()];
-        let parsed = json::parse_decision_answers(&raw, &expected).map_err(|message| {
-            DecisionCheckFailure {
-                checked,
-                explanation: classify_decision_failure(&message).explanation().to_owned(),
-                message: server_error_message(&message),
+            answers.extend(parsed);
+            completed += 1;
+            on_progress(completed, total);
+        }
+    }
+
+    let flagged: HashMap<String, bool> = answers
+        .into_iter()
+        .map(|(id, score)| (id, should_mark_optional(score)))
+        .collect();
+    let mut updated = diff_result.clone();
+    apply_decision_group_flags(&mut updated.corrections, &candidates, &flagged);
+    Ok(DecisionCheckOutcome {
+        checked: total,
+        updated,
+    })
+}
+
+/// Optional lightweight main-model JSON critic fallback for large sentence
+/// rewrites when no System One server is configured or available.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_large_rewrites_with_main_model<F>(
+    provider: &Provider,
+    model: &str,
+    original: &str,
+    diff_result: &DiffResult,
+    diagnostics: &[Diagnostic],
+    timeout: Duration,
+    cancel: &CancellationToken,
+    mut on_progress: F,
+) -> Result<DecisionCheckOutcome, DecisionCheckFailure>
+where
+    F: FnMut(u32, u32) + Send,
+{
+    let candidates: Vec<SentenceDecisionCandidate> =
+        select_decision_groups(original, diff_result, diagnostics)
+            .into_iter()
+            .filter(is_large_sentence_rewrite)
+            .collect();
+    if candidates.is_empty() {
+        return Ok(DecisionCheckOutcome {
+            checked: 0,
+            updated: diff_result.clone(),
+        });
+    }
+
+    let total = candidates.len() as u32;
+    on_progress(0, total);
+    let mut flagged: HashMap<String, bool> = HashMap::with_capacity(candidates.len());
+    let mut completed = 0u32;
+    let system_prompt = prompts::build_meaning_critic_system_prompt();
+    let schema = prompts::meaning_critic_response_schema();
+
+    for chunk in candidates.chunks(DECISION_BATCH_SIZE) {
+        if cancel.is_cancelled() {
+            return Err(DecisionCheckFailure {
+                checked: completed,
+                kind: None,
+                explanation: "Cancelled.".to_owned(),
+                message: String::new(),
+            });
+        }
+        let items: Vec<DecisionPromptItem> = chunk.iter().map(|c| c.item.clone()).collect();
+        let user_message = prompts::build_meaning_critic_user_message(&items);
+        let outcome = client::stream_json_chat(
+            provider,
+            model,
+            &system_prompt,
+            &user_message,
+            0.0,
+            timeout,
+            cancel,
+            "meaning_check",
+            &schema,
+            |_| {},
+        )
+        .await
+        .map_err(|error| {
+            if matches!(error, client::LlmError::Cancelled) || cancel.is_cancelled() {
+                DecisionCheckFailure {
+                    checked: completed,
+                    kind: None,
+                    explanation: "Cancelled.".to_owned(),
+                    message: String::new(),
+                }
+            } else {
+                let kind = classify_decision_error(&error);
+                DecisionCheckFailure {
+                    checked: completed,
+                    kind: Some(kind),
+                    explanation: kind.explanation().to_owned(),
+                    message: decision_error_message(&error),
+                }
             }
         })?;
-        answers.extend(parsed);
-        on_progress(checked + 1, total);
+        let expected: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        let parsed = json::parse_meaning_critic(&outcome.cleanup.text, &expected).map_err(
+            |message| DecisionCheckFailure {
+                checked: completed,
+                kind: Some(DecisionFailure::ServerError),
+                explanation: "Couldn't read the meaning check response.".to_owned(),
+                message,
+            },
+        )?;
+        flagged.extend(parsed);
+        completed += chunk.len() as u32;
+        on_progress(completed, total);
     }
 
     let mut updated = diff_result.clone();
-    apply_decision_answers(&mut updated.corrections, &answers);
+    apply_decision_group_flags(&mut updated.corrections, &candidates, &flagged);
     Ok(DecisionCheckOutcome {
         checked: total,
         updated,
@@ -621,6 +894,9 @@ mod tests {
             severity: CorrectionSeverity::Low,
             explanation: None,
             optional: false,
+            protected: false,
+            protected_reason: None,
+            guard_rejected: false,
             warnings: Vec::new(),
         }
     }
@@ -636,7 +912,7 @@ mod tests {
     }
 
     #[test]
-    fn decision_items_use_original_and_changed_sentence_context() {
+    fn decision_items_use_original_and_changed_sentence_group_context() {
         let original = "This is teh best. It is very good.";
         let corrected = "This is the best. It is good.";
         let diagnostics = vec![diagnostic(
@@ -645,22 +921,16 @@ mod tests {
             11,
             Category::Spelling,
         )];
-        let result =
-            diff::diff_corrections(original, corrected, &diagnostics);
-        let items = build_decision_items(
-            original,
-            &result.corrections,
-            &diagnostics,
-        );
+        let result = diff::diff_corrections(original, corrected, &diagnostics);
+        let items = build_decision_items(original, &result.corrections, &diagnostics);
         assert_eq!(items.len(), 1, "{items:?}");
-        assert_eq!(items[0].id, "hunk-2");
+        assert_eq!(items[0].id, "sent-2");
         assert_eq!(items[0].original_sentence, "It is very good.");
         assert_eq!(items[0].changed_sentence, "It is good.");
     }
 
     #[test]
     fn harper_spelling_and_grammar_are_never_eligible_but_vale_and_style_are() {
-        let original = "alpha omega gamma delta epsilon zeta eta theta";
         let corrections = vec![
             correction("harper-spelling", 0, 5, "alpha", "omega"),
             correction("harper-grammar", 6, 11, "omega", "alpha"),
@@ -675,11 +945,10 @@ mod tests {
             diagnostic(DiagnosticSource::Vale, 18, 25, Category::Spelling),
             diagnostic(DiagnosticSource::Vale, 26, 31, Category::Grammar),
         ];
-        let ids: Vec<String> =
-            build_decision_items(original, &corrections, &diagnostics)
-                .into_iter()
-                .map(|item| item.id)
-                .collect();
+        let ids: Vec<String> = select_decision_indices(&corrections, &diagnostics)
+            .into_iter()
+            .map(|index| corrections[index].id.clone())
+            .collect();
         assert!(!ids.contains(&"harper-spelling".to_owned()));
         assert!(!ids.contains(&"harper-grammar".to_owned()));
         assert!(ids.contains(&"harper-style".to_owned()));
@@ -689,6 +958,10 @@ mod tests {
 
     #[test]
     fn excluded_categories_whitespace_typography_and_typo_fixes_are_never_checked() {
+        let mut protected_corr = correction("protected", 13, 16, "cat", "feline");
+        protected_corr.protected = true;
+        let mut guard_corr = correction("guard", 13, 16, "cat", "feline");
+        guard_corr.guard_rejected = true;
         let corrections = vec![
             correction_with_category(
                 "capitalisation",
@@ -704,6 +977,8 @@ mod tests {
             correction("whitespace", 6, 8, "  ", " "),
             correction("typography", 6, 7, "\"", "“"),
             correction("typo", 9, 12, "teh", "the"),
+            protected_corr,
+            guard_corr,
             correction("word-change", 13, 16, "cat", "canine"),
             correction("phrase", 13, 16, "cat", "feline animal"),
         ];
@@ -765,30 +1040,30 @@ mod tests {
     }
 
     #[test]
-    fn threshold_marks_optional_only_below_light_threshold() {
+    fn threshold_marks_optional_only_for_confident_meaning_change_yeses() {
         let mut corrections = vec![
-            correction("below", 0, 1, "a b c", "d e f"),
-            correction("at-low", 0, 1, "a b c", "d e f"),
-            correction("at-high", 0, 1, "a b c", "d e f"),
-            correction("above", 0, 1, "a b c", "d e f"),
+            correction("low", 0, 1, "a b c", "d e f"),
+            correction("just-below", 0, 1, "a b c", "d e f"),
+            correction("at-threshold", 0, 1, "a b c", "d e f"),
+            correction("high", 0, 1, "a b c", "d e f"),
         ];
         let answers = HashMap::from([
-            ("below".to_owned(), 0.34),
-            ("at-low".to_owned(), 0.35),
-            ("at-high".to_owned(), 0.65),
-            ("above".to_owned(), 0.66),
+            ("low".to_owned(), 0.25),
+            ("just-below".to_owned(), 0.69),
+            ("at-threshold".to_owned(), 0.70),
+            ("high".to_owned(), 0.92),
         ]);
         apply_decision_answers(&mut corrections, &answers);
-        assert!(corrections[0].optional);
+        assert!(!corrections[0].optional);
         assert!(!corrections[1].optional);
-        assert!(!corrections[2].optional);
-        assert!(!corrections[3].optional);
-        assert!(should_mark_optional(0.349));
-        assert!(!should_mark_optional(0.35));
+        assert!(corrections[2].optional);
+        assert!(corrections[3].optional);
+        assert!(!should_mark_optional(0.699));
+        assert!(should_mark_optional(0.70));
     }
 
     #[test]
-    fn check_optional_corrections_posts_selected_changes_individually_and_reports_progress() {
+    fn check_optional_corrections_batches_sentence_groups_and_reports_progress() {
         let original = "Alpha beta gamma. Delta epsilon zeta.";
         let corrections = vec![
             correction("hunk-1", 0, 16, "Alpha beta gamma", ""),
@@ -796,8 +1071,8 @@ mod tests {
             correction_with_category("period", 36, 37, ".", "!", Category::Punctuation),
         ];
         let diff_result = DiffResult {
+            groups: diff::group_corrections_by_sentence(original, &corrections),
             corrections: corrections.clone(),
-            groups: Vec::new(),
             added_words: 3,
             removed_words: 6,
         };
@@ -810,21 +1085,22 @@ mod tests {
             let state: serde_json::Value =
                 serde_json::from_str(body["state"].as_str().unwrap()).unwrap();
             let changes = state["changes"].as_array().unwrap();
-            assert_eq!(changes.len(), 1);
-            let id = changes[0]["id"].as_str().unwrap().to_owned();
+            assert_eq!(changes.len(), 2);
             let questions = body["questions"].as_object().unwrap();
-            assert_eq!(questions.len(), 1);
-            assert_eq!(questions[&id]["type"], "noul");
-            assert_eq!(
-                questions[&id]["instructions"],
-                prompts::decision_instructions(&id)
-            );
-            let score = if id == "hunk-1" { 0.2 } else { 0.8 };
+            assert_eq!(questions.len(), 2);
+            for change in changes {
+                let id = change["id"].as_str().unwrap();
+                assert_eq!(questions[id]["type"], "noul");
+                assert_eq!(
+                    questions[id]["instructions"],
+                    prompts::decision_instructions(id)
+                );
+            }
+            // Confident yes (0.85) on sent-1 flags meaning change; low (0.20)
+            // on sent-2 keeps it pending.
             MockResponse::json(
                 200,
-                &format!(
-                    r#"{{"model":"d1","answers":{{"{id}":{{"type":"noul","noul":{score}}}}},"usage":{{}}}}"#
-                ),
+                r#"{"model":"d1","answers":{"sent-1":{"type":"noul","noul":0.85},"sent-2":{"type":"noul","noul":0.20}},"usage":{}}"#,
             )
         });
         let provider = Provider {
@@ -844,39 +1120,91 @@ mod tests {
             |completed, total| progress.push((completed, total)),
         ))
         .unwrap();
-        assert_eq!(progress, vec![(0, 2), (1, 2), (2, 2)]);
+        assert_eq!(progress, vec![(0, 2), (2, 2)]);
         assert_eq!(updated.corrections.len(), 3);
         assert!(updated.corrections[0].optional);
         assert!(!updated.corrections[1].optional);
         assert!(!updated.corrections[2].optional);
         assert_eq!(updated.added_words, diff_result.added_words);
         assert_eq!(updated.removed_words, diff_result.removed_words);
-        assert_eq!(server.requests().len(), 2);
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[test]
-    fn check_optional_corrections_can_be_cancelled_between_checks() {
-        let original = "Alpha beta. Gamma delta.";
+    fn check_optional_corrections_falls_back_to_single_item_when_batch_is_rejected() {
+        let original = "Alpha beta gamma. Delta epsilon zeta.";
         let corrections = vec![
-            correction("hunk-1", 0, 10, "Alpha beta", ""),
-            correction("hunk-2", 12, 23, "Gamma delta", ""),
+            correction("hunk-1", 0, 16, "Alpha beta gamma", ""),
+            correction("hunk-2", 18, 36, "Delta epsilon zeta", "One two three"),
         ];
         let diff_result = DiffResult {
+            groups: diff::group_corrections_by_sentence(original, &corrections),
             corrections,
-            groups: Vec::new(),
-            added_words: 0,
-            removed_words: 4,
+            added_words: 3,
+            removed_words: 6,
         };
         let server = MockServer::start(|request| {
             let body = request.json();
-            let state: serde_json::Value =
-                serde_json::from_str(body["state"].as_str().unwrap()).unwrap();
-            let id = state["changes"][0]["id"].as_str().unwrap();
+            let questions = body["questions"].as_object().unwrap();
+            if questions.len() > 1 {
+                return MockResponse::json(
+                    200,
+                    r#"{"type":"error","error":"max_length_exceeded","message":"Batch too large."}"#,
+                );
+            }
+            let id = questions.keys().next().unwrap();
+            let score = if id == "sent-1" { 0.85 } else { 0.15 };
             MockResponse::json(
                 200,
                 &format!(
-                    r#"{{"model":"d1","answers":{{"{id}":{{"type":"noul","noul":0.8}}}},"usage":{{}}}}"#
+                    r#"{{"model":"d1","answers":{{"{id}":{{"type":"noul","noul":{score}}}}}}}"#
                 ),
+            )
+        });
+        let provider = Provider {
+            id: "decision".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let mut progress = Vec::new();
+        let updated = tauri::async_runtime::block_on(check_optional_corrections(
+            &provider,
+            "d1",
+            original,
+            &diff_result,
+            &[],
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            |completed, total| progress.push((completed, total)),
+        ))
+        .unwrap();
+        assert_eq!(progress, vec![(0, 2), (1, 2), (2, 2)]);
+        assert!(updated.corrections[0].optional);
+        assert!(!updated.corrections[1].optional);
+        // 1 rejected batch + 2 single-item fallbacks.
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    #[test]
+    fn check_optional_corrections_can_be_cancelled_between_batches() {
+        // 7 changed sentences -> 2 batches (6 + 1) so cancelling after batch 1 stops before batch 2.
+        let sentences: Vec<String> = (1..=7).map(|i| format!("Alpha beta{i} gamma.")).collect();
+        let original = sentences.join(" ");
+        let corrected = (1..=7)
+            .map(|i| format!("One two{i} three."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let diff_result = diff::diff_corrections(&original, &corrected, &[]);
+        let server = MockServer::start(|request| {
+            let body = request.json();
+            let questions = body["questions"].as_object().unwrap();
+            let mut answers = serde_json::Map::new();
+            for id in questions.keys() {
+                answers.insert(id.clone(), json!({"type": "noul", "noul": 0.1}));
+            }
+            MockResponse::json(
+                200,
+                &json!({"model": "d1", "answers": answers}).to_string(),
             )
         });
         let provider = Provider {
@@ -890,21 +1218,80 @@ mod tests {
         let result = tauri::async_runtime::block_on(check_optional_corrections(
             &provider,
             "d1",
-            original,
+            &original,
             &diff_result,
             &[],
             Duration::from_secs(2),
             &cancel,
             |completed, total| {
                 progress.push((completed, total));
-                if completed == 1 {
+                if completed == DECISION_BATCH_SIZE as u32 {
                     cancel_after_first.cancel();
                 }
             },
         ));
         assert_eq!(result, Err("Cancelled.".to_owned()));
-        assert_eq!(progress, vec![(0, 2), (1, 2)]);
+        assert_eq!(progress, vec![(0, 7), (6, 7)]);
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn main_model_fallback_checks_only_large_rewrites_and_flags_confident_yeses() {
+        use crate::llm::mock_server::{sse_delta, sse_done};
+
+        // Sentence 1: tiny 1-word swap in a long sentence (not a large rewrite -> skipped).
+        // Sentence 2: 4-word rewrite (large rewrite -> checked by main-model critic).
+        let original = "The quiet little village rested gently below the misty green hills all winter long. The committee rejected the whole proposal outright.";
+        let corrected = "The calm little village rested gently below the misty green hills all winter long. The committee enthusiastically endorsed the plan.";
+        let diff_result = diff::diff_corrections(original, corrected, &[]);
+        assert_eq!(diff_result.groups.len(), 2);
+
+        let server = MockServer::start(|request| {
+            assert_eq!(request.path, "/v1/chat/completions");
+            let body = request.json();
+            assert_eq!(body["temperature"], 0.0);
+            let user = body["messages"][1]["content"].as_str().unwrap();
+            assert!(!user.contains("sent-1"), "small edit should be skipped: {user}");
+            assert!(user.contains("sent-2"), "large rewrite should be sent: {user}");
+            MockResponse::Sse {
+                chunks: vec![
+                    sse_delta(r#"{"items":[{"id":"sent-2","changesMeaning":true,"confidence":"high"}]}"#),
+                    sse_done(),
+                ],
+                delay_ms: 0,
+            }
+        });
+        let provider = Provider {
+            id: "main".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let outcome = tauri::async_runtime::block_on(check_large_rewrites_with_main_model(
+            &provider,
+            "qwen",
+            original,
+            &diff_result,
+            &[],
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            |_, _| {},
+        ))
+        .unwrap();
+        assert_eq!(outcome.checked, 1);
+        assert_eq!(server.requests().len(), 1);
+        // sent-1's edit stayed untouched; sent-2's edits were flagged optional.
+        let sent1_ids: std::collections::HashSet<&str> = diff_result.groups[0]
+            .correction_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for c in &outcome.updated.corrections {
+            if sent1_ids.contains(c.id.as_str()) {
+                assert!(!c.optional, "sent-1 should not be flagged: {c:?}");
+            } else {
+                assert!(c.optional, "sent-2 should be flagged optional: {c:?}");
+            }
+        }
     }
 
     #[test]
@@ -1223,7 +1610,7 @@ mod tests {
                 200,
                 r#"{
                     "model":"different-served-model",
-                    "answers":{"hunk-1":{"type":"noul","noul":0.2,"confidence":0.8}},
+                    "answers":{"sent-1":{"type":"noul","noul":0.85,"confidence":0.8}},
                     "usage":{"input_tokens":25,"output_tokens":0},
                     "other":{"type":"score","score":1.5,"legend":{"0":"low"}}
                 }"#,

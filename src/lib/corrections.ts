@@ -41,21 +41,26 @@ export function correctionState(
   return states[id] ?? "pending";
 }
 
-/** Initial card states: corrections flagged optional start rejected. */
+/** True when a correction starts rejected by default (decision check, protected span, or guard). */
+export function startsRejected(correction: Correction): boolean {
+  return correction.optional || correction.protected || correction.guardRejected;
+}
+
+/** Initial card states: optional, protected, and guard-rejected edits start rejected. */
 export function initialCorrectionStates(
   corrections: Correction[],
 ): Record<string, CorrectionState> {
   const states: Record<string, CorrectionState> = {};
   for (const correction of corrections) {
-    states[correction.id] = correction.optional ? "rejected" : "pending";
+    states[correction.id] = startsRejected(correction) ? "rejected" : "pending";
   }
   return states;
 }
 
 /**
  * Merge an optional-correction or progressive-chunk update. Existing user
- * choices are preserved; untouched pending cards flagged optional become
- * rejected.
+ * choices are preserved; newly added hunks respect `startsRejected`, and
+ * untouched pending cards newly flagged `optional` become rejected.
  */
 export function mergeDecisionStates(
   states: Record<string, CorrectionState>,
@@ -65,7 +70,7 @@ export function mergeDecisionStates(
   for (const correction of corrections) {
     const current = next[correction.id];
     if (current === undefined) {
-      next[correction.id] = correction.optional ? "rejected" : "pending";
+      next[correction.id] = startsRejected(correction) ? "rejected" : "pending";
     } else if (correction.optional && current === "pending") {
       next[correction.id] = "rejected";
     }
@@ -157,6 +162,9 @@ export interface SentenceCardData {
   primaryCategory: Category;
   severity: CorrectionSeverity;
   optional: boolean;
+  protected: boolean;
+  protectedReasons: string[];
+  guardRejected: boolean;
   warnings: string[];
   segments: SentenceSegment[];
   beforeText: string;
@@ -251,6 +259,9 @@ export function buildSentenceCards(
     const categorySet = new Set<Category>();
     let severity: CorrectionSeverity = "low";
     let optional = false;
+    let isProtected = false;
+    const protectedReasons: string[] = [];
+    let guardRejected = false;
     const warnings: string[] = [];
     for (const correction of groupCorrections) {
       categorySet.add(correction.category);
@@ -259,6 +270,18 @@ export function buildSentenceCards(
       }
       if (correction.optional) {
         optional = true;
+      }
+      if (correction.protected) {
+        isProtected = true;
+        if (
+          correction.protectedReason &&
+          !protectedReasons.includes(correction.protectedReason)
+        ) {
+          protectedReasons.push(correction.protectedReason);
+        }
+      }
+      if (correction.guardRejected) {
+        guardRejected = true;
       }
       for (const warning of correction.warnings) {
         if (!warnings.includes(warning)) {
@@ -277,6 +300,9 @@ export function buildSentenceCards(
       primaryCategory: categories[0] ?? "style",
       severity,
       optional,
+      protected: isProtected,
+      protectedReasons,
+      guardRejected,
       warnings,
       segments,
       beforeText,

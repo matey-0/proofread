@@ -16,6 +16,7 @@ function correction(
   orig: string,
   replacement: string,
   optional = false,
+  extras: Partial<Correction> = {},
 ): Correction {
   return {
     id,
@@ -27,7 +28,11 @@ function correction(
     severity: "low",
     explanation: null,
     optional,
+    protected: false,
+    protectedReason: null,
+    guardRejected: false,
     warnings: [],
+    ...extras,
   };
 }
 
@@ -134,4 +139,66 @@ test("applySelectionReplacement splices corrected selection back cleanly", () =>
     applySelectionReplacement(full, from, to, "😀 The middle."),
     "First para.\n\n😀 The middle.\n\nLast para.",
   );
+});
+
+test("protected and guard-rejected edits start rejected while informational warnings stay pending", () => {
+  const corrections = [
+    correction("prot", 0, 5, "color", "colour", false, {
+      protected: true,
+      protectedReason: "Inside a direct quotation",
+    }),
+    correction("guard", 6, 12, "simply", ", as", false, {
+      guardRejected: true,
+      warnings: ["Introduces a repeated word (“as, as”)."],
+    }),
+    correction("info", 13, 17, "very", "quite", false, {
+      guardRejected: false,
+      warnings: ["Consider removing 'quite'."],
+    }),
+  ];
+
+  const states = initialCorrectionStates(corrections);
+  assert.deepEqual(states, {
+    prot: "rejected",
+    guard: "rejected",
+    info: "pending",
+  });
+
+  // If the user manually undoes a protected or guard-rejected card back to
+  // pending, a late decision update must not re-reject it unless optional.
+  const afterUndo: Record<string, CorrectionState> = {
+    ...states,
+    prot: "pending",
+    guard: "pending",
+  };
+  const merged = mergeDecisionStates(afterUndo, [
+    corrections[0],
+    corrections[1],
+    { ...corrections[2], optional: true },
+  ]);
+  assert.deepEqual(merged, {
+    prot: "pending",
+    guard: "pending",
+    info: "rejected",
+  });
+
+  const cards = buildSentenceCards(
+    "color simply very",
+    corrections,
+    [
+      {
+        id: "sent-1",
+        origStart: 0,
+        origEnd: 17,
+        orig: "color simply very",
+        correctionIds: ["prot", "guard", "info"],
+      },
+    ],
+    states,
+  );
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].protected, true);
+  assert.deepEqual(cards[0].protectedReasons, ["Inside a direct quotation"]);
+  assert.equal(cards[0].guardRejected, true);
+  assert.equal(cards[0].warnings.length, 2);
 });

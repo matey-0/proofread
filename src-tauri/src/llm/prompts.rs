@@ -515,11 +515,12 @@ pub fn build_probe_questions() -> Value {
     })
 }
 
-/// Decision question for the fixed Light proofreading rules.
-pub const DECISION_QUESTION: &str = "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.";
+/// Decision question for Stage 5 copy-editing: flag only edits that
+/// change what the author means.
+pub const DECISION_QUESTION: &str = "Does the revised sentence change what the author means?";
 
-/// One correction's original and changed sentence context for the optional
-/// decision check.
+/// One sentence group's original and revised text for the optional
+/// meaning-change check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionPromptItem {
@@ -528,7 +529,8 @@ pub struct DecisionPromptItem {
     pub changed_sentence: String,
 }
 
-/// JSON state sent to the System One decision endpoint for a batch of changes.
+/// JSON state sent to the System One decision endpoint for a batch of changed
+/// sentence groups.
 pub fn build_decision_state(items: &[DecisionPromptItem]) -> String {
     #[derive(Serialize)]
     struct DecisionState<'a> {
@@ -558,6 +560,61 @@ pub fn build_decision_questions(items: &[DecisionPromptItem]) -> Value {
         );
     }
     Value::Object(questions)
+}
+
+/// System prompt for the optional lightweight main-model JSON critic fallback
+/// used on large sentence rewrites when no System One server is configured.
+pub const MEANING_CRITIC_SYSTEM_PROMPT: &str = "\
+You are a careful copy-editing reviewer checking whether revised sentences alter the author's meaning.
+You receive JSON listing changed sentence groups, each with an id, originalSentence and changedSentence.
+For each item, answer: Does the revised sentence change what the author means?
+Ignore pure fixes of spelling, grammar, punctuation or awkward phrasing that preserve the author's claim, stance and tone.
+Set changesMeaning to true only when the revision alters a factual detail, claim, negation, emphasis or intended meaning.
+Set confidence to high only when you are clearly confident of a meaning change; otherwise use medium or low.
+Return ONLY a JSON object with this exact shape:
+{\"items\":[{\"id\":\"string\",\"changesMeaning\":false,\"confidence\":\"low|medium|high\"}]}
+Include exactly one entry for every id supplied by the user, using the exact id strings.
+Do not rewrite the text. Do not add markdown fences or commentary.";
+
+pub fn build_meaning_critic_system_prompt() -> String {
+    MEANING_CRITIC_SYSTEM_PROMPT.to_owned()
+}
+
+pub fn build_meaning_critic_user_message(items: &[DecisionPromptItem]) -> String {
+    build_decision_state(items)
+}
+
+pub fn meaning_critic_response_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "changesMeaning", "confidence"],
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "description": "The exact sentence group id supplied by the user."
+                        },
+                        "changesMeaning": {
+                            "type": "boolean",
+                            "description": "True only if the revised sentence changes what the author means."
+                        },
+                        "confidence": {
+                            "type": "string",
+                            "enum": ["low", "medium", "high"],
+                            "description": "Confidence level in the judgement."
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// JSON schema for the Style pass `response_format`.
@@ -1125,6 +1182,9 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 severity: CorrectionSeverity::Medium,
                 explanation: None,
                 optional: false,
+                protected: false,
+                protected_reason: None,
+                guard_rejected: false,
                 warnings: Vec::new(),
             },
             Correction {
@@ -1137,6 +1197,9 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 severity: CorrectionSeverity::Low,
                 explanation: None,
                 optional: false,
+                protected: false,
+                protected_reason: None,
+                guard_rejected: false,
                 warnings: Vec::new(),
             },
         ];
@@ -1162,6 +1225,9 @@ Hunks to explain:
             severity: CorrectionSeverity::Medium,
             explanation: None,
             optional: false,
+            protected: false,
+            protected_reason: None,
+            guard_rejected: false,
             warnings: Vec::new(),
         }];
         let with_ctx = build_explanation_user_message_with_context(sentence_orig, &sentence_corr);
@@ -1171,23 +1237,23 @@ Hunks to explain:
     }
 
     #[test]
-    fn decision_prompt_snapshot_uses_light_question_and_sentence_context() {
+    fn decision_prompt_snapshot_uses_meaning_change_question_and_sentence_context() {
         assert_eq!(
             DECISION_QUESTION,
-            "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference."
+            "Does the revised sentence change what the author means?"
         );
         let items = vec![DecisionPromptItem {
-            id: "hunk-1".to_owned(),
+            id: "sent-1".to_owned(),
             original_sentence: "This is teh best.".to_owned(),
             changed_sentence: "This is the best.".to_owned(),
         }];
         assert_eq!(
             build_decision_state(&items),
-            r#"{"changes":[{"id":"hunk-1","originalSentence":"This is teh best.","changedSentence":"This is the best."}]}"#
+            r#"{"changes":[{"id":"sent-1","originalSentence":"This is teh best.","changedSentence":"This is the best."}]}"#
         );
         assert_eq!(
-            decision_instructions("hunk-1"),
-            "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
+            decision_instructions("sent-1"),
+            "Does the revised sentence change what the author means?\n\nJudge change “sent-1” using its originalSentence and changedSentence in the state."
         );
         assert_eq!(PROBE_STATE, "The sky is blue.");
         assert_eq!(PROBE_QUESTION_ID, "check");
@@ -1204,19 +1270,36 @@ Hunks to explain:
         assert_eq!(
             build_decision_questions(&items),
             json!({
-                "hunk-1": {
+                "sent-1": {
                     "type": "noul",
-                    "instructions": "Would the original be marked as an error by a careful editor who respects the author's style? Answer no if the change is only a preference.\n\nJudge change “hunk-1” using its originalSentence and changedSentence in the state."
+                    "instructions": "Does the revised sentence change what the author means?\n\nJudge change “sent-1” using its originalSentence and changedSentence in the state."
                 }
             })
+        );
+
+        let critic_prompt = build_meaning_critic_system_prompt();
+        assert_eq!(critic_prompt, MEANING_CRITIC_SYSTEM_PROMPT);
+        let critic_schema = meaning_critic_response_schema();
+        assert_eq!(critic_schema["required"], json!(["items"]));
+        assert_eq!(
+            critic_schema["properties"]["items"]["items"]["required"],
+            json!(["id", "changesMeaning", "confidence"])
         );
     }
 
     #[test]
     fn decision_prompt_contains_no_sample_text() {
         assert_eq!(build_decision_questions(&[]), json!({}));
-        for sample_text in ["The Gadfly", "When I was little", "My dog is called Pip"] {
+        for sample_text in [
+            "The Gadfly",
+            "When I was little",
+            "My dog is called Pip",
+            "Torbay",
+            "Obatzda",
+            "The Mill",
+        ] {
             assert!(!DECISION_QUESTION.contains(sample_text));
+            assert!(!MEANING_CRITIC_SYSTEM_PROMPT.contains(sample_text));
         }
     }
 

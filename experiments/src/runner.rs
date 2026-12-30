@@ -371,7 +371,7 @@ fn long_cases(dir: &Path) -> Result<Vec<LongCase>, String> {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
-            name.ends_with(".txt") && !name.ends_with(".kagi.txt")
+            name.ends_with(".txt") && !name.contains(".kagi")
         })
         .collect();
     sources.sort();
@@ -383,11 +383,19 @@ fn long_cases(dir: &Path) -> Result<Vec<LongCase>, String> {
                 .and_then(|stem| stem.to_str())
                 .unwrap_or_default()
                 .to_owned();
-            let reference = dir.join(format!("{id}.kagi.txt"));
+            let kagi2 = dir.join(format!("{id}.kagi2.txt"));
+            let kagi1 = dir.join(format!("{id}.kagi.txt"));
+            let reference = if kagi2.is_file() {
+                Some(kagi2)
+            } else if kagi1.is_file() {
+                Some(kagi1)
+            } else {
+                None
+            };
             LongCase {
                 id,
                 path,
-                reference: reference.is_file().then_some(reference),
+                reference,
             }
         })
         .collect())
@@ -1265,6 +1273,6 @@ mod tests {
         let cases = long_cases(&eval_dir()).unwrap();
         let ids: Vec<&str> = cases.iter().map(|case| case.id.as_str()).collect();
         assert!(ids.contains(&"essay"));
-        assert!(!ids.iter().any(|id| id.ends_with(".kagi")));
+        assert!(!ids.iter().any(|id| id.contains(".kagi")));
     }
 }

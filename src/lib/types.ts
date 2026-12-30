@@ -6,13 +6,29 @@ export type Category = "grammar" | "spelling" | "punctuation" | "capitalisation"
 
 export type Correction = { id: string, origStart: number, origEnd: number, orig: string, replacement: string, category: Category, severity: CorrectionSeverity, explanation: string | null, 
 /**
- * True when the optional decision check judged the change unnecessary:
- * the UI starts the card rejected and tags it "optional".
+ * True when the optional decision check judged the change unnecessary or
+ * meaning-altering: the UI starts the card rejected and tags it "optional".
  */
 optional: boolean, 
 /**
- * New linter diagnostics found on the corrected text. Each string is the
- * linter's message.
+ * True when the edit touches a protected span (direct quotation,
+ * number/date/unit, URL, email, code, or proper noun/diacritic): starts
+ * rejected and tagged "protected".
+ */
+protected: boolean, 
+/**
+ * Short human-readable reason why the edit was flagged protected.
+ */
+protectedReason: string | null, 
+/**
+ * True when a deterministic sanity guard (introduced repeated word or
+ * dropped paragraph break) or a substantive Stage E verification finding
+ * rejected the edit by default.
+ */
+guardRejected: boolean, 
+/**
+ * Warnings from deterministic sanity guards and Stage E linter
+ * verification (new diagnostics found on the corrected text).
  */
 warnings: Array<string>, };
 
@@ -23,7 +39,13 @@ export type CorrectionState = "pending" | "accepted" | "rejected";
 /**
  * Optional decision-model check for LLM corrections. Off by default.
  */
-export type DecisionModelConfig = { enabled: boolean, provider: string, model: string, };
+export type DecisionModelConfig = { enabled: boolean, provider: string, model: string, 
+/**
+ * When enabled and no System One endpoint is configured or available,
+ * optionally run a lightweight JSON meaning-change check on large
+ * sentence rewrites using the proofreading model.
+ */
+fallbackToMainModel?: boolean, };
 
 /**
  * Result of the Settings Test button. `message` carries the server's own

@@ -2,7 +2,7 @@
 
 **Goal:** one mode that does a conservative copy edit of UK English: fix errors and repair awkward writing without changing the author's voice.
 
-**Done:** the app was cut to a single mode (commit 8961d31), Stage 1 evaluation baseline (commit 539142e), Stage 2 spelling-guess removal (commit 9f79121), Stage 3 copy-edit experiment (commits bb26615, 4928da0), and Stage 4 copy-edit integration (variant `(d)` at temperature `0.0`).
+**Done:** the app was cut to a single mode (commit 8961d31), Stage 1 evaluation baseline (commit 539142e), Stage 2 spelling-guess removal (commit 9f79121), Stage 3 copy-edit experiment (commits bb26615, 4928da0), Stage 4 copy-edit integration (commit 783e7d0), and Stage 5 copy-editing guards.
 
 This file replaces FOCUS.md, AFTER-FOCUS.md and COPYEDIT.md.
 
@@ -74,7 +74,7 @@ List changes that look like new errors or changed meaning. Don't rank by Kagi ov
 - **Sentence-grouped cards & keyboard review**: one card per changed sentence group (handling 1→N sentence splits and N→1 merges as a single aligned group), with before and after, accepted or rejected as a whole, expandable to individual edits, plus keyboard navigation (`Alt+Down`/`Alt+Up` or `j`/`k`, accept, reject, expand).
 - **Sentence-aware explanations (Stage D)**: supply before/after sentence context instead of bare hunks, or run explanations on demand per card / for substantive edits only.
 
-## Stage 5: Guards that suit copy editing
+## Stage 5: Guards that suit copy editing (complete)
 
 - **Protected spans**: changes to numbers/dates/units, URLs, email addresses, code, proper nouns/diacritics, or text inside direct quotations start rejected, tagged `"protected"`. Distinguish quote interior from UK outer quote punctuation, and avoid false triggers on contractions or scare quotes.
 - **Deterministic sanity guards**: edits that introduce an immediate repeated word (`as, as`) or drop an internal paragraph break start rejected with a warning.

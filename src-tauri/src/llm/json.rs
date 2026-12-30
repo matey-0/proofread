@@ -393,6 +393,75 @@ pub fn parse_decision_answers(
     Ok(result)
 }
 
+/// Parse the lightweight main-model JSON critic fallback response.
+///
+/// Maps each expected sentence group id to `true` only when the critic reports
+/// `changesMeaning: true` with `confidence: "high"` (flagging confident yeses
+/// only). Every expected id must be present once.
+pub fn parse_meaning_critic(
+    raw: &str,
+    expected_ids: &[&str],
+) -> Result<HashMap<String, bool>, String> {
+    let object = extract_object(raw)?;
+    let items = match object.get("items") {
+        Some(Value::Array(items)) => items,
+        None | Some(Value::Null) => {
+            return Err("the meaning check JSON is missing \"items\"".to_owned());
+        }
+        Some(_) => {
+            return Err("the meaning check JSON field \"items\" must be an array".to_owned());
+        }
+    };
+
+    if expected_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut result = HashMap::with_capacity(expected_ids.len());
+    for (index, item) in items.iter().enumerate() {
+        let item = item.as_object().ok_or_else(|| {
+            format!("the meaning check item {} must be an object", index + 1)
+        })?;
+        let id = string_field(item, &["id"]).ok_or_else(|| {
+            format!("the meaning check item {} is missing \"id\"", index + 1)
+        })?;
+        let changes_meaning = item
+            .get("changesMeaning")
+            .or_else(|| item.get("changes_meaning"))
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                format!("the meaning check item “{id}” must have boolean \"changesMeaning\"")
+            })?;
+        let confidence = string_field(item, &["confidence"])
+            .ok_or_else(|| {
+                format!("the meaning check item “{id}” is missing \"confidence\"")
+            })?
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !matches!(confidence.as_str(), "low" | "medium" | "high") {
+            return Err(format!(
+                "the meaning check item “{id}” confidence must be low, medium or high"
+            ));
+        }
+        if result
+            .insert(id.clone(), changes_meaning && confidence == "high")
+            .is_some()
+        {
+            return Err(format!("the meaning check contains duplicate id “{id}”"));
+        }
+    }
+
+    let mut filtered = HashMap::with_capacity(expected_ids.len());
+    for id in expected_ids {
+        let flagged = result
+            .get(*id)
+            .copied()
+            .ok_or_else(|| format!("the meaning check is missing an answer for “{id}”"))?;
+        filtered.insert((*id).to_owned(), flagged);
+    }
+    Ok(filtered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,6 +743,30 @@ mod tests {
                 .tone
                 .label,
             "formal"
+        );
+    }
+
+    #[test]
+    fn parses_meaning_critic_and_flags_only_confident_yeses() {
+        let raw = r#"```json
+        {"items":[
+            {"id":"sent-1","changesMeaning":true,"confidence":"high"},
+            {"id":"sent-2","changesMeaning":true,"confidence":"medium"},
+            {"id":"sent-3","changesMeaning":false,"confidence":"high"}
+        ]}
+        ```"#;
+        let parsed = parse_meaning_critic(raw, &["sent-1", "sent-2", "sent-3"]).unwrap();
+        assert_eq!(parsed.get("sent-1"), Some(&true));
+        assert_eq!(parsed.get("sent-2"), Some(&false));
+        assert_eq!(parsed.get("sent-3"), Some(&false));
+
+        assert!(parse_meaning_critic(r#"{"items":[]}"#, &["sent-1"]).is_err());
+        assert!(
+            parse_meaning_critic(
+                r#"{"items":[{"id":"sent-1","changesMeaning":true,"confidence":"sure"}]}"#,
+                &["sent-1"]
+            )
+            .is_err()
         );
     }
 }

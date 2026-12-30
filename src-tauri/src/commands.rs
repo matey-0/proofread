@@ -356,24 +356,35 @@ pub enum DecisionTarget {
     Off,
     Unconfigured(&'static str),
     Ready(Provider, String),
+    /// Lightweight main-model JSON critic fallback for large sentence rewrites
+    /// when enabled without a System One server.
+    MainModelFallback(Provider, String),
 }
 
 /// Resolve the optional decision-model configuration. The check only runs
-/// when enabled and its provider/model is configured; any failure leaves the
-/// proofread's corrections unchanged.
+/// when enabled and its provider/model is configured (or when
+/// `fallback_to_main_model` is enabled and the proofreading model is set);
+/// any failure leaves the proofread's corrections unchanged.
 fn decision_target(settings: &Settings) -> DecisionTarget {
     if !settings.decision_model.enabled {
         return DecisionTarget::Off;
     }
     let decision = &settings.decision_model;
-    let Some(provider) = Provider::find(&settings.providers, &decision.provider).cloned() else {
-        return DecisionTarget::Unconfigured("The decision provider isn't configured.");
-    };
     let model = decision.model.trim();
-    if model.is_empty() {
-        return DecisionTarget::Unconfigured("No decision model is selected.");
+    if let Some(provider) = Provider::find(&settings.providers, &decision.provider).cloned()
+        && !model.is_empty()
+    {
+        return DecisionTarget::Ready(provider, model.to_owned());
     }
-    DecisionTarget::Ready(provider, model.to_owned())
+    if decision.fallback_to_main_model
+        && let Ok((main_provider, main_model)) = proofread_target(settings)
+    {
+        return DecisionTarget::MainModelFallback(main_provider, main_model);
+    }
+    if Provider::find(&settings.providers, &decision.provider).is_none() {
+        return DecisionTarget::Unconfigured("The decision provider isn't configured.");
+    }
+    DecisionTarget::Unconfigured("No decision model is selected.")
 }
 
 /// Run the optional decision check, reporting how many changes were checked
@@ -1259,9 +1270,70 @@ async fn run_proofread(
                     if !cancel.is_cancelled() =>
                 {
                     let mut progress_started = false;
-                    let outcome = optional_decision_update(
+                    let mut outcome = optional_decision_update(
                         &decision_provider,
                         &decision_model,
+                        &text,
+                        &diff_result,
+                        &diagnostics,
+                        timeout,
+                        &cancel,
+                        |completed, total| {
+                            if total > 0 {
+                                progress_started = true;
+                                emit(LlmEvent::decision_progress(run_id, completed, total));
+                            }
+                        },
+                    )
+                    .await;
+                    if let Err(ref failure) = outcome
+                        && failure.kind == Some(decision::DecisionFailure::NoEndpoint)
+                        && settings.decision_model.fallback_to_main_model
+                        && !cancel.is_cancelled()
+                    {
+                        outcome = decision::check_large_rewrites_with_main_model(
+                            &provider,
+                            &model,
+                            &text,
+                            &diff_result,
+                            &diagnostics,
+                            timeout,
+                            &cancel,
+                            |completed, total| {
+                                if total > 0 {
+                                    progress_started = true;
+                                    emit(LlmEvent::decision_progress(run_id, completed, total));
+                                }
+                            },
+                        )
+                        .await;
+                    }
+                    if progress_started {
+                        emit(LlmEvent::decision_progress_end(run_id));
+                    }
+                    if !cancel.is_cancelled() {
+                        match outcome {
+                            Ok(result) => {
+                                emit(LlmEvent::decision_status(run_id, result.checked));
+                                if result.updated != diff_result {
+                                    emit(LlmEvent::decisions(run_id, result.updated));
+                                }
+                            }
+                            Err(failure) => emit(LlmEvent::decision_status_failed(
+                                run_id,
+                                failure.explanation,
+                                failure.message,
+                            )),
+                        }
+                    }
+                }
+                DecisionTarget::MainModelFallback(main_provider, main_model)
+                    if !cancel.is_cancelled() =>
+                {
+                    let mut progress_started = false;
+                    let outcome = decision::check_large_rewrites_with_main_model(
+                        &main_provider,
+                        &main_model,
                         &text,
                         &diff_result,
                         &diagnostics,
@@ -1294,7 +1366,7 @@ async fn run_proofread(
                         }
                     }
                 }
-                DecisionTarget::Ready(..) => {}
+                DecisionTarget::Ready(..) | DecisionTarget::MainModelFallback(..) => {}
             }
         }
     }
@@ -1439,6 +1511,19 @@ mod tests {
                 assert_eq!(model, "d1");
             }
             other => panic!("expected a ready decision target, got {other:?}"),
+        }
+
+        // With fallback_to_main_model enabled and no System One model set,
+        // falls back cleanly to the configured proofreading model.
+        settings.model = "qwen3".to_owned();
+        settings.decision_model.model.clear();
+        settings.decision_model.fallback_to_main_model = true;
+        match decision_target(&settings) {
+            DecisionTarget::MainModelFallback(provider, model) => {
+                assert_eq!(provider.id, "ollama");
+                assert_eq!(model, "qwen3");
+            }
+            other => panic!("expected MainModelFallback, got {other:?}"),
         }
     }
 
@@ -2280,7 +2365,7 @@ mod tests {
         let server = MockServer::start(|_| {
             MockResponse::json(
                 200,
-                r#"{"answers":{"hunk-1":{"type":"noul","noul":0.2,"confidence":0.8}},"usage":{"input_tokens":9,"output_tokens":0}}"#,
+                r#"{"answers":{"sent-1":{"type":"noul","noul":0.85,"confidence":0.8}},"usage":{"input_tokens":9,"output_tokens":0}}"#,
             )
         });
         let provider = Provider {

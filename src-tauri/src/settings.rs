@@ -66,6 +66,11 @@ pub struct DecisionModelConfig {
     pub enabled: bool,
     pub provider: String,
     pub model: String,
+    /// When enabled and no System One endpoint is configured or available,
+    /// optionally run a lightweight JSON meaning-change check on large
+    /// sentence rewrites using the proofreading model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback_to_main_model: bool,
 }
 
 impl Default for DecisionModelConfig {
@@ -74,6 +79,7 @@ impl Default for DecisionModelConfig {
             enabled: false,
             provider: DEFAULT_PROVIDER_ID.to_owned(),
             model: String::new(),
+            fallback_to_main_model: false,
         }
     }
 }
@@ -498,9 +504,15 @@ mod tests {
             enabled: true,
             provider: "custom".to_owned(),
             model: "d1".to_owned(),
+            fallback_to_main_model: false,
         };
         save_settings(&dir, &settings).unwrap();
 
+        assert_eq!(load_settings(&dir).unwrap(), settings);
+
+        // fallback_to_main_model roundtrips when enabled.
+        settings.decision_model.fallback_to_main_model = true;
+        save_settings(&dir, &settings).unwrap();
         assert_eq!(load_settings(&dir).unwrap(), settings);
     }
 

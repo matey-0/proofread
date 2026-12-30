@@ -97,7 +97,21 @@
 
   function hunkLabel(correction: Correction, state: CorrectionState): string {
     const change = `${correction.orig || "nothing"} to ${correction.replacement || "nothing"}`;
-    return `${CATEGORY_LABELS[correction.category]}, ${state}: ${change}`;
+    const flags: string[] = [];
+    if (correction.protected) {
+      flags.push(
+        correction.protectedReason
+          ? `Protected: ${correction.protectedReason}`
+          : "Protected",
+      );
+    }
+    if (correction.guardRejected) {
+      flags.push(correction.warnings[0] ?? "Rejected by guard");
+    } else if (correction.optional) {
+      flags.push("Optional");
+    }
+    const suffix = flags.length > 0 ? ` (${flags.join("; ")})` : "";
+    return `${CATEGORY_LABELS[correction.category]}, ${state}${suffix}: ${change}`;
   }
 
   function stop(event: MouseEvent): void {

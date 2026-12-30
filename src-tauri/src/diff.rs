@@ -7,6 +7,7 @@
 //! differences are ignored. Equal tokens keep the original glyphs when the
 //! output is rebuilt.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
@@ -49,12 +50,25 @@ pub struct Correction {
     pub category: Category,
     pub severity: CorrectionSeverity,
     pub explanation: Option<String>,
-    /// True when the optional decision check judged the change unnecessary:
-    /// the UI starts the card rejected and tags it "optional".
+    /// True when the optional decision check judged the change unnecessary or
+    /// meaning-altering: the UI starts the card rejected and tags it "optional".
     #[serde(default)]
     pub optional: bool,
-    /// New linter diagnostics found on the corrected text. Each string is the
-    /// linter's message.
+    /// True when the edit touches a protected span (direct quotation,
+    /// number/date/unit, URL, email, code, or proper noun/diacritic): starts
+    /// rejected and tagged "protected".
+    #[serde(default)]
+    pub protected: bool,
+    /// Short human-readable reason why the edit was flagged protected.
+    #[serde(default)]
+    pub protected_reason: Option<String>,
+    /// True when a deterministic sanity guard (introduced repeated word or
+    /// dropped paragraph break) or a substantive Stage E verification finding
+    /// rejected the edit by default.
+    #[serde(default)]
+    pub guard_rejected: bool,
+    /// Warnings from deterministic sanity guards and Stage E linter
+    /// verification (new diagnostics found on the corrected text).
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -789,9 +803,15 @@ pub fn diff_corrections(
             severity,
             explanation: None,
             optional: false,
+            protected: false,
+            protected_reason: None,
+            guard_rejected: false,
             warnings: Vec::new(),
         });
     }
+
+    apply_protected_span_guards(original, &mut corrections);
+    apply_sanity_guards(original, &mut corrections);
 
     let groups = group_corrections_by_sentence(original, &corrections);
     DiffResult {
@@ -799,6 +819,1088 @@ pub fn diff_corrections(
         groups,
         added_words,
         removed_words,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtectedKind {
+    Code,
+    UrlOrEmail,
+    DirectQuote,
+    NumberDateUnit,
+    ProperNounOrDiacritic,
+}
+
+impl ProtectedKind {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Code => "Inside code",
+            Self::UrlOrEmail => "Touches a URL or email address",
+            Self::DirectQuote => "Inside a direct quotation",
+            Self::NumberDateUnit => "Touches a number, date or unit",
+            Self::ProperNounOrDiacritic => "Touches a proper noun or diacritic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProtectedSpan {
+    start: usize,
+    end: usize,
+    kind: ProtectedKind,
+    /// For direct quotations, the closing quote boundary in `original` so we
+    /// can distinguish UK outer quote punctuation from edits to the quoted text.
+    quote_close_end: Option<usize>,
+}
+
+/// True when a hunk overlaps the interior of `[span_start, span_end)`.
+/// Zero-length insertions right at the left or right boundary sit outside
+/// the span and do not trigger the guard (for example inserting a comma before
+/// an opening quote).
+fn overlaps_protected_interior(
+    hunk_start: usize,
+    hunk_end: usize,
+    span_start: usize,
+    span_end: usize,
+) -> bool {
+    if span_start >= span_end {
+        return false;
+    }
+    if hunk_start == hunk_end {
+        span_start < hunk_start && hunk_start < span_end
+    } else {
+        hunk_start < span_end && span_start < hunk_end
+    }
+}
+
+/// Detect fenced (` ``` `) and inline (`` `...` ``) code spans as byte ranges.
+fn find_code_spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Fenced code block at start of line (after optional spaces/tabs).
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start {
+            let mut j = i;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if text[j..].starts_with("```") {
+                let mut fence_len = 3usize;
+                while j + fence_len < bytes.len() && bytes[j + fence_len] == b'`' {
+                    fence_len += 1;
+                }
+                let fence = &text[j..j + fence_len];
+                // Advance past the opening fence line.
+                let mut cursor = text[j + fence_len..]
+                    .find('\n')
+                    .map_or(bytes.len(), |off| j + fence_len + off + 1);
+                let mut end = bytes.len();
+                while cursor < bytes.len() {
+                    let line_end = text[cursor..]
+                        .find('\n')
+                        .map_or(bytes.len(), |off| cursor + off);
+                    let trimmed = text[cursor..line_end].trim();
+                    if trimmed.starts_with(fence) && trimmed.chars().all(|ch| ch == '`') {
+                        end = if line_end < bytes.len() {
+                            line_end + 1
+                        } else {
+                            line_end
+                        };
+                        break;
+                    }
+                    cursor = if line_end < bytes.len() {
+                        line_end + 1
+                    } else {
+                        bytes.len()
+                    };
+                }
+                spans.push(j..end);
+                i = end;
+                continue;
+            }
+        }
+
+        if bytes[i] == b'`' {
+            let start = i;
+            let mut ticks = 0usize;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let open_end = start + ticks;
+            // Inline code spans stay within the same paragraph.
+            let limit = text[open_end..]
+                .find("\n\n")
+                .map_or(bytes.len(), |off| open_end + off);
+            let mut scan = open_end;
+            let mut found = None;
+            while scan < limit {
+                if bytes[scan] == b'`' {
+                    let mut close_ticks = 0usize;
+                    while scan + close_ticks < limit && bytes[scan + close_ticks] == b'`' {
+                        close_ticks += 1;
+                    }
+                    if close_ticks == ticks {
+                        found = Some(scan + close_ticks);
+                        break;
+                    }
+                    scan += close_ticks;
+                } else {
+                    scan += 1;
+                }
+            }
+            if let Some(end) = found {
+                spans.push(start..end);
+                i = end;
+                continue;
+            }
+            i = open_end;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    spans
+}
+
+fn inside_any(start: usize, end: usize, ranges: &[Range<usize>]) -> bool {
+    ranges
+        .iter()
+        .any(|range| start < range.end && range.start < end)
+}
+
+fn is_url_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("mailto:"))
+    {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = lower.strip_prefix("www.") {
+        return rest.contains('.') && rest.len() >= 4;
+    }
+    false
+}
+
+fn is_email_token(token: &str) -> bool {
+    let Some((local, domain)) = token.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    if !local
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-'))
+    {
+        return false;
+    }
+    let Some((_, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    tld.len() >= 2
+        && tld.chars().all(|ch| ch.is_ascii_alphabetic())
+        && domain
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
+}
+
+fn find_url_and_email_spans(text: &str, code_spans: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    for raw in text.split_whitespace() {
+        let Some(rel) = text[offset..].find(raw) else {
+            break;
+        };
+        let mut start = offset + rel;
+        let mut end = start + raw.len();
+        offset = end;
+
+        while start < end {
+            let Some(ch) = text[start..end].chars().next() else {
+                break;
+            };
+            if matches!(ch, '(' | '[' | '{' | '<' | '"' | '\'' | '“' | '‘') {
+                start += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        while end > start {
+            let Some(ch) = text[start..end].chars().next_back() else {
+                break;
+            };
+            if matches!(
+                ch,
+                '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>' | '"' | '\'' | '”' | '’'
+            ) {
+                end -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if start >= end || inside_any(start, end, code_spans) {
+            continue;
+        }
+        let candidate = &text[start..end];
+        if is_url_token(candidate) || is_email_token(candidate) {
+            spans.push(start..end);
+        }
+    }
+    spans
+}
+
+fn is_speech_verb(word: &str) -> bool {
+    matches!(
+        word,
+        "said"
+            | "says"
+            | "say"
+            | "asked"
+            | "asks"
+            | "ask"
+            | "replied"
+            | "replies"
+            | "reply"
+            | "answered"
+            | "answers"
+            | "answer"
+            | "countered"
+            | "counters"
+            | "wrote"
+            | "writes"
+            | "write"
+            | "whispered"
+            | "shouted"
+            | "cried"
+            | "muttered"
+            | "yelled"
+            | "screamed"
+            | "added"
+            | "noted"
+            | "continued"
+            | "called"
+            | "read"
+            | "reads"
+            | "quoted"
+            | "stated"
+            | "declared"
+            | "exclaimed"
+            | "recalled"
+            | "remarked"
+            | "observed"
+            | "thought"
+            | "thinks"
+    )
+}
+
+fn is_elision_after_single_quote(after: &str) -> bool {
+    let lower: String = after
+        .chars()
+        .take_while(|ch| ch.is_alphabetic())
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(
+        lower.as_str(),
+        "tis" | "twas" | "twere" | "em" | "cause" | "til" | "bout" | "round" | "n"
+    )
+}
+
+fn paragraph_byte_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let mut j = i + 1;
+            let mut newlines = 1usize;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\n' => {
+                        newlines += 1;
+                        j += 1;
+                    }
+                    b'\r' | b' ' | b'\t' => j += 1,
+                    _ => break,
+                }
+            }
+            if newlines >= 2 {
+                if start < i {
+                    ranges.push(start..i);
+                }
+                start = j;
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        ranges.push(start..bytes.len());
+    }
+    ranges
+}
+
+fn is_attributed_before(paragraph: &str, open_rel: usize) -> bool {
+    let before = paragraph[..open_rel].trim_end();
+    if before.is_empty() {
+        // Standalone dialogue line starting a paragraph (e.g. “Come in.”).
+        return true;
+    }
+    if before.ends_with(':') {
+        return true;
+    }
+    let trimmed = before.trim_end_matches(|ch: char| matches!(ch, ',' | ';' | '—' | '–' | '-'));
+    let last_word: String = trimmed
+        .rsplit(|ch: char| !is_word_char(ch))
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    is_speech_verb(&last_word)
+}
+
+fn is_attributed_after(paragraph: &str, close_end_rel: usize) -> bool {
+    let after = paragraph[close_end_rel..].trim_start();
+    if after.is_empty() {
+        return false;
+    }
+    // Check up to the first 5 words before the next sentence terminator.
+    let mut words_seen = 0usize;
+    for token in tokenize(after) {
+        if token.kind == TokenKind::Punctuation
+            && token
+                .text
+                .chars()
+                .any(|ch| matches!(ch, '.' | '!' | '?' | ';' | ':'))
+        {
+            break;
+        }
+        if token.kind == TokenKind::Word {
+            words_seen += 1;
+            if is_speech_verb(&token.text.to_lowercase()) {
+                return true;
+            }
+            if words_seen >= 5 {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Find direct quotation interior spans, excluding contractions, elisions,
+/// year abbreviations (`‘86`) and short unattributed scare quotes (`‘satire’`,
+/// `“dictatorship”`).
+fn find_direct_quote_spans(text: &str, code_spans: &[Range<usize>]) -> Vec<ProtectedSpan> {
+    let mut spans = Vec::new();
+    for para_range in paragraph_byte_ranges(text) {
+        let para = &text[para_range.clone()];
+        let chars: Vec<(usize, char)> = para.char_indices().collect();
+
+        // Collect paired quotes of a given style (curly double, straight double,
+        // curly single, straight single) within this paragraph.
+        let mut pairs: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+        // 1) Curly double quotes “...”
+        let mut open: Option<(usize, usize)> = None;
+        for &(rel, ch) in &chars {
+            let abs = para_range.start + rel;
+            if inside_any(abs, abs + ch.len_utf8(), code_spans) {
+                continue;
+            }
+            if ch == '“' && open.is_none() {
+                open = Some((rel, rel + ch.len_utf8()));
+            } else if ch == '”'
+                && let Some((o_start, o_end)) = open.take()
+            {
+                pairs.push((o_start, o_end, rel, rel + ch.len_utf8()));
+            }
+        }
+
+        // 2) Straight double quotes "..."
+        let mut open_straight: Option<(usize, usize)> = None;
+        for &(rel, ch) in &chars {
+            let abs = para_range.start + rel;
+            if inside_any(abs, abs + ch.len_utf8(), code_spans) {
+                continue;
+            }
+            if ch == '"' {
+                if let Some((o_start, o_end)) = open_straight.take() {
+                    pairs.push((o_start, o_end, rel, rel + 1));
+                } else {
+                    open_straight = Some((rel, rel + 1));
+                }
+            }
+        }
+
+        // 3) Curly single quotes ‘...’ and straight single quotes '...'
+        //    Carefully skip contractions (don’t), plural possessives (days’),
+        //    year abbreviations (‘86) and elisions (’tis).
+        let mut open_single: Option<(usize, usize, char)> = None;
+        for (idx, &(rel, ch)) in chars.iter().enumerate() {
+            let abs = para_range.start + rel;
+            if inside_any(abs, abs + ch.len_utf8(), code_spans) {
+                continue;
+            }
+            let prev = idx.checked_sub(1).map(|i| chars[i].1);
+            let next = chars.get(idx + 1).map(|&(_, c)| c);
+            let between_words =
+                prev.is_some_and(is_word_char) && next.is_some_and(is_word_char);
+            if between_words {
+                continue;
+            }
+            let after_str = &para[rel + ch.len_utf8()..];
+            match open_single {
+                None => {
+                    let is_opener = matches!(ch, '‘' | '\'')
+                        && prev.is_none_or(|p| {
+                            p.is_whitespace()
+                                || matches!(p, '(' | '[' | '{' | '—' | '–' | '-' | '“' | '"')
+                        })
+                        && next.is_some_and(|n| !n.is_ascii_digit() && !n.is_whitespace())
+                        && !is_elision_after_single_quote(after_str);
+                    if is_opener {
+                        open_single = Some((rel, rel + ch.len_utf8(), ch));
+                    }
+                }
+                Some((o_start, o_end, opener_ch)) => {
+                    let matching_closer =
+                        (opener_ch == '‘' && ch == '’') || (opener_ch == '\'' && ch == '\'');
+                    if !matching_closer {
+                        continue;
+                    }
+                    // Skip plural possessives like `days’ time` if another
+                    // matching closer appears later in this paragraph.
+                    let looks_plural_possessive = prev.is_some_and(|p| matches!(p, 's' | 'S'))
+                        && next.is_some_and(char::is_whitespace)
+                        && chars[idx + 1..].iter().any(|&(_, c)| c == ch);
+                    if looks_plural_possessive {
+                        continue;
+                    }
+                    pairs.push((o_start, o_end, rel, rel + ch.len_utf8()));
+                    open_single = None;
+                }
+            }
+        }
+
+        for (open_start, open_end, close_start, close_end) in pairs {
+            let interior = &para[open_end..close_start];
+            let words = count_words(interior);
+            if words == 0 {
+                continue;
+            }
+            let is_direct = words >= 4
+                || is_attributed_before(para, open_start)
+                || is_attributed_after(para, close_end);
+            if is_direct {
+                spans.push(ProtectedSpan {
+                    start: para_range.start + open_end,
+                    end: para_range.start + close_start,
+                    kind: ProtectedKind::DirectQuote,
+                    quote_close_end: Some(para_range.start + close_end),
+                });
+            }
+        }
+    }
+    spans
+}
+
+fn is_unit_word(word: &str) -> bool {
+    matches!(
+        word,
+        "ms" | "s"
+            | "sec"
+            | "secs"
+            | "min"
+            | "mins"
+            | "hr"
+            | "hrs"
+            | "km"
+            | "m"
+            | "cm"
+            | "mm"
+            | "mi"
+            | "ft"
+            | "yd"
+            | "kg"
+            | "g"
+            | "mg"
+            | "lb"
+            | "lbs"
+            | "oz"
+            | "ml"
+            | "l"
+            | "kb"
+            | "mb"
+            | "gb"
+            | "tb"
+            | "hz"
+            | "khz"
+            | "mhz"
+            | "ghz"
+            | "px"
+            | "pt"
+            | "em"
+            | "rem"
+            | "kw"
+            | "mw"
+            | "mph"
+            | "wpm"
+            | "guineas"
+            | "guinea"
+            | "pounds"
+            | "dollars"
+            | "euros"
+            | "pence"
+            | "cents"
+    )
+}
+
+fn is_month_or_day(word: &str) -> bool {
+    matches!(
+        word,
+        "january"
+            | "february"
+            | "march"
+            | "april"
+            | "may"
+            | "june"
+            | "july"
+            | "august"
+            | "september"
+            | "october"
+            | "november"
+            | "december"
+            | "monday"
+            | "tuesday"
+            | "wednesday"
+            | "thursday"
+            | "friday"
+            | "saturday"
+            | "sunday"
+    )
+}
+
+fn find_number_date_unit_spans(text: &str, code_spans: &[Range<usize>]) -> Vec<Range<usize>> {
+    let tokens = tokenize(text);
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if inside_any(token.start, token.end, code_spans) {
+            i += 1;
+            continue;
+        }
+        let has_digit = token.kind == TokenKind::Word && token.text.chars().any(|c| c.is_ascii_digit());
+        if has_digit {
+            let mut start = token.start;
+            let mut end = token.end;
+            // Include leading currency/sign/year apostrophe (£50, $100, ‘86).
+            if i > 0 && tokens[i - 1].kind == TokenKind::Punctuation {
+                let prev = tokens[i - 1].text;
+                if prev.ends_with(['£', '$', '€', '¥', '‘', '\'']) {
+                    start = tokens[i - 1].end - prev.chars().next_back().unwrap().len_utf8();
+                }
+            }
+            // Include decimal/thousands/date/time continuations (3.14, 1,000, 21/05/2025, 12:30).
+            while i + 2 < tokens.len()
+                && tokens[i + 1].kind == TokenKind::Punctuation
+                && matches!(tokens[i + 1].text, "." | "," | "/" | ":")
+                && tokens[i + 2].kind == TokenKind::Word
+                && tokens[i + 2].text.chars().any(|c| c.is_ascii_digit())
+            {
+                end = tokens[i + 2].end;
+                i += 2;
+            }
+            // Include immediately attached % or ° / °C / °F.
+            if i + 1 < tokens.len()
+                && tokens[i + 1].kind == TokenKind::Punctuation
+                && tokens[i + 1].text.starts_with(['%', '°'])
+            {
+                let first = tokens[i + 1].text.chars().next().unwrap();
+                end = tokens[i + 1].start + first.len_utf8();
+                if first == '°'
+                    && i + 2 < tokens.len()
+                    && tokens[i + 2].kind == TokenKind::Word
+                    && matches!(tokens[i + 2].text, "C" | "F")
+                {
+                    end = tokens[i + 2].end;
+                    i += 2;
+                }
+            }
+            // Include an immediately following unit word (e.g. "10 kg", "1000 guineas").
+            if i + 2 < tokens.len()
+                && tokens[i + 1].kind == TokenKind::Whitespace
+                && !tokens[i + 1].text.contains('\n')
+                && tokens[i + 2].kind == TokenKind::Word
+                && is_unit_word(&tokens[i + 2].text.to_ascii_lowercase())
+            {
+                end = tokens[i + 2].end;
+                i += 2;
+            }
+            spans.push(start..end);
+        } else if token.kind == TokenKind::Word
+            && token.text.chars().next().is_some_and(char::is_uppercase)
+            && is_month_or_day(&token.text.to_ascii_lowercase())
+        {
+            spans.push(token.start..token.end);
+        }
+        i += 1;
+    }
+
+    spans
+}
+
+fn is_pronoun_i(word: &str) -> bool {
+    let normalized: String = word
+        .chars()
+        .map(normalize_char)
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "i" | "i'm" | "i've" | "i'd" | "i'll"
+    )
+}
+
+fn has_diacritic(word: &str) -> bool {
+    word.chars()
+        .any(|ch| !ch.is_ascii() && (ch.is_alphabetic() || is_combining_mark(ch)))
+}
+
+fn is_acronym(word: &str) -> bool {
+    let mut upper = 0usize;
+    for ch in word.chars() {
+        if ch.is_alphabetic() {
+            if ch.is_uppercase() {
+                upper += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    upper >= 2
+}
+
+fn strip_possessive(word: &str) -> &str {
+    for suffix in ["'s", "’s", "'S", "’S", "'", "’"] {
+        if let Some(stem) = word.strip_suffix(suffix)
+            && !stem.is_empty()
+        {
+            return stem;
+        }
+    }
+    word
+}
+
+fn find_proper_noun_and_diacritic_spans(
+    text: &str,
+    code_spans: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    let tokens = tokenize(text);
+    let sentences = sentence_spans(text);
+
+    // Byte start of the first word token in each sentence.
+    let mut sentence_first_words: HashSet<usize> = HashSet::new();
+    for sent in &sentences {
+        if let Some(first_word) = tokens
+            .iter()
+            .find(|t| t.kind == TokenKind::Word && t.start >= sent.start && t.end <= sent.end)
+        {
+            sentence_first_words.insert(first_word.start);
+        }
+    }
+
+    // Words that appear capitalised away from a sentence start anywhere in the
+    // document are recognised as proper nouns even when they start a sentence.
+    let mut mid_sentence_proper: HashSet<String> = HashSet::new();
+    for token in &tokens {
+        if token.kind != TokenKind::Word || inside_any(token.start, token.end, code_spans) {
+            continue;
+        }
+        if sentence_first_words.contains(&token.start) {
+            continue;
+        }
+        if token.text.chars().next().is_some_and(char::is_uppercase) && !is_pronoun_i(token.text) {
+            mid_sentence_proper.insert(strip_possessive(token.text).to_lowercase());
+        }
+    }
+
+    let mut spans = Vec::new();
+    for token in &tokens {
+        if token.kind != TokenKind::Word || inside_any(token.start, token.end, code_spans) {
+            continue;
+        }
+        if has_diacritic(token.text) || is_acronym(token.text) {
+            spans.push(token.start..token.end);
+            continue;
+        }
+        if token.text.chars().next().is_some_and(char::is_uppercase) && !is_pronoun_i(token.text) {
+            let is_initial = sentence_first_words.contains(&token.start);
+            let stem_lower = strip_possessive(token.text).to_lowercase();
+            if !is_initial || mid_sentence_proper.contains(&stem_lower) {
+                spans.push(token.start..token.end);
+            }
+        }
+    }
+
+    spans
+}
+
+fn find_protected_spans(original: &str) -> Vec<ProtectedSpan> {
+    let code_spans = find_code_spans(original);
+    let url_spans = find_url_and_email_spans(original, &code_spans);
+    let quote_spans = find_direct_quote_spans(original, &code_spans);
+    let number_spans = find_number_date_unit_spans(original, &code_spans);
+    let proper_spans = find_proper_noun_and_diacritic_spans(original, &code_spans);
+
+    let mut out = Vec::new();
+    for range in code_spans {
+        out.push(ProtectedSpan {
+            start: range.start,
+            end: range.end,
+            kind: ProtectedKind::Code,
+            quote_close_end: None,
+        });
+    }
+    for range in url_spans {
+        out.push(ProtectedSpan {
+            start: range.start,
+            end: range.end,
+            kind: ProtectedKind::UrlOrEmail,
+            quote_close_end: None,
+        });
+    }
+    out.extend(quote_spans);
+    for range in number_spans {
+        out.push(ProtectedSpan {
+            start: range.start,
+            end: range.end,
+            kind: ProtectedKind::NumberDateUnit,
+            quote_close_end: None,
+        });
+    }
+    for range in proper_spans {
+        out.push(ProtectedSpan {
+            start: range.start,
+            end: range.end,
+            kind: ProtectedKind::ProperNounOrDiacritic,
+            quote_close_end: None,
+        });
+    }
+    out
+}
+
+/// True when a hunk only adjusts UK outer quote punctuation at the closing
+/// quotation mark (for example `.”` -> `”.` or `,”` -> `”,`), without
+/// changing any word inside the quotation.
+fn is_outer_quote_punctuation_only(
+    correction: &Correction,
+    hunk_end: usize,
+    span: &ProtectedSpan,
+) -> bool {
+    let Some(close_end) = span.quote_close_end else {
+        return false;
+    };
+    if hunk_end < span.end || hunk_end > close_end + 4 {
+        return false;
+    }
+    let touches_quote_glyph = correction
+        .orig
+        .chars()
+        .chain(correction.replacement.chars())
+        .any(|ch| matches!(ch, '”' | '"' | '’' | '\''));
+    touches_quote_glyph
+        && differs_only_in_case_punctuation_whitespace_or_typography(
+            &correction.orig,
+            &correction.replacement,
+        )
+}
+
+/// True when a hunk on a proper noun only adds or removes a possessive suffix
+/// (`'s` / `’s`) while keeping the exact proper-noun stem and casing intact.
+fn is_possessive_only_on_proper_noun(correction: &Correction) -> bool {
+    let old_words: Vec<&str> = tokenize(&correction.orig)
+        .into_iter()
+        .filter(|t| t.kind == TokenKind::Word)
+        .map(|t| t.text)
+        .collect();
+    let new_words: Vec<&str> = tokenize(&correction.replacement)
+        .into_iter()
+        .filter(|t| t.kind == TokenKind::Word)
+        .map(|t| t.text)
+        .collect();
+    if old_words.len() != 1 || new_words.len() != 1 {
+        return false;
+    }
+    old_words[0] != new_words[0] && strip_possessive(old_words[0]) == strip_possessive(new_words[0])
+}
+
+/// Stage 5 protected-span guard: mark corrections that alter protected spans
+/// (code, URLs/emails, direct quotations, numbers/dates/units, or proper
+/// nouns/diacritics) so they start rejected and tagged "protected".
+pub fn apply_protected_span_guards(original: &str, corrections: &mut [Correction]) {
+    if corrections.is_empty() {
+        return;
+    }
+    let spans = find_protected_spans(original);
+    if spans.is_empty() {
+        return;
+    }
+
+    for correction in corrections.iter_mut() {
+        let hunk_start = utf16_to_byte(original, correction.orig_start);
+        let hunk_end = utf16_to_byte(original, correction.orig_end);
+
+        for span in &spans {
+            if !overlaps_protected_interior(hunk_start, hunk_end, span.start, span.end) {
+                continue;
+            }
+            if span.kind == ProtectedKind::DirectQuote
+                && is_outer_quote_punctuation_only(correction, hunk_end, span)
+            {
+                continue;
+            }
+            if span.kind == ProtectedKind::ProperNounOrDiacritic
+                && (is_possessive_only_on_proper_noun(correction)
+                    || (!contains_word(&correction.orig) && !contains_word(&correction.replacement)))
+            {
+                continue;
+            }
+            if span.kind == ProtectedKind::NumberDateUnit
+                && !contains_word(&correction.orig)
+                && !contains_word(&correction.replacement)
+            {
+                // Pure punctuation adjacent to a number/date (not changing the
+                // digits or unit) stays allowed.
+                continue;
+            }
+            correction.protected = true;
+            correction.protected_reason = Some(span.kind.reason().to_owned());
+            break;
+        }
+    }
+}
+
+/// Count internal paragraph breaks (blank lines: two or more newlines separated
+/// only by spaces/tabs).
+fn count_paragraph_breaks(text: &str) -> usize {
+    let mut normalized = String::with_capacity(text.len());
+    normalize_whitespace_into(text, &mut normalized);
+    let bytes = normalized.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let mut newlines = 1usize;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\n' => {
+                        newlines += 1;
+                        j += 1;
+                    }
+                    b' ' | b'\t' => j += 1,
+                    _ => break,
+                }
+            }
+            if newlines >= 2 {
+                count += 1;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn gap_allows_adjacent_duplicate(gap_tokens: &[Token<'_>]) -> bool {
+    if gap_tokens.is_empty() {
+        return false;
+    }
+    for token in gap_tokens {
+        match token.kind {
+            TokenKind::Whitespace => {
+                if count_paragraph_breaks(token.text) > 0 {
+                    return false;
+                }
+            }
+            TokenKind::Punctuation => {
+                if !token
+                    .text
+                    .chars()
+                    .all(|ch| matches!(ch, ',' | ';' | '—' | '–' | '-'))
+                {
+                    return false;
+                }
+            }
+            TokenKind::Word => return false,
+        }
+    }
+    true
+}
+
+/// Find immediate repeated word pairs (such as `as, as` or `the the`) within
+/// the same clause, returning `(lowercase_word, byte_start, byte_end)`.
+fn adjacent_repeated_words(text: &str) -> Vec<(String, usize, usize)> {
+    let tokens = tokenize(text);
+    let mut repeats = Vec::new();
+    let mut prev_word_index: Option<usize> = None;
+
+    for (index, token) in tokens.iter().enumerate() {
+        if token.kind != TokenKind::Word {
+            continue;
+        }
+        if let Some(prev_idx) = prev_word_index {
+            let prev = &tokens[prev_idx];
+            if gap_allows_adjacent_duplicate(&tokens[prev_idx + 1..index]) {
+                let prev_norm: String = prev
+                    .text
+                    .chars()
+                    .map(normalize_char)
+                    .flat_map(char::to_lowercase)
+                    .collect();
+                let curr_norm: String = token
+                    .text
+                    .chars()
+                    .map(normalize_char)
+                    .flat_map(char::to_lowercase)
+                    .collect();
+                if prev_norm == curr_norm && prev_norm.chars().any(char::is_alphabetic) {
+                    repeats.push((curr_norm, prev.start, token.end));
+                }
+            }
+        }
+        prev_word_index = Some(index);
+    }
+
+    repeats
+}
+
+fn push_unique_warning(warnings: &mut Vec<String>, message: String) {
+    if !warnings.iter().any(|existing| existing == &message) {
+        warnings.push(message);
+    }
+}
+
+/// Stage 5 deterministic sanity guards: reject edits that drop an internal
+/// paragraph break or introduce an immediate repeated word (e.g. `as, as`).
+pub fn apply_sanity_guards(original: &str, corrections: &mut [Correction]) {
+    if corrections.is_empty() {
+        return;
+    }
+
+    // 1) Dropped internal paragraph breaks.
+    for correction in corrections.iter_mut() {
+        if count_paragraph_breaks(&correction.orig)
+            > count_paragraph_breaks(&correction.replacement)
+        {
+            correction.guard_rejected = true;
+            push_unique_warning(
+                &mut correction.warnings,
+                "Drops an internal paragraph break.".to_owned(),
+            );
+        }
+    }
+
+    // 2) Introduced immediate repeated words (checked in rebuilt context so
+    //    boundary repetitions like `as` + `, as` are caught too).
+    let mut rebuilt = String::with_capacity(original.len());
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(corrections.len());
+    let mut cursor = 0usize;
+    for correction in corrections.iter() {
+        let start = utf16_to_byte(original, correction.orig_start);
+        let end = utf16_to_byte(original, correction.orig_end);
+        if start < cursor || end < start || end > original.len() {
+            return;
+        }
+        rebuilt.push_str(&original[cursor..start]);
+        let rep_start = rebuilt.len();
+        rebuilt.push_str(&correction.replacement);
+        ranges.push((rep_start, rebuilt.len()));
+        cursor = end;
+    }
+    rebuilt.push_str(&original[cursor..]);
+
+    let mut orig_counts: HashMap<String, usize> = HashMap::new();
+    for (word, _, _) in adjacent_repeated_words(original) {
+        *orig_counts.entry(word).or_insert(0) += 1;
+    }
+    let rebuilt_repeats = adjacent_repeated_words(&rebuilt);
+    let mut rebuilt_counts: HashMap<String, usize> = HashMap::new();
+    for (word, _, _) in &rebuilt_repeats {
+        *rebuilt_counts.entry(word.clone()).or_insert(0) += 1;
+    }
+
+    for (word, span_start, span_end) in rebuilt_repeats {
+        let orig_count = orig_counts.get(&word).copied().unwrap_or(0);
+        let new_count = rebuilt_counts.get(&word).copied().unwrap_or(0);
+        if new_count <= orig_count {
+            continue;
+        }
+        let snippet = rebuilt[span_start..span_end].trim();
+        let warning = format!("Introduces a repeated word (“{snippet}”).");
+        for (correction, &(rep_start, rep_end)) in corrections.iter_mut().zip(ranges.iter()) {
+            let touches = if rep_start == rep_end {
+                span_start < rep_start && rep_start < span_end
+            } else {
+                span_start < rep_end && rep_start < span_end
+            };
+            if touches {
+                correction.guard_rejected = true;
+                push_unique_warning(&mut correction.warnings, warning.clone());
+            }
+        }
+    }
+}
+
+/// True when a newly introduced Stage E verification diagnostic represents a
+/// substantive error/warning (Harper Spelling/Grammar/Agreement/WordOrder or
+/// Vale error/warning) that should start the causing edit rejected.
+///
+/// Style and Suggestion diagnostics (such as `long-sentence`, `WeaselWords`,
+/// `WordyPhrases`, `FillerPhrases`, unrequested `OxfordComma`, and Harper
+/// Style/Enhancement/Readability suggestions) return `false` so they stay
+/// informational warning chips without rejecting valid fixes.
+pub fn is_substantive_verification_diagnostic(diagnostic: &Diagnostic) -> bool {
+    if diagnostic.category == Category::Style
+        || diagnostic.severity == DiagnosticSeverity::Suggestion
+    {
+        return false;
+    }
+    if let Some(rule) = diagnostic.rule.as_deref() {
+        let lower = rule.to_ascii_lowercase();
+        if lower.contains("oxfordcomma")
+            || lower.contains("weasel")
+            || lower.contains("wordy")
+            || lower.contains("filler")
+            || lower.contains("longsentence")
+            || lower.contains("long-sentence")
+            || lower.contains("long_sentence")
+        {
+            return false;
+        }
+    }
+    match diagnostic.source {
+        DiagnosticSource::Harper => {
+            matches!(diagnostic.category, Category::Spelling | Category::Grammar)
+                && matches!(
+                    diagnostic.severity,
+                    DiagnosticSeverity::Warning | DiagnosticSeverity::Error
+                )
+        }
+        DiagnosticSource::Vale => matches!(
+            diagnostic.severity,
+            DiagnosticSeverity::Warning | DiagnosticSeverity::Error
+        ),
     }
 }
 
@@ -1021,13 +2123,15 @@ pub fn attach_verification_warnings(
         }
         let d_start = diagnostic.start.min(rebuilt_units.len());
         let d_end = diagnostic.end.clamp(d_start, rebuilt_units.len());
+        let substantive = is_substantive_verification_diagnostic(diagnostic);
         for (correction, (rep_start, rep_end)) in corrections.iter_mut().zip(ranges.iter()) {
             let start = byte_to_utf16(&rebuilt, *rep_start);
             let end = byte_to_utf16(&rebuilt, *rep_end);
-            if spans_overlap(start, end, d_start, d_end)
-                && !correction.warnings.iter().any(|w| w == &diagnostic.message)
-            {
-                correction.warnings.push(diagnostic.message.clone());
+            if spans_overlap(start, end, d_start, d_end) {
+                push_unique_warning(&mut correction.warnings, diagnostic.message.clone());
+                if substantive {
+                    correction.guard_rejected = true;
+                }
             }
         }
     }
@@ -1909,5 +3013,236 @@ mod tests {
         assert_eq!(split.groups.len(), 1, "{:?}", split.groups);
         assert_eq!(split.groups[0].orig, split_orig);
         assert_accept_all("sentence-split", split_orig, split_corr, &split.corrections);
+    }
+
+    #[test]
+    fn protected_guard_flags_code_urls_emails_and_numbers_dates_units() {
+        // Inline and fenced code
+        let code_orig = "Run `cargo test` and:\n```rust\nlet teh = 1;\n```\nDone.";
+        let code_corr = "Run `cargo check` and:\n```rust\nlet the = 1;\n```\nDone.";
+        let code_diff = diff_corrections(code_orig, code_corr, &[]);
+        assert_eq!(code_diff.corrections.len(), 2, "{:?}", code_diff.corrections);
+        assert!(code_diff.corrections.iter().all(|c| c.protected));
+        assert_eq!(
+            code_diff.corrections[0].protected_reason.as_deref(),
+            Some("Inside code")
+        );
+
+        // URL and email
+        let link_orig = "Visit https://example.com/teh or email alice@example.com for help.";
+        let link_corr = "Visit https://example.com/the or email bob@example.com for help.";
+        let link_diff = diff_corrections(link_orig, link_corr, &[]);
+        assert_eq!(link_diff.corrections.len(), 2, "{:?}", link_diff.corrections);
+        assert!(link_diff.corrections.iter().all(|c| c.protected));
+        assert_eq!(
+            link_diff.corrections[0].protected_reason.as_deref(),
+            Some("Touches a URL or email address")
+        );
+
+        // Numbers, dates, currency and units
+        let num_orig = "I want 1000 guineas on May 21, 2025, after the collapse of ‘86.";
+        let num_corr = "I want a thousand guineas on May 22, 2025, after the collapse of 1986.";
+        let num_diff = diff_corrections(num_orig, num_corr, &[]);
+        assert!(
+            num_diff.corrections.len() >= 3 && num_diff.corrections.iter().all(|c| c.protected),
+            "{:?}",
+            num_diff.corrections
+        );
+    }
+
+    #[test]
+    fn protected_guard_distinguishes_direct_quotes_from_outer_punctuation_contractions_and_scare_quotes() {
+        // Direct quotation interior (US spelling inside quote) -> protected.
+        let direct_orig = "She wrote, “The color of the center was gray.”";
+        let direct_corr = "She wrote, “The colour of the centre was grey.”";
+        let direct_diff = diff_corrections(direct_orig, direct_corr, &[]);
+        assert_eq!(direct_diff.corrections.len(), 3, "{:?}", direct_diff.corrections);
+        assert!(direct_diff.corrections.iter().all(|c| c.protected));
+        assert_eq!(
+            direct_diff.corrections[0].protected_reason.as_deref(),
+            Some("Inside a direct quotation")
+        );
+
+        // Standalone dialogue and attributed short quotes (from cheese.txt style) -> protected.
+        let dialogue_orig = "“Come in.”\n\n“Magic,” the piper answered. He asked, “How?”";
+        let dialogue_corr = "“Step in.”\n\n“Sorcery,” the piper answered. He asked, “Why?”";
+        let dialogue_diff = diff_corrections(dialogue_orig, dialogue_corr, &[]);
+        assert_eq!(dialogue_diff.corrections.len(), 3, "{:?}", dialogue_diff.corrections);
+        assert!(dialogue_diff.corrections.iter().all(|c| c.protected));
+
+        // UK outer quote punctuation and comma before opening quote -> NOT protected.
+        let outer_orig = "He said “It’s fine.”";
+        let outer_corr = "He said, “It’s fine”.";
+        let outer_diff = diff_corrections(outer_orig, outer_corr, &[]);
+        assert!(!outer_diff.corrections.is_empty());
+        assert!(
+            outer_diff.corrections.iter().all(|c| !c.protected),
+            "outer quote punctuation must not trigger protected guard: {:?}",
+            outer_diff.corrections
+        );
+
+        // Contractions, plural possessives, elisions and scare quotes -> NOT protected.
+        let scare_orig = "They’d called it ‘satire’ and a “dictatorship”, and ’tis in three days’ time they don’t care about teh mess.";
+        let scare_corr = "They’d called it ‘parody’ and a “tyranny”, and ’tis in three days’ time they don’t care about the mess.";
+        let scare_diff = diff_corrections(scare_orig, scare_corr, &[]);
+        assert_eq!(scare_diff.corrections.len(), 3, "{:?}", scare_diff.corrections);
+        assert!(
+            scare_diff.corrections.iter().all(|c| !c.protected),
+            "scare quotes and contractions must not trigger protected guard: {:?}",
+            scare_diff.corrections
+        );
+    }
+
+    #[test]
+    fn protected_guard_flags_proper_nouns_and_diacritics_without_blocking_normal_fixes() {
+        let orig = "Mateo Grgić met Adal in Torbay with some Obatzda. Grgić wrote about NATO. tiths is teh sentence.";
+        let corr = "Mateo Grgic met Adam in Torquay with some obatzda. Grgic wrote about Nato. This is the sentence.";
+        let diff = diff_corrections(orig, corr, &[]);
+        for c in &diff.corrections {
+            if matches!(c.orig.as_str(), "tiths" | "teh") {
+                assert!(!c.protected, "ordinary typo should not be protected: {c:?}");
+            } else {
+                assert!(c.protected, "proper noun/diacritic should be protected: {c:?}");
+            }
+        }
+
+        // Adding a possessive suffix to a proper noun keeps the stem intact -> NOT protected.
+        let poss_orig = "Ahmed prose is sharp.";
+        let poss_corr = "Ahmed’s prose is sharp.";
+        let poss_diff = diff_corrections(poss_orig, poss_corr, &[]);
+        assert_eq!(poss_diff.corrections.len(), 1);
+        assert!(!poss_diff.corrections[0].protected, "{:?}", poss_diff.corrections);
+    }
+
+    #[test]
+    fn sanity_guards_reject_introduced_repeated_words_and_dropped_paragraph_breaks() {
+        // Introduced repeated word (`as, as`)
+        let dup_orig = "Remembered almost solely as simply, like I said.";
+        let dup_corr = "Remembered almost solely as, as, like I said.";
+        let dup_diff = diff_corrections(dup_orig, dup_corr, &[]);
+        assert!(
+            dup_diff
+                .corrections
+                .iter()
+                .any(|c| c.guard_rejected
+                    && c.warnings
+                        .iter()
+                        .any(|w| w.contains("Introduces a repeated word") && w.contains("as, as"))),
+            "{:?}",
+            dup_diff.corrections
+        );
+
+        // Pre-existing repeated word stays unflagged when untouched.
+        let existing_orig = "She knew that that was teh plan.";
+        let existing_corr = "She knew that that was the plan.";
+        let existing_diff = diff_corrections(existing_orig, existing_corr, &[]);
+        assert_eq!(existing_diff.corrections.len(), 1);
+        assert!(!existing_diff.corrections[0].guard_rejected);
+        assert!(existing_diff.corrections[0].warnings.is_empty());
+
+        // Dropped internal paragraph break
+        let para_orig = "First paragraph.\n\nSecond paragraph.";
+        let para_corr = "First paragraph. Second paragraph.";
+        let para_diff = diff_corrections(para_orig, para_corr, &[]);
+        assert_eq!(para_diff.corrections.len(), 1, "{:?}", para_diff.corrections);
+        assert!(para_diff.corrections[0].guard_rejected);
+        assert!(
+            para_diff.corrections[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("paragraph break")),
+            "{:?}",
+            para_diff.corrections[0].warnings
+        );
+    }
+
+    #[test]
+    fn substantive_verification_guard_rejects_errors_but_keeps_style_and_suggestions_informational() {
+        let original = "The colour is nice and the list has apples, pears, and plums.";
+        let corrected = "The color is very nice and the list has apples, pears and plums.";
+        let mut diff = diff_corrections(original, corrected, &[]);
+        let color_byte = corrected.find("color").unwrap();
+        let very_byte = corrected.find("very").unwrap();
+        let list_byte = corrected.find("apples, pears and plums").unwrap();
+
+        let corrected_diagnostics = vec![
+            // Substantive Harper spelling warning -> guard_rejected = true
+            lint_diagnostic(
+                DiagnosticSource::Harper,
+                byte_to_utf16(corrected, color_byte),
+                byte_to_utf16(corrected, color_byte + 5),
+                Category::Spelling,
+                "Did you mean `colour`?",
+                DiagnosticSeverity::Warning,
+                &[("colour", "colour")],
+            ),
+            // Style Vale rule (even if severity were warning) -> informational only
+            Diagnostic {
+                source: DiagnosticSource::Vale,
+                start: byte_to_utf16(corrected, very_byte),
+                end: byte_to_utf16(corrected, very_byte + 4),
+                category: Category::Style,
+                message: "Consider removing 'very'.".to_owned(),
+                suggestions: Vec::new(),
+                severity: DiagnosticSeverity::Warning,
+                rule: Some("LocalProof.WeaselWords".to_owned()),
+            },
+            // Suggestion-level Vale OxfordComma -> informational only
+            Diagnostic {
+                source: DiagnosticSource::Vale,
+                start: byte_to_utf16(corrected, list_byte),
+                end: byte_to_utf16(corrected, list_byte + "apples, pears and plums".len()),
+                category: Category::Punctuation,
+                message: "Use the Oxford comma.".to_owned(),
+                suggestions: Vec::new(),
+                severity: DiagnosticSeverity::Suggestion,
+                rule: Some("LocalProof.OxfordComma".to_owned()),
+            },
+        ];
+
+        attach_verification_warnings(
+            original,
+            corrected,
+            &[],
+            &corrected_diagnostics,
+            &mut diff.corrections,
+        );
+
+        let color = diff
+            .corrections
+            .iter()
+            .find(|c| c.replacement == "color")
+            .unwrap();
+        assert!(color.guard_rejected, "{color:?}");
+        assert_eq!(color.warnings, vec!["Did you mean `colour`?"]);
+
+        let very = diff
+            .corrections
+            .iter()
+            .find(|c| c.replacement.contains("very"))
+            .unwrap();
+        assert!(!very.guard_rejected, "Style lint must stay informational: {very:?}");
+        assert_eq!(very.warnings, vec!["Consider removing 'very'."]);
+
+        let comma = diff
+            .corrections
+            .iter()
+            .find(|c| c.orig.contains(',') && c.replacement.is_empty())
+            .unwrap();
+        assert!(!comma.guard_rejected, "OxfordComma suggestion must stay informational: {comma:?}");
+        assert_eq!(comma.warnings, vec!["Use the Oxford comma."]);
+
+        // Substantive Vale error/warning (non-style) -> guard_rejected = true
+        let vale_err = Diagnostic {
+            source: DiagnosticSource::Vale,
+            start: 0,
+            end: 5,
+            category: Category::Grammar,
+            message: "Subject-verb agreement error.".to_owned(),
+            suggestions: Vec::new(),
+            severity: DiagnosticSeverity::Error,
+            rule: Some("Custom.Agreement".to_owned()),
+        };
+        assert!(is_substantive_verification_diagnostic(&vale_err));
     }
 }
