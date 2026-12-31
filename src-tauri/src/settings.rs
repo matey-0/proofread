@@ -71,6 +71,12 @@ pub struct DecisionModelConfig {
     /// sentence rewrites using the proofreading model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fallback_to_main_model: bool,
+    /// Optional Stage 8 disagreement adjudication: when a linter and the
+    /// proofreading model disagree on an overlapping span (missed substantive
+    /// error or competing replacement), ask the System One decision model to
+    /// choose among original, model and linter. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adjudicate_disagreements: bool,
 }
 
 impl Default for DecisionModelConfig {
@@ -80,6 +86,7 @@ impl Default for DecisionModelConfig {
             provider: DEFAULT_PROVIDER_ID.to_owned(),
             model: String::new(),
             fallback_to_main_model: false,
+            adjudicate_disagreements: false,
         }
     }
 }
@@ -514,13 +521,15 @@ mod tests {
             provider: "custom".to_owned(),
             model: "d1".to_owned(),
             fallback_to_main_model: false,
+            adjudicate_disagreements: false,
         };
         save_settings(&dir, &settings).unwrap();
 
         assert_eq!(load_settings(&dir).unwrap(), settings);
 
-        // fallback_to_main_model roundtrips when enabled.
+        // fallback_to_main_model and adjudicate_disagreements roundtrip when enabled.
         settings.decision_model.fallback_to_main_model = true;
+        settings.decision_model.adjudicate_disagreements = true;
         save_settings(&dir, &settings).unwrap();
         assert_eq!(load_settings(&dir).unwrap(), settings);
     }
@@ -532,6 +541,8 @@ mod tests {
         assert!(settings.decision_model.enabled);
         assert_eq!(settings.decision_model.provider, DEFAULT_PROVIDER_ID);
         assert_eq!(settings.decision_model.model, "d1");
+        assert!(!settings.decision_model.fallback_to_main_model);
+        assert!(!settings.decision_model.adjudicate_disagreements);
     }
 
     #[test]

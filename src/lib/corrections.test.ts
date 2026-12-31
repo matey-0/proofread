@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyAlternativeReplacement,
   applySelectionReplacement,
   buildSentenceCards,
   dictionaryCandidateFor,
@@ -33,6 +34,7 @@ function correction(
     protectedReason: null,
     guardRejected: false,
     warnings: [],
+    alternative: null,
     ...extras,
   };
 }
@@ -240,4 +242,45 @@ test("dictionaryCandidateFor returns clean single words for spelling and proper-
     ),
     null,
   );
+});
+
+test("applyAlternativeReplacement swaps competing edits reversibly and keeps missed errors intact", () => {
+  const competing = correction("h1", 10, 19, "sentincel", "sentinel", false, {
+    category: "spelling",
+    alternative: {
+      replacement: "sentence",
+      source: "Harper",
+      reason: "Harper: Did you mean `sentence`?",
+    },
+  });
+  const first = applyAlternativeReplacement([competing], "h1");
+  assert.equal(first.applied, true);
+  assert.equal(first.rememberedSource, "Harper");
+  assert.equal(first.corrections[0].replacement, "sentence");
+  assert.equal(first.corrections[0].alternative?.source, "Model");
+  assert.equal(first.corrections[0].alternative?.replacement, "sentinel");
+
+  // Flipping back restores the model edit and preserves Harper as the alternative source.
+  const back = applyAlternativeReplacement(
+    first.corrections,
+    "h1",
+    first.rememberedSource,
+  );
+  assert.equal(back.applied, true);
+  assert.equal(back.corrections[0].replacement, "sentinel");
+  assert.equal(back.corrections[0].alternative?.source, "Harper");
+  assert.equal(back.corrections[0].alternative?.replacement, "sentence");
+
+  // Trigger 1 (missed error) keeps replacement identical so accepting applies it cleanly.
+  const missed = correction("adj-1", 8, 12, "meat", "meet", true, {
+    category: "grammar",
+    alternative: {
+      replacement: "meet",
+      source: "Harper",
+      reason: "Harper: Did you mean `meet`?",
+    },
+  });
+  const appliedMissed = applyAlternativeReplacement([missed], "adj-1");
+  assert.equal(appliedMissed.applied, true);
+  assert.equal(appliedMissed.corrections[0].replacement, "meet");
 });

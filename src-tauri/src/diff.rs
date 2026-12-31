@@ -38,6 +38,23 @@ pub enum CorrectionState {
     Rejected,
 }
 
+/// An alternative replacement proposed by a linter and preferred by the
+/// optional Stage 8 disagreement adjudicator. Surfaced as a one-click option
+/// on the card rather than silently overwriting the proofreading model's
+/// choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct CorrectionAlternative {
+    /// Replacement text for the owning correction's exact original span.
+    pub replacement: String,
+    /// Human-readable source label (e.g. "Harper", "Vale", or "Model").
+    pub source: String,
+    /// Optional short note explaining why the alternative was suggested.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "types.ts", rename_all = "camelCase")]
@@ -71,6 +88,11 @@ pub struct Correction {
     /// verification (new diagnostics found on the corrected text).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Optional alternative replacement surfaced by Stage 8 disagreement
+    /// adjudication (one-click switch on the card; never silently overwrites
+    /// the model's edit).
+    #[serde(default)]
+    pub alternative: Option<CorrectionAlternative>,
 }
 
 /// A contiguous aligned sentence group in the original text (1..N original
@@ -807,6 +829,7 @@ pub fn diff_corrections(
             protected_reason: None,
             guard_rejected: false,
             warnings: Vec::new(),
+            alternative: None,
         });
     }
 
@@ -1642,6 +1665,22 @@ fn is_possessive_only_on_proper_noun(correction: &Correction) -> bool {
         return false;
     }
     old_words[0] != new_words[0] && strip_possessive(old_words[0]) == strip_possessive(new_words[0])
+}
+
+/// True when a UTF-16 span in `original` overlaps the interior of any
+/// protected span (code, URL/email, direct quotation, number/date/unit, or
+/// proper noun/diacritic). Used by Stage 8 disagreement adjudication so
+/// missed-error suggestions never propose editing protected text.
+pub fn span_is_protected(original: &str, orig_start: usize, orig_end: usize) -> bool {
+    let spans = find_protected_spans(original);
+    if spans.is_empty() {
+        return false;
+    }
+    let start = utf16_to_byte(original, orig_start);
+    let end = utf16_to_byte(original, orig_end);
+    spans
+        .iter()
+        .any(|span| overlaps_protected_interior(start, end, span.start, span.end))
 }
 
 /// Stage 5 protected-span guard: mark corrections that alter protected spans

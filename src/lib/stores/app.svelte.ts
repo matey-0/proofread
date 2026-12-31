@@ -28,6 +28,7 @@ import {
   readabilityLevelLabel,
 } from "../analysis";
 import {
+  applyAlternativeReplacement,
   applySelectionReplacement,
   buildSentenceCards,
   initialCorrectionStates,
@@ -152,6 +153,7 @@ export class AppStore {
   private explanationRequestId = 0;
   private endpointHealthRequestId = 0;
   private outputNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+  private alternativeSources: Record<string, string> = {};
 
   async load(): Promise<void> {
     try {
@@ -1114,6 +1116,29 @@ export class AppStore {
     this.recordFeedback("accept", [id]);
   }
 
+  applyCorrectionAlternative(id: string): void {
+    if (this.correctionsStale || this.output.status !== "done") {
+      return;
+    }
+    const result = applyAlternativeReplacement(
+      this.output.corrections,
+      id,
+      this.alternativeSources[id],
+    );
+    if (!result.applied) {
+      return;
+    }
+    if (result.rememberedSource) {
+      this.alternativeSources[id] = result.rememberedSource;
+    }
+    this.output = {
+      ...this.output,
+      corrections: result.corrections,
+      correctionStates: { ...this.output.correctionStates, [id]: "accepted" },
+    };
+    this.recordFeedback("accept", [id]);
+  }
+
   rejectCorrection(id: string): void {
     this.setCorrectionState(id, "rejected");
     this.recordFeedback("reject", [id]);
@@ -1472,6 +1497,7 @@ export class AppStore {
         break;
       case "done": {
         this.endpointHealth = "ok";
+        this.alternativeSources = {};
         const corrections = event.diff?.corrections ?? [];
         const groups = event.diff?.groups ?? [];
         const hadProgressive =

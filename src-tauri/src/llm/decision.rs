@@ -14,7 +14,7 @@
 //! pass on the configured proofreading model checks only large sentence
 //! rewrites.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -22,19 +22,34 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-use crate::diff::{self, Correction, DiffResult, SentenceGroup};
-use crate::lint::{Category, Diagnostic};
+use crate::analysis::stats::sentence_spans;
+use crate::diff::{self, Correction, CorrectionAlternative, CorrectionSeverity, DiffResult, SentenceGroup};
+use crate::lint::{Category, Diagnostic, DiagnosticSource, Severity as DiagnosticSeverity, dictionary};
 use crate::offsets::utf16_to_byte;
 use crate::settings::Provider;
 
 use super::client::{self, CancellationToken};
 use super::json;
-use super::prompts::{self, DecisionPromptItem};
+use super::prompts::{self, AdjudicationPromptItem, DecisionPromptItem};
 
 /// Mark a sentence group's eligible corrections optional at or above this
 /// "changes author's meaning?" probability (calibrated in Stage 7 against
 /// `d3:mini` on 24 controlled cases + 58 real baseline edits: 0% FP, F1 0.800).
 pub const MEANING_CHANGE_THRESHOLD: f64 = 0.60;
+
+/// Minimum `choice` probability for Stage 8 two-way adjudication (`original`
+/// vs. `linter`) to surface a missed linter fix as an optional suggestion.
+pub const ADJUDICATION_TWO_WAY_LINTER_THRESHOLD: f64 = 0.70;
+
+/// Minimum `choice` probability for Stage 8 three-way adjudication (`original`
+/// vs. `model` vs. `linter`) to surface the linter's competing edit as a
+/// one-click alternative on the card.
+pub const ADJUDICATION_THREE_WAY_LINTER_THRESHOLD: f64 = 0.55;
+
+/// Minimum `choice` probability for Stage 8 three-way adjudication (`original`
+/// vs. `model` vs. `linter`) to mark the model's edit optional in favour of
+/// keeping the author's original.
+pub const ADJUDICATION_THREE_WAY_ORIGINAL_THRESHOLD: f64 = 0.60;
 
 /// Maximum number of changed sentence groups batched into one `/v1/systemone`
 /// request. Stage 7 live calibration on FastFlowLM `d3:mini` showed single-item
@@ -851,6 +866,587 @@ where
     })
 }
 
+/// Kind of Stage 8 disagreement between a rule-based linter and the
+/// proofreading model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisagreementKind {
+    /// Linter flagged a substantive spelling/grammar error with a suggestion
+    /// that the proofreading model left completely unchanged.
+    MissedError {
+        orig_start: usize,
+        orig_end: usize,
+        orig: String,
+        linter_replacement: String,
+        category: Category,
+        severity: CorrectionSeverity,
+        source: String,
+        message: String,
+    },
+    /// Linter and proofreading model proposed different replacements for an
+    /// overlapping span.
+    CompetingEdit {
+        correction_index: usize,
+        linter_replacement: String,
+        source: String,
+        message: String,
+    },
+}
+
+/// One Stage 8 disagreement candidate ready for System One `choice`
+/// adjudication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisagreementCandidate {
+    pub id: String,
+    pub item: AdjudicationPromptItem,
+    pub kind: DisagreementKind,
+}
+
+fn source_label(source: DiagnosticSource) -> &'static str {
+    match source {
+        DiagnosticSource::Harper => "Harper",
+        DiagnosticSource::Vale => "Vale",
+    }
+}
+
+fn diagnostic_source_priority(source: DiagnosticSource) -> u8 {
+    match source {
+        DiagnosticSource::Harper => 0,
+        DiagnosticSource::Vale => 1,
+    }
+}
+
+fn diagnostic_category_priority(category: Category) -> u8 {
+    match category {
+        Category::Spelling => 0,
+        Category::Grammar => 1,
+        Category::Capitalisation => 2,
+        Category::Punctuation => 3,
+        Category::Style => 4,
+    }
+}
+
+fn spans_overlap_utf16(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    if a_start == a_end {
+        b_start <= a_start && a_start < b_end
+    } else if b_start == b_end {
+        a_start <= b_start && b_start < a_end
+    } else {
+        a_start < b_end && b_start < a_end
+    }
+}
+
+fn containing_sentence_range(original: &str, byte_start: usize, byte_end: usize) -> Range<usize> {
+    let spans = sentence_spans(original);
+    for span in &spans {
+        if span.start <= byte_start && byte_end <= span.end {
+            return span.clone();
+        }
+    }
+    let mut start = byte_start;
+    let mut end = byte_end;
+    for span in &spans {
+        if span.start < byte_end && byte_start < span.end {
+            start = start.min(span.start);
+            end = end.max(span.end);
+        }
+    }
+    start.min(original.len())..end.min(original.len())
+}
+
+fn replace_byte_range_in_slice(
+    original: &str,
+    sentence_range: &Range<usize>,
+    target_start: usize,
+    target_end: usize,
+    replacement: &str,
+) -> String {
+    let start = target_start.clamp(sentence_range.start, sentence_range.end);
+    let end = target_end.clamp(start, sentence_range.end);
+    let mut out = String::with_capacity(sentence_range.len() + replacement.len());
+    out.push_str(&original[sentence_range.start..start]);
+    out.push_str(replacement);
+    out.push_str(&original[end..sentence_range.end]);
+    out.trim().to_owned()
+}
+
+fn is_in_personal_dictionary(orig_span: &str, dictionary_set: &HashSet<String>) -> bool {
+    if dictionary_set.is_empty() {
+        return false;
+    }
+    if dictionary_set.contains(&orig_span.trim().to_lowercase()) {
+        return true;
+    }
+    dictionary::normalize_term(orig_span)
+        .map(|term| dictionary_set.contains(&term.to_lowercase()))
+        .unwrap_or(false)
+}
+
+/// Extract Stage 8 disagreement candidates between substantive linter findings
+/// (`Spelling` or `Grammar` with a replacement suggestion) and the proofreading
+/// model's diff. Personal dictionary terms and protected/guard-rejected spans
+/// are always skipped.
+pub fn select_disagreements(
+    original: &str,
+    diff_result: &DiffResult,
+    diagnostics: &[Diagnostic],
+    dictionary_terms: &[String],
+) -> Vec<DisagreementCandidate> {
+    let dictionary_set: HashSet<String> = dictionary_terms
+        .iter()
+        .filter_map(|term| dictionary::normalize_term(term).map(|clean| clean.to_lowercase()))
+        .collect();
+
+    // Keep substantive Spelling/Grammar diagnostics that offer a real
+    // replacement different from the original text and aren't in the personal
+    // dictionary.
+    let mut qualifying: Vec<(&Diagnostic, usize, usize, String, String)> = Vec::new();
+    for diagnostic in diagnostics {
+        if !matches!(diagnostic.category, Category::Spelling | Category::Grammar) {
+            continue;
+        }
+        if diagnostic.start >= diagnostic.end {
+            continue;
+        }
+        let byte_start = utf16_to_byte(original, diagnostic.start);
+        let byte_end = utf16_to_byte(original, diagnostic.end);
+        if byte_start >= byte_end || byte_end > original.len() {
+            continue;
+        }
+        let orig_span = &original[byte_start..byte_end];
+        if orig_span.trim().is_empty() || is_in_personal_dictionary(orig_span, &dictionary_set) {
+            continue;
+        }
+        let Some(suggestion) = diagnostic.suggestions.iter().find(|s| {
+            let trimmed = s.replacement.trim();
+            !trimmed.is_empty()
+                && s.replacement != orig_span
+                && !diff::differs_only_in_whitespace_or_typography(orig_span, &s.replacement)
+        }) else {
+            continue;
+        };
+        qualifying.push((
+            diagnostic,
+            byte_start,
+            byte_end,
+            orig_span.to_owned(),
+            suggestion.replacement.clone(),
+        ));
+    }
+
+    // Rank highest-priority diagnostics first so overlapping findings keep one
+    // authoritative linter suggestion (Harper > Vale, Spelling > Grammar).
+    qualifying.sort_by_key(|(diag, _, _, _, _)| {
+        (
+            diagnostic_source_priority(diag.source),
+            diagnostic_category_priority(diag.category),
+            std::cmp::Reverse(diag.end - diag.start),
+            diag.start,
+        )
+    });
+
+    let mut deduped: Vec<(&Diagnostic, usize, usize, String, String)> = Vec::new();
+    for item in qualifying {
+        let overlaps_chosen = deduped.iter().any(|(chosen, _, _, _, _)| {
+            spans_overlap_utf16(chosen.start, chosen.end, item.0.start, item.0.end)
+        });
+        if !overlaps_chosen {
+            deduped.push(item);
+        }
+    }
+    deduped.sort_by_key(|(diag, _, _, _, _)| (diag.start, diag.end));
+
+    let mut candidates = Vec::new();
+    for (diagnostic, diag_byte_start, diag_byte_end, orig_span, suggestion) in deduped {
+        let overlapping: Vec<usize> = diff_result
+            .corrections
+            .iter()
+            .enumerate()
+            .filter_map(|(index, correction)| {
+                spans_overlap_utf16(
+                    correction.orig_start,
+                    correction.orig_end,
+                    diagnostic.start,
+                    diagnostic.end,
+                )
+                .then_some(index)
+            })
+            .collect();
+
+        let source = source_label(diagnostic.source).to_owned();
+        let message = diagnostic.message.trim().to_owned();
+
+        match overlapping.as_slice() {
+            // Trigger 1: linter flagged a substantive error that the model left unchanged.
+            [] => {
+                if diff::span_is_protected(original, diagnostic.start, diagnostic.end) {
+                    continue;
+                }
+                let sentence_range =
+                    containing_sentence_range(original, diag_byte_start, diag_byte_end);
+                let original_sentence = original[sentence_range.clone()].trim().to_owned();
+                let linter_sentence = replace_byte_range_in_slice(
+                    original,
+                    &sentence_range,
+                    diag_byte_start,
+                    diag_byte_end,
+                    &suggestion,
+                );
+                if original_sentence.is_empty() || linter_sentence == original_sentence {
+                    continue;
+                }
+                let id = format!("disagree-{}", candidates.len() + 1);
+                let severity = if diagnostic.severity == DiagnosticSeverity::Error {
+                    CorrectionSeverity::High
+                } else {
+                    CorrectionSeverity::Medium
+                };
+                candidates.push(DisagreementCandidate {
+                    id: id.clone(),
+                    item: AdjudicationPromptItem {
+                        id,
+                        original_sentence,
+                        model_sentence: None,
+                        linter_sentence,
+                        linter_source: source.clone(),
+                        linter_note: message.clone(),
+                    },
+                    kind: DisagreementKind::MissedError {
+                        orig_start: diagnostic.start,
+                        orig_end: diagnostic.end,
+                        orig: orig_span,
+                        linter_replacement: suggestion,
+                        category: diagnostic.category,
+                        severity,
+                        source,
+                        message,
+                    },
+                });
+            }
+            // Trigger 2: linter and model proposed competing replacements for the same span.
+            [corr_index] => {
+                let correction = &diff_result.corrections[*corr_index];
+                if correction.protected || correction.guard_rejected {
+                    continue;
+                }
+                // Only adjudicate when the diagnostic lies cleanly within the
+                // correction's original span so swapping the replacement is
+                // exact and never corrupts surrounding words.
+                if diagnostic.start < correction.orig_start || diagnostic.end > correction.orig_end
+                {
+                    continue;
+                }
+                let corr_byte_start = utf16_to_byte(original, correction.orig_start);
+                let corr_byte_end = utf16_to_byte(original, correction.orig_end);
+                if corr_byte_start > diag_byte_start
+                    || diag_byte_end > corr_byte_end
+                    || corr_byte_end > original.len()
+                {
+                    continue;
+                }
+                let mut linter_replacement =
+                    String::with_capacity(correction.orig.len() + suggestion.len());
+                linter_replacement.push_str(&original[corr_byte_start..diag_byte_start]);
+                linter_replacement.push_str(&suggestion);
+                linter_replacement.push_str(&original[diag_byte_end..corr_byte_end]);
+
+                if linter_replacement == correction.replacement
+                    || diff::differs_only_in_whitespace_or_typography(
+                        &correction.replacement,
+                        &linter_replacement,
+                    )
+                {
+                    continue;
+                }
+
+                let sentence_range =
+                    containing_sentence_range(original, corr_byte_start, corr_byte_end);
+                let original_sentence = original[sentence_range.clone()].trim().to_owned();
+                let sentence_corrections: Vec<&Correction> = diff_result
+                    .corrections
+                    .iter()
+                    .filter(|c| {
+                        let s = utf16_to_byte(original, c.orig_start);
+                        let e = utf16_to_byte(original, c.orig_end);
+                        s >= sentence_range.start && e <= sentence_range.end
+                    })
+                    .collect();
+                let model_sentence = rewrite_span(original, &sentence_range, &sentence_corrections)
+                    .trim()
+                    .to_owned();
+                let mut linter_corr = correction.clone();
+                linter_corr.replacement = linter_replacement.clone();
+                let linter_sentence_corrections: Vec<&Correction> = diff_result
+                    .corrections
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, c)| {
+                        let s = utf16_to_byte(original, c.orig_start);
+                        let e = utf16_to_byte(original, c.orig_end);
+                        if s >= sentence_range.start && e <= sentence_range.end {
+                            if idx == *corr_index {
+                                Some(&linter_corr)
+                            } else {
+                                Some(c)
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let linter_sentence =
+                    rewrite_span(original, &sentence_range, &linter_sentence_corrections)
+                        .trim()
+                        .to_owned();
+                if original_sentence.is_empty()
+                    || model_sentence == linter_sentence
+                    || linter_sentence == original_sentence
+                {
+                    continue;
+                }
+                let id = format!("disagree-{}", candidates.len() + 1);
+                candidates.push(DisagreementCandidate {
+                    id: id.clone(),
+                    item: AdjudicationPromptItem {
+                        id,
+                        original_sentence,
+                        model_sentence: Some(model_sentence),
+                        linter_sentence,
+                        linter_source: source.clone(),
+                        linter_note: message.clone(),
+                    },
+                    kind: DisagreementKind::CompetingEdit {
+                        correction_index: *corr_index,
+                        linter_replacement,
+                        source,
+                        message,
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+
+    candidates
+}
+
+/// Apply Stage 8 `choice` verdicts to `diff_result`.
+///
+/// Never silently overwrites the proofreading model's choice:
+/// - Trigger 1 (missed error) linter wins are inserted as `optional: true`
+///   cards (starting rejected) with `alternative` populated so one click
+///   accepts the linter fix.
+/// - Trigger 2 (competing edit) linter wins attach `alternative` to the
+///   existing card so one click switches between the model and linter edits.
+/// - Trigger 2 original wins mark the existing card `optional: true` with an
+///   explanatory warning.
+pub fn apply_adjudication_verdicts(
+    original: &str,
+    diff_result: &mut DiffResult,
+    candidates: &[DisagreementCandidate],
+    answers: &HashMap<String, json::ChoiceAnswer>,
+) {
+    let mut inserted = Vec::new();
+
+    for candidate in candidates {
+        let Some(answer) = answers.get(&candidate.id) else {
+            continue;
+        };
+        match &candidate.kind {
+            DisagreementKind::MissedError {
+                orig_start,
+                orig_end,
+                orig,
+                linter_replacement,
+                category,
+                severity,
+                source,
+                message,
+            } => {
+                if answer.choice == "linter"
+                    && answer.probability_of("linter") >= ADJUDICATION_TWO_WAY_LINTER_THRESHOLD
+                {
+                    let reason = if message.is_empty() {
+                        format!("{source} suggestion preferred by decision model.")
+                    } else {
+                        format!("{source}: {message}")
+                    };
+                    inserted.push(Correction {
+                        id: format!("adj-{}", inserted.len() + 1),
+                        orig_start: *orig_start,
+                        orig_end: *orig_end,
+                        orig: orig.clone(),
+                        replacement: linter_replacement.clone(),
+                        category: *category,
+                        severity: *severity,
+                        explanation: Some(reason.clone()),
+                        optional: true,
+                        protected: false,
+                        protected_reason: None,
+                        guard_rejected: false,
+                        warnings: Vec::new(),
+                        alternative: Some(CorrectionAlternative {
+                            replacement: linter_replacement.clone(),
+                            source: source.clone(),
+                            reason: Some(reason),
+                        }),
+                    });
+                }
+            }
+            DisagreementKind::CompetingEdit {
+                correction_index,
+                linter_replacement,
+                source,
+                message,
+            } => {
+                let Some(correction) = diff_result.corrections.get_mut(*correction_index) else {
+                    continue;
+                };
+                if answer.choice == "linter"
+                    && answer.probability_of("linter") >= ADJUDICATION_THREE_WAY_LINTER_THRESHOLD
+                {
+                    let reason = if message.is_empty() {
+                        Some(format!(
+                            "Decision model preferred {source}'s suggestion."
+                        ))
+                    } else {
+                        Some(format!("{source}: {message}"))
+                    };
+                    correction.alternative = Some(CorrectionAlternative {
+                        replacement: linter_replacement.clone(),
+                        source: source.clone(),
+                        reason,
+                    });
+                } else if answer.choice == "original"
+                    && answer.probability_of("original")
+                        >= ADJUDICATION_THREE_WAY_ORIGINAL_THRESHOLD
+                {
+                    correction.optional = true;
+                    let note = "Decision model preferred keeping the original.".to_owned();
+                    if !correction.warnings.contains(&note) {
+                        correction.warnings.push(note);
+                    }
+                }
+            }
+        }
+    }
+
+    if !inserted.is_empty() {
+        diff_result.corrections.extend(inserted);
+        diff_result.corrections.sort_by(|a, b| {
+            a.orig_start
+                .cmp(&b.orig_start)
+                .then_with(|| a.orig_end.cmp(&b.orig_end))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        diff_result.groups =
+            diff::group_corrections_by_sentence(original, &diff_result.corrections);
+    }
+}
+
+async fn run_adjudication_item(
+    provider: &Provider,
+    model: &str,
+    item: &AdjudicationPromptItem,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<json::ChoiceAnswer, (DecisionFailure, String)> {
+    let state = prompts::build_adjudication_state(item);
+    let questions = prompts::build_adjudication_questions(item);
+    let allowed: &[&str] = if item.model_sentence.is_some() {
+        &["original", "model", "linter"]
+    } else {
+        &["original", "linter"]
+    };
+    let raw = client::decision(provider, model, &state, questions, timeout, cancel)
+        .await
+        .map_err(|error| (classify_decision_error(&error), decision_error_message(&error)))?;
+    let mut parsed = json::parse_decision_choices(&raw, &[item.id.as_str()], allowed).map_err(
+        |message| {
+            (
+                classify_decision_failure(&message),
+                server_error_message(&message),
+            )
+        },
+    )?;
+    parsed.remove(&item.id).ok_or_else(|| {
+        (
+            DecisionFailure::ServerError,
+            format!("the decision response is missing an answer for “{}”", item.id),
+        )
+    })
+}
+
+/// Ask the System One decision model (`choice` question type) to adjudicate
+/// Stage 8 disagreements between linters and the proofreading model.
+#[allow(clippy::too_many_arguments)]
+pub async fn adjudicate_disagreements_detailed<F>(
+    provider: &Provider,
+    model: &str,
+    original: &str,
+    diff_result: &DiffResult,
+    diagnostics: &[Diagnostic],
+    dictionary_terms: &[String],
+    timeout: Duration,
+    cancel: &CancellationToken,
+    mut on_progress: F,
+) -> Result<DecisionCheckOutcome, DecisionCheckFailure>
+where
+    F: FnMut(u32, u32) + Send,
+{
+    let candidates = select_disagreements(original, diff_result, diagnostics, dictionary_terms);
+    if candidates.is_empty() {
+        return Ok(DecisionCheckOutcome {
+            checked: 0,
+            updated: diff_result.clone(),
+        });
+    }
+
+    let total = candidates.len() as u32;
+    on_progress(0, total);
+    let mut answers = HashMap::with_capacity(candidates.len());
+    let mut completed = 0u32;
+
+    for candidate in &candidates {
+        if cancel.is_cancelled() {
+            return Err(DecisionCheckFailure {
+                checked: completed,
+                kind: None,
+                explanation: "Cancelled.".to_owned(),
+                message: String::new(),
+            });
+        }
+        let answer = run_adjudication_item(provider, model, &candidate.item, timeout, cancel)
+            .await
+            .map_err(|(kind, message)| {
+                if cancel.is_cancelled() {
+                    DecisionCheckFailure {
+                        checked: completed,
+                        kind: None,
+                        explanation: "Cancelled.".to_owned(),
+                        message: String::new(),
+                    }
+                } else {
+                    DecisionCheckFailure {
+                        checked: completed,
+                        kind: Some(kind),
+                        explanation: kind.explanation().to_owned(),
+                        message,
+                    }
+                }
+            })?;
+        answers.insert(candidate.id.clone(), answer);
+        completed += 1;
+        on_progress(completed, total);
+    }
+
+    let mut updated = diff_result.clone();
+    apply_adjudication_verdicts(original, &mut updated, &candidates, &answers);
+    Ok(DecisionCheckOutcome {
+        checked: total,
+        updated,
+    })
+}
+
 /// Convenience wrapper around [`check_optional_corrections_detailed`].
 #[allow(clippy::too_many_arguments)]
 pub async fn check_optional_corrections<F>(
@@ -936,6 +1532,7 @@ mod tests {
             protected_reason: None,
             guard_rejected: false,
             warnings: Vec::new(),
+            alternative: None,
         }
     }
 
@@ -1687,5 +2284,258 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.checked, 1);
         assert!(outcome.updated.corrections[0].optional);
+    }
+
+    #[test]
+    fn select_disagreements_detects_missed_errors_and_competing_edits_and_respects_dictionary() {
+        let original = "We will meat at noon. This is a sentincel. I had Obatzda.";
+        let corrected = "We will meat at noon. This is a sentinel. I had Obatzda.";
+        let diagnostics = vec![
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: 8,
+                end: 12,
+                category: Category::Grammar,
+                message: "Did you mean `meet`?".to_owned(),
+                suggestions: vec![crate::lint::DiagnosticSuggestion {
+                    label: "meet".to_owned(),
+                    replacement: "meet".to_owned(),
+                }],
+                severity: Severity::Warning,
+                rule: None,
+            },
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: 32,
+                end: 41,
+                category: Category::Spelling,
+                message: "Did you mean `sentence`?".to_owned(),
+                suggestions: vec![crate::lint::DiagnosticSuggestion {
+                    label: "sentence".to_owned(),
+                    replacement: "sentence".to_owned(),
+                }],
+                severity: Severity::Warning,
+                rule: None,
+            },
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: 49,
+                end: 56,
+                category: Category::Spelling,
+                message: "Unknown word.".to_owned(),
+                suggestions: vec![crate::lint::DiagnosticSuggestion {
+                    label: "Obtuse".to_owned(),
+                    replacement: "Obtuse".to_owned(),
+                }],
+                severity: Severity::Warning,
+                rule: None,
+            },
+        ];
+
+        let diff_result = diff::diff_corrections(original, corrected, &diagnostics);
+        let candidates = select_disagreements(
+            original,
+            &diff_result,
+            &diagnostics,
+            &["Obatzda".to_owned()],
+        );
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+        assert!(matches!(
+            candidates[0].kind,
+            DisagreementKind::MissedError {
+                ref orig,
+                ref linter_replacement,
+                ..
+            } if orig == "meat" && linter_replacement == "meet"
+        ));
+        assert!(candidates[0].item.model_sentence.is_none());
+        assert_eq!(candidates[0].item.original_sentence, "We will meat at noon.");
+        assert_eq!(candidates[0].item.linter_sentence, "We will meet at noon.");
+
+        assert!(matches!(
+            candidates[1].kind,
+            DisagreementKind::CompetingEdit {
+                ref linter_replacement,
+                ..
+            } if linter_replacement == "sentence"
+        ));
+        assert_eq!(
+            candidates[1].item.model_sentence.as_deref(),
+            Some("This is a sentinel.")
+        );
+        assert_eq!(candidates[1].item.linter_sentence, "This is a sentence.");
+    }
+
+    #[test]
+    fn select_disagreements_skips_agreements_style_rules_and_protected_spans() {
+        let original = "\"The color palette feels bold,\" she said at https://example.com/teh. This is teh best.";
+        let corrected = "\"The color palette feels bold,\" she said at https://example.com/teh. This is the best.";
+        let color_start = original.find("color").unwrap();
+        let url_teh_start = original.find("teh.").unwrap();
+        let prose_teh_start = original.rfind("teh").unwrap();
+        let this_start = original.find("This").unwrap();
+        let diagnostics = vec![
+            // Inside direct quotation -> protected, skipped.
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: color_start,
+                end: color_start + 5,
+                category: Category::Spelling,
+                message: "Use UK spelling.".to_owned(),
+                suggestions: vec![crate::lint::DiagnosticSuggestion {
+                    label: "colour".to_owned(),
+                    replacement: "colour".to_owned(),
+                }],
+                severity: Severity::Warning,
+                rule: None,
+            },
+            // Inside URL -> protected, skipped.
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: url_teh_start,
+                end: url_teh_start + 3,
+                category: Category::Spelling,
+                message: "Typo.".to_owned(),
+                suggestions: vec![crate::lint::DiagnosticSuggestion {
+                    label: "the".to_owned(),
+                    replacement: "the".to_owned(),
+                }],
+                severity: Severity::Warning,
+                rule: None,
+            },
+            // Model already agreed with Harper ("the" == "the") -> skipped.
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: prose_teh_start,
+                end: prose_teh_start + 3,
+                category: Category::Spelling,
+                message: "Typo.".to_owned(),
+                suggestions: vec![crate::lint::DiagnosticSuggestion {
+                    label: "the".to_owned(),
+                    replacement: "the".to_owned(),
+                }],
+                severity: Severity::Warning,
+                rule: None,
+            },
+            // Style diagnostic -> skipped.
+            Diagnostic {
+                source: DiagnosticSource::Vale,
+                start: this_start,
+                end: this_start + 4,
+                category: Category::Style,
+                message: "Style suggestion.".to_owned(),
+                suggestions: vec![crate::lint::DiagnosticSuggestion {
+                    label: "That".to_owned(),
+                    replacement: "That".to_owned(),
+                }],
+                severity: Severity::Suggestion,
+                rule: None,
+            },
+        ];
+        let diff_result = diff::diff_corrections(original, corrected, &diagnostics);
+        let candidates = select_disagreements(original, &diff_result, &diagnostics, &[]);
+        assert!(candidates.is_empty(), "{candidates:?}");
+    }
+
+    #[test]
+    fn adjudicate_disagreements_surfaces_alternatives_without_silently_overwriting_model() {
+        let original = "We will meat at noon. This is a sentincel.";
+        let corrected = "We will meat at noon. This is a sentinel.";
+        let diagnostics = vec![
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: 8,
+                end: 12,
+                category: Category::Grammar,
+                message: "Did you mean `meet`?".to_owned(),
+                suggestions: vec![crate::lint::DiagnosticSuggestion {
+                    label: "meet".to_owned(),
+                    replacement: "meet".to_owned(),
+                }],
+                severity: Severity::Warning,
+                rule: None,
+            },
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: 32,
+                end: 41,
+                category: Category::Spelling,
+                message: "Did you mean `sentence`?".to_owned(),
+                suggestions: vec![crate::lint::DiagnosticSuggestion {
+                    label: "sentence".to_owned(),
+                    replacement: "sentence".to_owned(),
+                }],
+                severity: Severity::Warning,
+                rule: None,
+            },
+        ];
+        let diff_result = diff::diff_corrections(original, corrected, &diagnostics);
+        let server = MockServer::start(|request| {
+            let body = request.json();
+            let questions = body["questions"].as_object().unwrap();
+            let (id, q) = questions.iter().next().unwrap();
+            assert_eq!(q["type"], "choice");
+            if id == "disagree-1" {
+                assert!(q["criteria"].get("model").is_none());
+                MockResponse::json(
+                    200,
+                    r#"{"model":"d3-mini","answers":{"disagree-1":{"type":"choice","choice":"linter","probabilities":{"original":0.04,"linter":0.96}}}}"#,
+                )
+            } else {
+                assert!(q["criteria"].get("model").is_some());
+                MockResponse::json(
+                    200,
+                    r#"{"model":"d3-mini","answers":{"disagree-2":{"type":"choice","choice":"linter","probabilities":{"original":0.10,"model":0.25,"linter":0.65}}}}"#,
+                )
+            }
+        });
+        let provider = Provider {
+            id: "flm".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let mut progress = Vec::new();
+        let outcome = tauri::async_runtime::block_on(adjudicate_disagreements_detailed(
+            &provider,
+            "d3:mini",
+            original,
+            &diff_result,
+            &diagnostics,
+            &[],
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            |done, total| progress.push((done, total)),
+        ))
+        .unwrap();
+
+        assert_eq!(outcome.checked, 2);
+        assert_eq!(progress, vec![(0, 2), (1, 2), (2, 2)]);
+        assert_eq!(outcome.updated.corrections.len(), 2);
+
+        // Trigger 1 inserted as optional (starts rejected) with Harper alternative.
+        let missed = &outcome.updated.corrections[0];
+        assert_eq!(missed.orig, "meat");
+        assert_eq!(missed.replacement, "meet");
+        assert!(missed.optional);
+        assert_eq!(
+            missed.alternative.as_ref().map(|a| a.replacement.as_str()),
+            Some("meet")
+        );
+
+        // Trigger 2 keeps Gemma's "sentinel" and surfaces "sentence" as alternative.
+        let competing = &outcome.updated.corrections[1];
+        assert_eq!(competing.orig, "sentincel");
+        assert_eq!(competing.replacement, "sentinel");
+        assert!(!competing.optional);
+        assert_eq!(
+            competing
+                .alternative
+                .as_ref()
+                .map(|a| (a.source.as_str(), a.replacement.as_str())),
+            Some(("Harper", "sentence"))
+        );
+
+        // Sentence groups were rebuilt cleanly for both cards.
+        assert_eq!(outcome.updated.groups.len(), 2);
     }
 }

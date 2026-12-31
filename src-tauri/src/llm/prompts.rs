@@ -553,6 +553,60 @@ pub fn build_decision_questions(items: &[DecisionPromptItem]) -> Value {
     Value::Object(questions)
 }
 
+/// Instructions for Stage 8 two-way disagreement adjudication (original vs. linter).
+pub const ADJUDICATION_TWO_WAY_INSTRUCTIONS: &str = "Choose the better UK English version of the sentence without changing the author's intended meaning.";
+
+/// Instructions for Stage 8 three-way disagreement adjudication (original vs. model vs. linter).
+pub const ADJUDICATION_THREE_WAY_INSTRUCTIONS: &str = "Choose the best UK English version of the sentence without changing the author's intended meaning.";
+
+/// One Stage 8 disagreement between the proofreading model and a rule-based
+/// linter, sent to System One `/v1/systemone` as a single `choice` question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdjudicationPromptItem {
+    pub id: String,
+    pub original_sentence: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_sentence: Option<String>,
+    pub linter_sentence: String,
+    pub linter_source: String,
+    pub linter_note: String,
+}
+
+/// JSON state sent to `/v1/systemone` for one disagreement adjudication item.
+pub fn build_adjudication_state(item: &AdjudicationPromptItem) -> String {
+    serde_json::to_string(item).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Build the System One `choice` question map for one disagreement item.
+/// Uses 2 choices (`original`, `linter`) when the model left the span unchanged,
+/// and 3 choices (`original`, `model`, `linter`) when both proposed different edits.
+pub fn build_adjudication_questions(item: &AdjudicationPromptItem) -> Value {
+    let mut questions = serde_json::Map::new();
+    let question = if item.model_sentence.is_some() {
+        json!({
+            "type": "choice",
+            "instructions": ADJUDICATION_THREE_WAY_INSTRUCTIONS,
+            "criteria": {
+                "original": "Keep the author's original sentence as written.",
+                "model": "Use the proofreader's edit (modelSentence).",
+                "linter": "Use the rule-based checker's suggested fix (linterSentence)."
+            }
+        })
+    } else {
+        json!({
+            "type": "choice",
+            "instructions": ADJUDICATION_TWO_WAY_INSTRUCTIONS,
+            "criteria": {
+                "original": "Keep the author's original sentence as written.",
+                "linter": "Use the rule-based checker's suggested fix (linterSentence)."
+            }
+        })
+    };
+    questions.insert(item.id.clone(), question);
+    Value::Object(questions)
+}
+
 /// System prompt for the optional lightweight main-model JSON critic fallback
 /// used on large sentence rewrites when no System One server is configured.
 pub const MEANING_CRITIC_SYSTEM_PROMPT: &str = "\
@@ -1191,6 +1245,7 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 protected_reason: None,
                 guard_rejected: false,
                 warnings: Vec::new(),
+                alternative: None,
             },
             Correction {
                 id: "c2".to_owned(),
@@ -1206,6 +1261,7 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
                 protected_reason: None,
                 guard_rejected: false,
                 warnings: Vec::new(),
+                alternative: None,
             },
         ];
         let expected = "\
@@ -1234,6 +1290,7 @@ Hunks to explain:
             protected_reason: None,
             guard_rejected: false,
             warnings: Vec::new(),
+            alternative: None,
         }];
         let with_ctx = build_explanation_user_message_with_context(sentence_orig, &sentence_corr);
         assert!(with_ctx.contains("before: \"This is teh best.\""), "{with_ctx}");
@@ -1305,7 +1362,65 @@ Hunks to explain:
         ] {
             assert!(!DECISION_QUESTION.contains(sample_text));
             assert!(!MEANING_CRITIC_SYSTEM_PROMPT.contains(sample_text));
+            assert!(!ADJUDICATION_TWO_WAY_INSTRUCTIONS.contains(sample_text));
+            assert!(!ADJUDICATION_THREE_WAY_INSTRUCTIONS.contains(sample_text));
         }
+    }
+
+    #[test]
+    fn adjudication_prompt_snapshot_covers_two_way_and_three_way_choices() {
+        let two_way = AdjudicationPromptItem {
+            id: "adj-1".to_owned(),
+            original_sentence: "We will meat at noon tomorrow.".to_owned(),
+            model_sentence: None,
+            linter_sentence: "We will meet at noon tomorrow.".to_owned(),
+            linter_source: "Harper".to_owned(),
+            linter_note: "Did you mean `meet`?".to_owned(),
+        };
+        assert_eq!(
+            build_adjudication_state(&two_way),
+            r#"{"id":"adj-1","originalSentence":"We will meat at noon tomorrow.","linterSentence":"We will meet at noon tomorrow.","linterSource":"Harper","linterNote":"Did you mean `meet`?"}"#
+        );
+        assert_eq!(
+            build_adjudication_questions(&two_way),
+            json!({
+                "adj-1": {
+                    "type": "choice",
+                    "instructions": "Choose the better UK English version of the sentence without changing the author's intended meaning.",
+                    "criteria": {
+                        "original": "Keep the author's original sentence as written.",
+                        "linter": "Use the rule-based checker's suggested fix (linterSentence)."
+                    }
+                }
+            })
+        );
+
+        let three_way = AdjudicationPromptItem {
+            id: "adj-2".to_owned(),
+            original_sentence: "This is a sentincel.".to_owned(),
+            model_sentence: Some("This is a sentinel.".to_owned()),
+            linter_sentence: "This is a sentence.".to_owned(),
+            linter_source: "Harper".to_owned(),
+            linter_note: "Did you mean `sentence`?".to_owned(),
+        };
+        assert_eq!(
+            build_adjudication_state(&three_way),
+            r#"{"id":"adj-2","originalSentence":"This is a sentincel.","modelSentence":"This is a sentinel.","linterSentence":"This is a sentence.","linterSource":"Harper","linterNote":"Did you mean `sentence`?"}"#
+        );
+        assert_eq!(
+            build_adjudication_questions(&three_way),
+            json!({
+                "adj-2": {
+                    "type": "choice",
+                    "instructions": "Choose the best UK English version of the sentence without changing the author's intended meaning.",
+                    "criteria": {
+                        "original": "Keep the author's original sentence as written.",
+                        "model": "Use the proofreader's edit (modelSentence).",
+                        "linter": "Use the rule-based checker's suggested fix (linterSentence)."
+                    }
+                }
+            })
+        );
     }
 
     #[test]

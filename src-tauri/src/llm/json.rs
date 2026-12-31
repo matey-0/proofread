@@ -393,6 +393,113 @@ pub fn parse_decision_answers(
     Ok(result)
 }
 
+/// Parsed result of one System One `choice` question.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChoiceAnswer {
+    pub choice: String,
+    pub probabilities: HashMap<String, f64>,
+    pub confidence: Option<f64>,
+}
+
+impl ChoiceAnswer {
+    /// Probability assigned to `key`, falling back to `1.0` when `probabilities`
+    /// was omitted by the server and `choice == key` (or `0.0` otherwise).
+    pub fn probability_of(&self, key: &str) -> f64 {
+        if let Some(prob) = self.probabilities.get(key) {
+            return *prob;
+        }
+        if self.choice == key { 1.0 } else { 0.0 }
+    }
+}
+
+/// Parse `answers.<id>.choice` (and optional `probabilities`/`confidence`)
+/// from a System One `choice` response.
+pub fn parse_decision_choices(
+    raw: &str,
+    expected_ids: &[&str],
+    allowed_choices: &[&str],
+) -> Result<HashMap<String, ChoiceAnswer>, String> {
+    let value: Value = serde_json::from_str(raw.trim())
+        .map_err(|error| format!("the decision response was not valid JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "the decision response must be a JSON object".to_owned())?;
+
+    if let Some(detail) = decision_error_detail(object) {
+        return Err(format!("the decision server reported an error: {detail}"));
+    }
+
+    if expected_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let answers = object
+        .get("answers")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "the decision response is missing an \"answers\" object".to_owned())?;
+
+    let mut result = HashMap::with_capacity(expected_ids.len());
+    for id in expected_ids {
+        let answer = answers
+            .get(*id)
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("the decision response is missing an answer for “{id}”"))?;
+        if let Some(detail) = decision_error_detail(answer) {
+            return Err(format!("the decision server reported an error: {detail}"));
+        }
+        let choice = answer
+            .get("choice")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("the decision answer for “{id}” is missing \"choice\""))?
+            .to_owned();
+        if !allowed_choices.is_empty() && !allowed_choices.contains(&choice.as_str()) {
+            return Err(format!(
+                "the decision answer for “{id}” returned unexpected choice “{choice}”"
+            ));
+        }
+
+        let mut probabilities = HashMap::new();
+        if let Some(probs) = answer.get("probabilities").and_then(Value::as_object) {
+            for (key, raw_prob) in probs {
+                let prob = match raw_prob {
+                    Value::Number(number) => number.as_f64(),
+                    Value::String(text) => text.trim().parse::<f64>().ok(),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    format!(
+                        "the decision answer for “{id}” has a non-numeric probability for “{key}”"
+                    )
+                })?;
+                if !prob.is_finite() || !(0.0..=1.0).contains(&prob) {
+                    return Err(format!(
+                        "the decision answer for “{id}” probability for “{key}” must be between 0 and 1"
+                    ));
+                }
+                probabilities.insert(key.clone(), prob);
+            }
+        }
+
+        let confidence = answer.get("confidence").and_then(|raw_conf| match raw_conf {
+            Value::Number(number) => number.as_f64(),
+            Value::String(text) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        });
+
+        result.insert(
+            (*id).to_owned(),
+            ChoiceAnswer {
+                choice,
+                probabilities,
+                confidence,
+            },
+        );
+    }
+    Ok(result)
+}
+
 /// Parse the lightweight main-model JSON critic fallback response.
 ///
 /// Maps each expected sentence group id to `true` only when the critic reports
@@ -765,6 +872,55 @@ mod tests {
             parse_meaning_critic(
                 r#"{"items":[{"id":"sent-1","changesMeaning":true,"confidence":"sure"}]}"#,
                 &["sent-1"]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_decision_choice_answers_and_validates_bounds() {
+        let raw = r#"{
+            "model":"d3-mini",
+            "answers":{
+                "disagree-1":{
+                    "type":"choice",
+                    "choice":"linter",
+                    "probabilities":{"original":0.12,"model":0.24,"linter":0.64},
+                    "confidence":0.42
+                }
+            },
+            "usage":{"input_tokens":180,"output_tokens":0}
+        }"#;
+        let parsed =
+            parse_decision_choices(raw, &["disagree-1"], &["original", "model", "linter"])
+                .unwrap();
+        let ans = parsed.get("disagree-1").unwrap();
+        assert_eq!(ans.choice, "linter");
+        assert!((ans.probability_of("linter") - 0.64).abs() < 1e-6);
+        assert!((ans.probability_of("original") - 0.12).abs() < 1e-6);
+        assert!((ans.confidence.unwrap() - 0.42).abs() < 1e-6);
+
+        // Servers omitting probabilities fall back cleanly to 1.0 for the winner.
+        let minimal = r#"{"answers":{"d1":{"type":"choice","choice":"original"}}}"#;
+        let parsed_min =
+            parse_decision_choices(minimal, &["d1"], &["original", "linter"]).unwrap();
+        assert_eq!(parsed_min["d1"].probability_of("original"), 1.0);
+        assert_eq!(parsed_min["d1"].probability_of("linter"), 0.0);
+
+        // Rejects unexpected choice values and out-of-range probabilities.
+        assert!(
+            parse_decision_choices(
+                r#"{"answers":{"d1":{"type":"choice","choice":"unknown"}}}"#,
+                &["d1"],
+                &["original", "linter"],
+            )
+            .is_err()
+        );
+        assert!(
+            parse_decision_choices(
+                r#"{"answers":{"d1":{"type":"choice","choice":"linter","probabilities":{"linter":1.5}}}}"#,
+                &["d1"],
+                &["original", "linter"],
             )
             .is_err()
         );

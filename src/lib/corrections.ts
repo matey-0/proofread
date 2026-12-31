@@ -165,6 +165,7 @@ export interface SentenceCardData {
   protected: boolean;
   protectedReasons: string[];
   guardRejected: boolean;
+  hasAlternative: boolean;
   warnings: string[];
   segments: SentenceSegment[];
   beforeText: string;
@@ -262,6 +263,7 @@ export function buildSentenceCards(
     let isProtected = false;
     const protectedReasons: string[] = [];
     let guardRejected = false;
+    let hasAlternative = false;
     const warnings: string[] = [];
     for (const correction of groupCorrections) {
       categorySet.add(correction.category);
@@ -283,6 +285,9 @@ export function buildSentenceCards(
       if (correction.guardRejected) {
         guardRejected = true;
       }
+      if (correction.alternative !== null) {
+        hasAlternative = true;
+      }
       for (const warning of correction.warnings) {
         if (!warnings.includes(warning)) {
           warnings.push(warning);
@@ -303,6 +308,7 @@ export function buildSentenceCards(
       protected: isProtected,
       protectedReasons,
       guardRejected,
+      hasAlternative,
       warnings,
       segments,
       beforeText,
@@ -334,6 +340,51 @@ export function dictionaryCandidateFor(correction: Correction): string | null {
     return null;
   }
   return cleaned;
+}
+
+/**
+ * Apply a correction's Stage 8 alternative replacement.
+ * - For competing edits (`alternative.replacement !== correction.replacement`),
+ *   swaps the replacement and stores the previous edit back in `alternative`
+ *   so the user can flip back in one click.
+ * - For missed-error linter suggestions (`alternative.replacement === correction.replacement`),
+ *   keeps the replacement as-is (the caller marks the card accepted).
+ */
+export function applyAlternativeReplacement(
+  corrections: Correction[],
+  id: string,
+  previousLinterSource?: string,
+): { corrections: Correction[]; applied: boolean; rememberedSource?: string } {
+  let applied = false;
+  let rememberedSource: string | undefined;
+  const next = corrections.map((correction) => {
+    if (correction.id !== id || !correction.alternative) {
+      return correction;
+    }
+    applied = true;
+    const alt = correction.alternative;
+    if (alt.replacement === correction.replacement) {
+      return correction;
+    }
+    const switchingBackToModel = alt.source === "Model";
+    if (!switchingBackToModel) {
+      rememberedSource = alt.source;
+    }
+    return {
+      ...correction,
+      replacement: alt.replacement,
+      alternative: {
+        replacement: correction.replacement,
+        source: switchingBackToModel
+          ? (previousLinterSource ?? "Linter")
+          : "Model",
+        reason: switchingBackToModel
+          ? alt.reason
+          : "Proofreading model suggestion.",
+      },
+    };
+  });
+  return { corrections: applied ? next : corrections, applied, rememberedSource };
 }
 
 export function formatSummary(count: number, addedWords: number, removedWords: number): string {

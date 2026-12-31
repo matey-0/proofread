@@ -27,18 +27,18 @@ Measure the full Stage 6 app as shipped before adding new moving parts.
 
 ---
 
-## Stage 8: Disagreement adjudication (`d3:mini` as tie-breaker)
+## Stage 8: Disagreement adjudication (`d3:mini` as tie-breaker) (complete)
 
-Optional, off by default; keep only if it improves recall/precision over Stage 7.
+Optional, off by default (`decisionModel.adjudicateDisagreements: false`); verified live against `d3:mini` `/v1/systemone` (`"type": "choice"`) on 10 controlled cases (5/5 Trigger 1 separation, `p >= 0.94` vs `p <= 0.15`; 2/2 competing linter wins `p >= 0.77`) and all 26 real Harper disagreements across the 5 Stage 7 long samples (`0/26` false positives).
 
 - **Trigger**: run only when Harper (or LanguageTool, once added) and Gemma 4 26B disagree on an overlapping span:
   1. Linter flags a substantive spelling/grammar error that Gemma left unchanged (missed typo/real-word error), or
   2. Linter and Gemma propose different replacements for the same span.
-- **Adjudication**: ask `d3:mini` (via `/v1/systemone`) to choose among:
+- **Adjudication**: ask `d3:mini` (via `/v1/systemone` `"type": "choice"`) to choose among:
   - Keep the author's original
   - Use Gemma's edit
-  - Use the linter's suggestion (skipping any word in `~/.config/proofread/dictionary.txt`)
-- **UI**: when `d3:mini` prefers the linter's fix (or disagrees with Gemma), surface the alternative as a one-click option on the card rather than silently overwriting Gemma's choice.
+  - Use the linter's suggestion (skipping any word in `~/.config/proofread/dictionary.txt` and protected spans)
+- **UI**: when `d3:mini` prefers the linter's fix (or disagrees with Gemma), surface the alternative as a one-click option on the card (`Use Harper: “…”` / reversible `Use Model: “…”`) rather than silently overwriting Gemma's choice.
 
 ---
 

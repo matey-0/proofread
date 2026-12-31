@@ -163,3 +163,29 @@ test("Decision Test button uses on-screen values and is disabled when the check 
   );
   assert.match(source, /testDecisionModel\(/, "Test must invoke the test_decision_model command");
 });
+
+test("Disagreement adjudication toggle is present, off by default, and disabled when decision model is off", () => {
+  const ast = parse(source, { modern: true });
+  const elements: AstNode[] = [];
+  walk(ast, (node) => {
+    if (node.type === "RegularElement") {
+      elements.push(node);
+    }
+  });
+
+  const toggle = elements.find(
+    (el) =>
+      el.name === "input" &&
+      attributesOf(el).some(
+        (attr) =>
+          attr.type === "Attribute" &&
+          attributeText(attr).includes("adjudicateDisagreements"),
+      ),
+  );
+  assert.ok(toggle, "expected an adjudicateDisagreements checkbox in SettingsDialog");
+  const disabled = attributesOf(toggle).find(
+    (attr) => attr.type === "Attribute" && attr.name === "disabled",
+  );
+  assert.ok(disabled, "adjudicateDisagreements toggle must be disabled when decision model is off");
+  assert.match(attributeText(disabled), /!decision\.enabled/);
+});

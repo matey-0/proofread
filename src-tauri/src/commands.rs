@@ -1320,6 +1320,33 @@ async fn run_proofread(
                     if !cancel.is_cancelled() =>
                 {
                     let mut progress_started = false;
+                    let meaning_count = decision::select_decision_groups(
+                        &text,
+                        &diff_result,
+                        &diagnostics,
+                    )
+                    .len() as u32;
+                    let dictionary_terms = if settings.decision_model.adjudicate_disagreements {
+                        settings::config_dir()
+                            .ok()
+                            .and_then(|dir| crate::lint::dictionary::load_dictionary(&dir).ok())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let disagreement_count = if settings.decision_model.adjudicate_disagreements {
+                        decision::select_disagreements(
+                            &text,
+                            &diff_result,
+                            &diagnostics,
+                            &dictionary_terms,
+                        )
+                        .len() as u32
+                    } else {
+                        0
+                    };
+                    let combined_total = meaning_count + disagreement_count;
+
                     let mut outcome = optional_decision_update(
                         &decision_provider,
                         &decision_model,
@@ -1329,18 +1356,25 @@ async fn run_proofread(
                         timeout,
                         &cancel,
                         |completed, total| {
-                            if total > 0 {
+                            let target_total = combined_total.max(total);
+                            if target_total > 0 {
                                 progress_started = true;
-                                emit(LlmEvent::decision_progress(run_id, completed, total));
+                                emit(LlmEvent::decision_progress(
+                                    run_id,
+                                    completed,
+                                    target_total,
+                                ));
                             }
                         },
                     )
                     .await;
+                    let mut used_fallback = false;
                     if let Err(ref failure) = outcome
                         && failure.kind == Some(decision::DecisionFailure::NoEndpoint)
                         && settings.decision_model.fallback_to_main_model
                         && !cancel.is_cancelled()
                     {
+                        used_fallback = true;
                         outcome = decision::check_large_rewrites_with_main_model(
                             &provider,
                             &model,
@@ -1357,6 +1391,51 @@ async fn run_proofread(
                             },
                         )
                         .await;
+                    }
+                    if !used_fallback
+                        && settings.decision_model.adjudicate_disagreements
+                        && !cancel.is_cancelled()
+                        && let Ok(meaning_result) = outcome
+                    {
+                        let base_checked = meaning_result.checked;
+                        let base_updated = meaning_result.updated;
+                        match decision::adjudicate_disagreements_detailed(
+                            &decision_provider,
+                            &decision_model,
+                            &text,
+                            &base_updated,
+                            &diagnostics,
+                            &dictionary_terms,
+                            timeout,
+                            &cancel,
+                            |completed, total| {
+                                let target_total = combined_total.max(base_checked + total);
+                                if target_total > 0 {
+                                    progress_started = true;
+                                    emit(LlmEvent::decision_progress(
+                                        run_id,
+                                        base_checked + completed,
+                                        target_total,
+                                    ));
+                                }
+                            },
+                        )
+                        .await
+                        {
+                            Ok(adj_result) => {
+                                outcome = Ok(decision::DecisionCheckOutcome {
+                                    checked: base_checked + adj_result.checked,
+                                    updated: adj_result.updated,
+                                });
+                            }
+                            Err(failure) => {
+                                // Keep any meaning-change updates already produced before reporting failure.
+                                if base_updated != diff_result && !cancel.is_cancelled() {
+                                    emit(LlmEvent::decisions(run_id, base_updated));
+                                }
+                                outcome = Err(failure);
+                            }
+                        }
                     }
                     if progress_started {
                         emit(LlmEvent::decision_progress_end(run_id));

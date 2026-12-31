@@ -110,6 +110,11 @@
     } else if (correction.optional) {
       flags.push("Optional");
     }
+    if (correction.alternative) {
+      flags.push(
+        `${correction.alternative.source} alternative: ${correction.alternative.replacement}`,
+      );
+    }
     const suffix = flags.length > 0 ? ` (${flags.join("; ")})` : "";
     return `${CATEGORY_LABELS[correction.category]}, ${state}${suffix}: ${change}`;
   }

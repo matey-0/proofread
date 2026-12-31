@@ -54,6 +54,7 @@ const corrections: Correction[] = [
     protectedReason: null,
     guardRejected: false,
     warnings: [],
+    alternative: null,
   },
   {
     id: "c2",
@@ -69,6 +70,7 @@ const corrections: Correction[] = [
     protectedReason: null,
     guardRejected: false,
     warnings: [],
+    alternative: null,
   },
 ];
 

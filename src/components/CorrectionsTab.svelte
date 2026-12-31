@@ -74,12 +74,20 @@
     ),
   );
 
+  interface RenderedAlternative {
+    id: string;
+    source: string;
+    replacement: string;
+    reason: string | null;
+  }
+
   interface RenderedHunk {
     hunk: SentenceCardData["corrections"][number];
     state: ReturnType<typeof app.correctionState>;
     selected: boolean;
     reason: string | null;
     dictionaryTerm: string | null;
+    alternativeAction: RenderedAlternative | null;
   }
 
   interface RenderedCard {
@@ -90,6 +98,7 @@
     reasons: string[];
     label: string | null;
     dictionaryTerms: string[];
+    alternatives: RenderedAlternative[];
     hunks: RenderedHunk[];
   }
 
@@ -127,15 +136,32 @@
           state === "rejected" ? dictionaryCandidateFor(hunk) : null;
         const dictionaryTerm =
           candidate && !app.dictionaryHas(candidate) ? candidate : null;
+        const alt = hunk.alternative;
+        const alternativeAction =
+          alt &&
+          (alt.replacement !== hunk.replacement || state !== "accepted")
+            ? {
+                id: hunk.id,
+                source: alt.source,
+                replacement: alt.replacement,
+                reason: alt.reason ?? null,
+              }
+            : null;
         return {
           hunk,
           state,
           selected: selectedId === hunk.id,
-          reason: app.explanationReason(hunk.id),
+          reason:
+            app.explanationReason(hunk.id) ??
+            hunk.explanation ??
+            hunk.alternative?.reason ??
+            null,
           dictionaryTerm,
+          alternativeAction,
         };
       });
       const dictionaryTerms: string[] = [];
+      const alternatives: RenderedAlternative[] = [];
       for (const item of hunks) {
         if (
           item.dictionaryTerm &&
@@ -145,6 +171,9 @@
           )
         ) {
           dictionaryTerms.push(item.dictionaryTerm);
+        }
+        if (item.alternativeAction) {
+          alternatives.push(item.alternativeAction);
         }
       }
       return {
@@ -157,6 +186,7 @@
         reasons: groupReasons(data),
         label: stateLabel(data.state),
         dictionaryTerms,
+        alternatives,
         hunks,
       };
     });
@@ -342,7 +372,11 @@
   function groupReasons(card: SentenceCardData): string[] {
     const out: string[] = [];
     for (const correction of card.corrections) {
-      const reason = app.explanationReason(correction.id);
+      const reason =
+        app.explanationReason(correction.id) ??
+        correction.explanation ??
+        correction.alternative?.reason ??
+        null;
       if (reason && !out.includes(reason)) {
         out.push(reason);
       }
@@ -660,6 +694,9 @@
                 {#if card.data.optional}
                   <span class="pill optional-pill">Optional</span>
                 {/if}
+                {#if card.data.hasAlternative}
+                  <span class="pill alt-pill">Alternative</span>
+                {/if}
                 {#if card.data.guardRejected}
                   <span class="pill guard-pill">Guard</span>
                 {:else if card.data.warnings.length > 0}
@@ -770,8 +807,19 @@
             </div>
           </div>
 
-          {#if !card.expanded && card.dictionaryTerms.length > 0}
+          {#if !card.expanded && (card.alternatives.length > 0 || card.dictionaryTerms.length > 0)}
             <div class="card-dict-bar">
+              {#each card.alternatives as alt (alt.id)}
+                <button
+                  type="button"
+                  class="alt-button"
+                  title={alt.reason ?? `Switch to ${alt.source} suggestion`}
+                  disabled={stale}
+                  onclick={() => app.applyCorrectionAlternative(alt.id)}
+                >
+                  Use {alt.source}: “{alt.replacement}”
+                </button>
+              {/each}
               {#each card.dictionaryTerms as term (term)}
                 <button
                   type="button"
@@ -843,6 +891,9 @@
                         {#if item.hunk.optional}
                           <span class="pill optional-pill">Optional</span>
                         {/if}
+                        {#if item.hunk.alternative}
+                          <span class="pill alt-pill">Alternative</span>
+                        {/if}
                         {#if item.hunk.guardRejected}
                           <span class="pill guard-pill">Guard</span>
                         {:else if item.hunk.warnings.length > 0}
@@ -887,6 +938,22 @@
                     </button>
 
                     <div class="sub-actions">
+                      {#if item.alternativeAction}
+                        <button
+                          type="button"
+                          class="alt-button compact"
+                          title={item.alternativeAction.reason ??
+                            `Use ${item.alternativeAction.source}: “${item.alternativeAction.replacement}”`}
+                          disabled={stale}
+                          onclick={() =>
+                            item.alternativeAction &&
+                            app.applyCorrectionAlternative(
+                              item.alternativeAction.id,
+                            )}
+                        >
+                          Use {item.alternativeAction.source}: “{item.alternativeAction.replacement}”
+                        </button>
+                      {/if}
                       {#if item.dictionaryTerm}
                         <button
                           type="button"
@@ -1388,6 +1455,11 @@
     color: var(--accent);
   }
 
+  .pill.alt-pill {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+
   .pill.protected-pill {
     color: var(--lint-punctuation);
   }
@@ -1548,6 +1620,35 @@
   .dict-button:hover {
     border-color: var(--accent);
     color: var(--text);
+  }
+
+  .alt-button {
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--accent);
+    border-radius: 5px;
+    background: var(--selection);
+    color: var(--text);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .alt-button.compact {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  .alt-button:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
+
+  .alt-button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .expand-toggle {

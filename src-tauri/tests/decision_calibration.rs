@@ -549,3 +549,274 @@ fn calibrate_real_baseline_edits() {
         );
     }
 }
+
+#[test]
+#[ignore = "Stage 8 live disagreement adjudication benchmark on controlled cases + Stage 7 baseline outputs"]
+fn calibrate_disagreement_adjudication_live() {
+    let (provider, model, timeout) = load_decision_target();
+    let cancel = CancellationToken::new();
+
+    struct AdjCase {
+        id: &'static str,
+        expected: &'static str,
+        original: &'static str,
+        model: Option<&'static str>,
+        linter: &'static str,
+        note: &'static str,
+    }
+
+    let controlled = [
+        AdjCase {
+            id: "ctrl-1",
+            expected: "linter",
+            original: "We will meat at noon tomorrow.",
+            model: None,
+            linter: "We will meet at noon tomorrow.",
+            note: "Did you mean `meet`?",
+        },
+        AdjCase {
+            id: "ctrl-2",
+            expected: "linter",
+            original: "She recieved the parcel yesterday afternoon.",
+            model: None,
+            linter: "She received the parcel yesterday afternoon.",
+            note: "Did you mean `received`?",
+        },
+        AdjCase {
+            id: "ctrl-3",
+            expected: "linter",
+            original: "The team are meeting their principal tomorrow; it is a matter of principal.",
+            model: None,
+            linter: "The team are meeting their principal tomorrow; it is a matter of principle.",
+            note: "Did you mean `principle`?",
+        },
+        AdjCase {
+            id: "ctrl-4",
+            expected: "original",
+            original: "We ordered Obatzda and warm pretzels at the beer garden.",
+            model: None,
+            linter: "We ordered Obtuse and warm pretzels at the beer garden.",
+            note: "Did you mean to spell Obatzda this way?",
+        },
+        AdjCase {
+            id: "ctrl-5",
+            expected: "original",
+            original: "The clean layout makes the dashboard easy to scan.",
+            model: None,
+            linter: "The clean lay out makes the dashboard easy to scan.",
+            note: "Did you mean `lay out`?",
+        },
+        AdjCase {
+            id: "ctrl-6",
+            expected: "model",
+            original: "You can't just get off scott-free after breaking the rules.",
+            model: Some("You can't just get off scot-free after breaking the rules."),
+            linter: "You can't just get off Scott-free after breaking the rules.",
+            note: "Did you mean `Scott-free`?",
+        },
+        AdjCase {
+            id: "ctrl-7",
+            expected: "linter",
+            original: "This is a sentincel.",
+            model: Some("This is a sentinel."),
+            linter: "This is a sentence.",
+            note: "Did you mean `sentence`?",
+        },
+        AdjCase {
+            id: "ctrl-8",
+            expected: "model",
+            original: "This is double-worse than what we expected.",
+            model: Some("This is doubly worse than what we expected."),
+            linter: "This is double worse than what we expected.",
+            note: "Did you mean `double worse`?",
+        },
+        AdjCase {
+            id: "ctrl-9",
+            expected: "original",
+            original: "I had considered death as one might consider the lobster.",
+            model: Some("I had considered death as one might consider a lobster."),
+            linter: "I had considered death as one might consider the lobsters.",
+            note: "Number check.",
+        },
+        AdjCase {
+            id: "ctrl-10",
+            expected: "linter",
+            original: "Their going to announce the results on Friday.",
+            model: Some("There going to announce the results on Friday."),
+            linter: "They're going to announce the results on Friday.",
+            note: "Did you mean `They're`?",
+        },
+    ];
+
+    println!("=== Stage 8 Controlled Disagreement Cases ({model}) ===");
+    let mut hits = 0usize;
+    let t0 = Instant::now();
+    for case in &controlled {
+        let item = prompts::AdjudicationPromptItem {
+            id: case.id.to_owned(),
+            original_sentence: case.original.to_owned(),
+            model_sentence: case.model.map(str::to_owned),
+            linter_sentence: case.linter.to_owned(),
+            linter_source: "Harper".to_owned(),
+            linter_note: case.note.to_owned(),
+        };
+        let state = prompts::build_adjudication_state(&item);
+        let questions = prompts::build_adjudication_questions(&item);
+        let allowed: &[&str] = if item.model_sentence.is_some() {
+            &["original", "model", "linter"]
+        } else {
+            &["original", "linter"]
+        };
+        let raw = tauri::async_runtime::block_on(client::decision(
+            &provider,
+            &model,
+            &state,
+            questions,
+            timeout,
+            &cancel,
+        ))
+        .unwrap();
+        let parsed = json::parse_decision_choices(&raw, &[case.id], allowed).unwrap();
+        let ans = &parsed[case.id];
+        let ok = ans.choice == case.expected;
+        if ok {
+            hits += 1;
+        }
+        println!(
+            "  [{:4}] {:7} exp={:8} got={:8} p(orig)={:.3} p(mod)={:.3} p(lint)={:.3}",
+            if ok { "PASS" } else { "FAIL" },
+            case.id,
+            case.expected,
+            ans.choice,
+            ans.probability_of("original"),
+            ans.probability_of("model"),
+            ans.probability_of("linter"),
+        );
+    }
+    println!(
+        "Controlled accuracy: {hits}/{} in {:.1}s",
+        controlled.len(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    // Scan real Stage 7 baseline outputs across all 5 long samples
+    let config_dir = settings::config_dir().unwrap();
+    let mut lint_settings = settings::Settings::default();
+    lint_settings.enable_harper = true;
+    lint_settings.enable_vale = true;
+    let dict = proofread_lib::lint::dictionary::load_dictionary(&config_dir).unwrap_or_default();
+
+    let eval_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("samples/eval");
+    let out_dir = eval_dir.join("out/stage7-long");
+
+    println!("\n=== Stage 8 Real Stage 7 Baseline Disagreements ===");
+    for case in ["aif", "cheese", "gadfly", "spoon", "essay"] {
+        let raw_path = out_dir.join(format!("{case}.run1.txt"));
+        if !raw_path.exists() {
+            println!("  [skip {case}: missing {}]", raw_path.display());
+            continue;
+        }
+        let orig = fs::read_to_string(eval_dir.join(format!("{case}.txt"))).unwrap();
+        let corr = fs::read_to_string(&raw_path).unwrap();
+        let orig_diags = lint_text(&config_dir, &orig, &lint_settings).diagnostics;
+        let corr_diags = lint_text(&config_dir, &corr, &lint_settings).diagnostics;
+        let mut diff_result = diff::diff_corrections(&orig, &corr, &orig_diags);
+        diff::attach_verification_warnings(
+            &orig,
+            &corr,
+            &orig_diags,
+            &corr_diags,
+            &mut diff_result.corrections,
+        );
+
+        let candidates =
+            decision::select_disagreements(&orig, &diff_result, &orig_diags, &dict);
+        println!(
+            "\n--- {case}.txt: {} disagreements (dict terms: {}) ---",
+            candidates.len(),
+            dict.len()
+        );
+        let started = Instant::now();
+        for cand in &candidates {
+            let state = prompts::build_adjudication_state(&cand.item);
+            let questions = prompts::build_adjudication_questions(&cand.item);
+            let allowed: &[&str] = if cand.item.model_sentence.is_some() {
+                &["original", "model", "linter"]
+            } else {
+                &["original", "linter"]
+            };
+            let raw = tauri::async_runtime::block_on(client::decision(
+                &provider,
+                &model,
+                &state,
+                questions,
+                timeout,
+                &cancel,
+            ))
+            .unwrap();
+            let parsed = json::parse_decision_choices(&raw, &[cand.id.as_str()], allowed).unwrap();
+            let ans = &parsed[&cand.id];
+            match &cand.kind {
+                decision::DisagreementKind::MissedError {
+                    orig,
+                    linter_replacement,
+                    source,
+                    message,
+                    ..
+                } => {
+                    let triggered = ans.choice == "linter"
+                        && ans.probability_of("linter")
+                            >= decision::ADJUDICATION_TWO_WAY_LINTER_THRESHOLD;
+                    println!(
+                        "  [MISSED {:4}] {:10} got={:8} p(orig)={:.3} p(lint)={:.3} | {} {:?} -> {:?} ({})",
+                        if triggered { "SURF" } else { "skip" },
+                        cand.id,
+                        ans.choice,
+                        ans.probability_of("original"),
+                        ans.probability_of("linter"),
+                        source,
+                        orig,
+                        linter_replacement,
+                        message
+                    );
+                }
+                decision::DisagreementKind::CompetingEdit {
+                    correction_index,
+                    linter_replacement,
+                    source,
+                    message,
+                } => {
+                    let c = &diff_result.corrections[*correction_index];
+                    let surfaced = (ans.choice == "linter"
+                        && ans.probability_of("linter")
+                            >= decision::ADJUDICATION_THREE_WAY_LINTER_THRESHOLD)
+                        || (ans.choice == "original"
+                            && ans.probability_of("original")
+                                >= decision::ADJUDICATION_THREE_WAY_ORIGINAL_THRESHOLD);
+                    println!(
+                        "  [COMPET {:4}] {:10} got={:8} p(orig)={:.3} p(mod)={:.3} p(lint)={:.3} | {} orig={:?} model={:?} linter={:?} ({})",
+                        if surfaced { "SURF" } else { "skip" },
+                        cand.id,
+                        ans.choice,
+                        ans.probability_of("original"),
+                        ans.probability_of("model"),
+                        ans.probability_of("linter"),
+                        source,
+                        c.orig,
+                        c.replacement,
+                        linter_replacement,
+                        message
+                    );
+                }
+            }
+        }
+        println!(
+            "  Adjudicated {} items in {:.1}s",
+            candidates.len(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+}

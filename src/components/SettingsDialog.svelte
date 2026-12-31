@@ -48,8 +48,17 @@
       ? {
           ...initial.decisionModel,
           fallbackToMainModel: Boolean(initial.decisionModel.fallbackToMainModel),
+          adjudicateDisagreements: Boolean(
+            initial.decisionModel.adjudicateDisagreements,
+          ),
         }
-      : { enabled: false, provider: "", model: "", fallbackToMainModel: false },
+      : {
+          enabled: false,
+          provider: "",
+          model: "",
+          fallbackToMainModel: false,
+          adjudicateDisagreements: false,
+        },
   );
   let theme = $state<Theme>(initial?.theme ?? "system");
   let feedbackLogEnabled = $state<boolean>(initial?.feedbackLogEnabled ?? false);
@@ -456,6 +465,7 @@
         provider: decision.provider,
         model: decision.model.trim(),
         fallbackToMainModel: Boolean(decision.fallbackToMainModel),
+        adjudicateDisagreements: Boolean(decision.adjudicateDisagreements),
       },
       theme,
       valePath,
@@ -850,8 +860,21 @@
           {/if}
         </div>
         <p class="section-note">
-          Uses the selected provider's /v1/systemone decision endpoint (batched per sentence group, with single-item fallback).
+          Uses the selected provider's /v1/systemone decision endpoint.
         </p>
+        <label class="toggle-row {!decision.enabled ? 'disabled' : ''}">
+          <input
+            type="checkbox"
+            checked={Boolean(decision.adjudicateDisagreements)}
+            disabled={!decision.enabled}
+            onchange={(event) => {
+              decision.adjudicateDisagreements = (
+                event.currentTarget as HTMLInputElement
+              ).checked;
+            }}
+          />
+          <span>Adjudicate linter disagreements (surface one-click alternatives when Harper and the model disagree)</span>
+        </label>
         <label class="toggle-row {!decision.enabled ? 'disabled' : ''}">
           <input
             type="checkbox"

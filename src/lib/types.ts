@@ -39,7 +39,33 @@ guardRejected: boolean,
  * Warnings from deterministic sanity guards and Stage E linter
  * verification (new diagnostics found on the corrected text).
  */
-warnings: Array<string>, };
+warnings: Array<string>, 
+/**
+ * Optional alternative replacement surfaced by Stage 8 disagreement
+ * adjudication (one-click switch on the card; never silently overwrites
+ * the model's edit).
+ */
+alternative: CorrectionAlternative | null, };
+
+/**
+ * An alternative replacement proposed by a linter and preferred by the
+ * optional Stage 8 disagreement adjudicator. Surfaced as a one-click option
+ * on the card rather than silently overwriting the proofreading model's
+ * choice.
+ */
+export type CorrectionAlternative = { 
+/**
+ * Replacement text for the owning correction's exact original span.
+ */
+replacement: string, 
+/**
+ * Human-readable source label (e.g. "Harper", "Vale", or "Model").
+ */
+source: string, 
+/**
+ * Optional short note explaining why the alternative was suggested.
+ */
+reason: string | null, };
 
 export type CorrectionSeverity = "low" | "medium" | "high";
 
@@ -54,7 +80,14 @@ export type DecisionModelConfig = { enabled: boolean, provider: string, model: s
  * optionally run a lightweight JSON meaning-change check on large
  * sentence rewrites using the proofreading model.
  */
-fallbackToMainModel?: boolean, };
+fallbackToMainModel?: boolean, 
+/**
+ * Optional Stage 8 disagreement adjudication: when a linter and the
+ * proofreading model disagree on an overlapping span (missed substantive
+ * error or competing replacement), ask the System One decision model to
+ * choose among original, model and linter. Off by default.
+ */
+adjudicateDisagreements?: boolean, };
 
 /**
  * Result of the Settings Test button. `message` carries the server's own
