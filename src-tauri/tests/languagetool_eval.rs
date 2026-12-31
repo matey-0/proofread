@@ -31,14 +31,20 @@ fn evaluate_local_languagetool_on_confusables_and_eval_samples() {
         probe.explanation
     );
     println!(
-        "Connected to {} in {} ms",
+        "Connected to {} (ngrams_active={:?}) in {} ms",
         probe.software.as_deref().unwrap_or("LanguageTool"),
+        probe.ngrams_active,
         probe.elapsed_ms.unwrap_or(0)
     );
 
     // 1. Targeted real-word confusables and grammar gaps that Harper misses.
     let confusables = [
         ("meat-meet", "We will meat at noon tomorrow.", "meet"),
+        (
+            "brakes-breaks",
+            "Don't forget to put on the breaks before the corner.",
+            "brakes",
+        ),
         (
             "principle-principal",
             "It is a matter of principal that we tell the truth.",

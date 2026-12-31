@@ -874,7 +874,13 @@ async fn lint_for_proofread(settings: &Settings, text: &str) -> (Vec<Diagnostic>
     let Ok(config_dir) = settings::config_dir() else {
         return (Vec::new(), None);
     };
-    let result = crate::lint::lint_text_async(&config_dir, text, settings).await;
+    let result = crate::lint::lint_text_async_with_timeout(
+        &config_dir,
+        text,
+        settings,
+        crate::lint::LANGUAGETOOL_PROOFREAD_TIMEOUT_SECS,
+    )
+    .await;
     (result.diagnostics, result.vale_notice)
 }
 
@@ -1147,10 +1153,14 @@ async fn verify_corrected_text(
     let Ok(config_dir) = settings::config_dir() else {
         return;
     };
-    let corrected_diagnostics =
-        crate::lint::lint_text_async(&config_dir, corrected, settings)
-            .await
-            .diagnostics;
+    let corrected_diagnostics = crate::lint::lint_text_async_with_timeout(
+        &config_dir,
+        corrected,
+        settings,
+        crate::lint::LANGUAGETOOL_PROOFREAD_TIMEOUT_SECS,
+    )
+    .await
+    .diagnostics;
     diff::attach_verification_warnings(
         original,
         corrected,

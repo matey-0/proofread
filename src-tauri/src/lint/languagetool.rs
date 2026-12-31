@@ -18,7 +18,9 @@ use super::{Category, Diagnostic, DiagnosticSource, DiagnosticSuggestion, Severi
 pub const DEFAULT_LANGUAGETOOL_URL: &str = "http://localhost:8010";
 const LANGUAGETOOL_LANGUAGE: &str = "en-GB";
 const MAX_SUGGESTIONS: usize = 5;
-const PROBE_TEXT: &str = "This is teh test.";
+/// Small UK English probe that exercises both basic checking (`teh`) and
+/// n-gram confusion detection (`put on the breaks` -> `brakes`) in one call.
+const PROBE_TEXT: &str = "This is teh test. Don't forget to put on the breaks.";
 
 /// Result of the Settings Test button for a local LanguageTool server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -27,6 +29,7 @@ const PROBE_TEXT: &str = "This is teh test.";
 pub struct LanguageToolTestResult {
     pub ok: bool,
     pub software: Option<String>,
+    pub ngrams_active: Option<bool>,
     pub elapsed_ms: Option<u32>,
     pub explanation: Option<String>,
     pub message: Option<String>,
@@ -173,17 +176,20 @@ fn classify_match(rule: Option<&LtRule>) -> (Category, Severity) {
         .unwrap_or_default();
     let rule_id = rule.id.trim().to_ascii_uppercase();
 
+    // Check real-word confusion rules BEFORE `issueType == "misspelling"` so
+    // n-gram confusion matches (which sometimes carry issueType "misspelling")
+    // always classify as Grammar (outranking Harper in Stage 8 adjudication and
+    // never suppressed by personal-dictionary spelling filters).
+    if cat_id == "CONFUSED_WORDS" || rule_id.contains("CONFUSION") {
+        return (Category::Grammar, Severity::Warning);
+    }
     if issue == "misspelling" || cat_id == "TYPOS" || rule_id.contains("MORFOLOGIK") {
         return (Category::Spelling, Severity::Warning);
     }
     if cat_id == "CASING" || rule_id.contains("UPPERCASE_SENTENCE_START") {
         return (Category::Capitalisation, Severity::Suggestion);
     }
-    if issue == "grammar"
-        || cat_id == "GRAMMAR"
-        || cat_id == "CONFUSED_WORDS"
-        || rule_id.contains("CONFUSION")
-    {
+    if issue == "grammar" || cat_id == "GRAMMAR" {
         return (Category::Grammar, Severity::Warning);
     }
     if issue == "typographical" || cat_id == "PUNCTUATION" || cat_id == "TYPOGRAPHY" {
@@ -366,14 +372,33 @@ pub async fn lint(
     Ok(diagnostics)
 }
 
+/// True when the probe diagnostics include a real-word confusion hit for
+/// `breaks` -> `brakes`, confirming that LanguageTool's English n-gram model
+/// is mounted and active.
+fn probe_detected_ngrams(diagnostics: &[Diagnostic]) -> bool {
+    diagnostics.iter().any(|d| {
+        let is_confusion = d
+            .rule
+            .as_deref()
+            .is_some_and(|id| id.to_ascii_uppercase().contains("CONFUSION"));
+        let suggests_brakes = d
+            .suggestions
+            .iter()
+            .any(|s| s.replacement.eq_ignore_ascii_case("brakes"));
+        is_confusion || suggests_brakes
+    })
+}
+
 /// Probe a user-configured LanguageTool server from Settings with one small
-/// UK English check and report its software version and response time.
+/// UK English check and report its software version, n-gram status, and
+/// response time.
 pub async fn probe_endpoint(base_url: &str, timeout: Duration) -> LanguageToolTestResult {
     let started = Instant::now();
     if let Err(explanation) = check_endpoint(base_url) {
         return LanguageToolTestResult {
             ok: false,
             software: None,
+            ngrams_active: None,
             elapsed_ms: None,
             explanation: Some(explanation),
             message: None,
@@ -382,9 +407,10 @@ pub async fn probe_endpoint(base_url: &str, timeout: Duration) -> LanguageToolTe
 
     match send_check_request(base_url, PROBE_TEXT, timeout).await {
         Ok(raw) => match parse_languagetool_output(&raw, PROBE_TEXT, &[]) {
-            Ok((_, software)) => LanguageToolTestResult {
+            Ok((diagnostics, software)) => LanguageToolTestResult {
                 ok: true,
                 software: software.or_else(|| Some("LanguageTool".to_owned())),
+                ngrams_active: Some(probe_detected_ngrams(&diagnostics)),
                 elapsed_ms: Some(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32),
                 explanation: None,
                 message: None,
@@ -392,6 +418,7 @@ pub async fn probe_endpoint(base_url: &str, timeout: Duration) -> LanguageToolTe
             Err(error) => LanguageToolTestResult {
                 ok: false,
                 software: None,
+                ngrams_active: None,
                 elapsed_ms: Some(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32),
                 explanation: Some("The server answered, but not with LanguageTool /v2/check JSON.".to_owned()),
                 message: Some(error),
@@ -400,6 +427,7 @@ pub async fn probe_endpoint(base_url: &str, timeout: Duration) -> LanguageToolTe
         Err(error) => LanguageToolTestResult {
             ok: false,
             software: None,
+            ngrams_active: None,
             elapsed_ms: Some(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32),
             explanation: Some(error),
             message: None,
@@ -463,7 +491,7 @@ mod tests {
                     "replacements": [{"value": "meet"}, {"value": "meet"}],
                     "rule": {
                         "id": "CONFUSION_RULE_MEAT_MEET",
-                        "issueType": "grammar",
+                        "issueType": "misspelling",
                         "category": {"id": "CONFUSED_WORDS", "name": "Commonly Confused Words"}
                     }
                 },
@@ -518,6 +546,17 @@ mod tests {
                                 "issueType": "misspelling",
                                 "category": {"id": "TYPOS"}
                             }
+                        },
+                        {
+                            "message": "Did you mean 'brakes'?",
+                            "offset": 45,
+                            "length": 6,
+                            "replacements": [{"value": "brakes"}],
+                            "rule": {
+                                "id": "CONFUSION_RULE",
+                                "issueType": "misspelling",
+                                "category": {"id": "CONFUSED_WORDS"}
+                            }
                         }
                     ]
                 }"#,
@@ -530,6 +569,7 @@ mod tests {
         ));
         assert!(probe.ok, "{probe:?}");
         assert_eq!(probe.software.as_deref(), Some("LanguageTool 6.5"));
+        assert_eq!(probe.ngrams_active, Some(true));
 
         let diags = tauri::async_runtime::block_on(lint(
             &server.url(),

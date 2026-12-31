@@ -452,6 +452,7 @@
       ltTestResult = {
         ok: false,
         software: null,
+        ngramsActive: null,
         elapsedMs: null,
         explanation: "The LanguageTool test failed.",
         message: messageOf(error),
@@ -999,7 +1000,11 @@
             >
               {#if ltTestResult.ok}
                 <span>
-                  {ltTestResult.software ?? "LanguageTool"} answered in {formatDecisionDuration(
+                  {ltTestResult.software ?? "LanguageTool"}{ltTestResult.ngramsActive === true
+                    ? " (n-grams active)"
+                    : ltTestResult.ngramsActive === false
+                      ? " (no n-grams)"
+                      : ""} answered in {formatDecisionDuration(
                     ltTestResult.elapsedMs ?? 0,
                   )}.
                 </span>

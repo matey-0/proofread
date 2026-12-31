@@ -10,6 +10,7 @@ Stages 1–6 in `PLAN.md` are complete. This file tracks follow-up work for the 
 - Every optional detector or model check starts **off by default** and stays only if it beats the current baseline on `samples/eval/`.
 - Never put sample text into prompts; keep all prompt text in `src-tauri/src/llm/prompts.rs` with snapshot tests.
 - Ask before adding dependencies larger than ~5 MB or any runtime network dependency.
+- **Primary workflow is paste → proofread → review → copy/export**: treat the left pane as a clean input box rather than investing in full text-editor features.
 
 ---
 
@@ -57,6 +58,16 @@ Both stay strictly local/offline and opt-in; benchmark each on `samples/eval/` b
   1. **Role 1 (Pre-scanner / router) failed**: ~25 s on `essay.txt` (vs. `< 500 ms` target) and only **40.7%** recall of Stage 7 Gemma edits (`65.4%` even combined with LanguageTool; `10.0%` on `spoon.txt`).
   2. **Role 2 (Second-opinion verifier) failed**: weaker edits than Gemma 4 26B and surfaced title/voice regressions (`Today is a Last Day on Earth` → `Today is the Last Day on Earth`) even after `d3:mini` adjudication.
 
+### Track C — Self-hosted LanguageTool + English n-grams integration & GitHub docs (complete)
+- **Classification & timeouts**:
+  - Prioritise `CONFUSED_WORDS` / `CONFUSION` rules *before* `misspelling` in `src-tauri/src/lint/languagetool.rs` so n-gram real-word confusables (`meat`/`meet`, `principle`/`principal`, `complement`/`compliment`, `brakes`/`breaks`) are always `Category::Grammar` (outranking Harper in Stage 8 adjudication and never hidden by personal-dictionary spelling filters).
+  - Use realistic timeouts for paste + proofread (`10 s` for input-box lint, `20 s` for Stage A / Stage E proofread checks) so cold JVM startup and 4,500-word n-gram checks never spuriously time out.
+  - Detect active n-gram support in the Settings **Test** button (`probe_endpoint` runs a tiny n-gram confusable probe alongside the spelling check and reports e.g. `LanguageTool 6.8 (n-grams active) answered in 42 ms.`).
+- **Clean GitHub-ready packaging & documentation**:
+  - Add `packaging/languagetool/` with a portable Podman Quadlet (`languagetool.container`), a `compose.yaml` (Docker/Podman Compose), a transparent setup script (`setup-ngrams.fish`) using XDG paths (`$XDG_DATA_HOME/languagetool/ngrams`, default `~/.local/share/languagetool/ngrams` — zero hardcoded user paths), and a clear `packaging/languagetool/README.md` documenting exact download URL, disk size (~8.3 GB zip / ~14 GB extracted), RAM usage (`Java_Xmx=2g`), `127.0.0.1:8010` localhost-only binding, and removal steps.
+  - Document the optional local LanguageTool + n-grams setup clearly in the top-level `README.md` (alongside where config, dictionary, Vale styles, and optional feedback logs live on disk).
+- **Live verification**: download `ngrams-en-20150817.zip` locally, run `erikvl87/languagetool` with `/ngrams:ro`, re-run `languagetool_eval` + Stage 8 `d3:mini` adjudication across confusables and all 5 long samples, and record before/after results in `samples/eval/STAGE9-TRIAL.md`.
+
 ---
 
 ## Stage 10: `Fast | Thorough` depth toggle & Pass 2 verification
@@ -100,16 +111,16 @@ Targeted speedups that preserve full-chunk prose quality:
 
 ---
 
-## Stage 13: Editorial UX & polish nice-to-haves
+## Stage 13: Review & workflow polish nice-to-haves
 
-Quality-of-life improvements for daily writing sessions, keeping the flat "Editor's Desk" design (`DESIGN.md`):
+Quality-of-life improvements focused on the primary **paste → proofread → review → copy/export** workflow (keeping the left pane as a simple input box rather than a full text editor, and preserving the flat "Editor's Desk" design in `DESIGN.md`):
 
-- **Flagged-only quick triage filter**: add a `Flagged` filter option in the Corrections tab (`Protected`, `Guard`, `Optional`) so on a 140-edit essay you can review the 4–8 risky edits first in seconds, then skim the rest.
+- **Flagged-only quick triage filter**: add a `Flagged` filter option in the Corrections tab (`Protected`, `Guard`, `Optional`, `Alternative`) so on a 140-edit essay you can review the 4–8 risky edits first in seconds, then skim the rest.
 - **Editable suggestion on a card**: let you tweak a card's replacement inline (e.g. fix `later with` → `later into`) before accepting, rather than rejecting and re-editing in the left pane.
-- **Apply reviewed output to input**: extend the selection-mode "Apply to input" button to whole-document runs (pushing the accepted/rejected right pane back into CodeMirror as a single undoable transaction for second-pass editing).
+- **Apply reviewed output back to input**: extend the selection-mode "Apply to input" button to whole-document runs (pushing the accepted/rejected right pane back into the input box as a single undoable transaction for second-pass proofreading).
 - **Step through highlights (`Prev / Next`)**: when clicking a Consistency or Repetition note, scroll the output pane to the first match and show a compact `1 / N` Prev/Next stepper.
-- **Per-category protected-span toggles**: keep all protected-span guards on by default, with quiet toggles in Options/Settings if you're editing fiction and want dialogue copy-edited while still protecting numbers, URLs, code and proper nouns.
-- **File open, save & drag-and-drop**: open `.txt` / `.md` files directly (or drag onto the input pane) and save back in place alongside Copy and Export.
+- **Per-category protected-span toggles**: keep all protected-span guards on by default, with quiet toggles in Options/Settings if you're proofreading fiction and want dialogue copy-edited while still protecting numbers, URLs, code and proper nouns.
+- **Drag-and-drop file paste**: allow dropping a `.txt` / `.md` file onto the input box to load its text quickly (without turning the app into an in-place file editor).
 - **Vale sync button in Settings** (`SPEC.md` §12): a "Run `vale sync`" button that streams sync output and lists active styles from `~/.config/proofread/vale/`.
 - **Remember desk layout**: persist window size, split divider ratio, and analysis panel height/collapsed state across restarts.
 - **Packaging polish**: verify `./install.sh`, Arch `PKGBUILD`, `.desktop` MIME associations (`text/plain`, `text/markdown`), and `pnpm bundle:appimage` on Wayland and X11.

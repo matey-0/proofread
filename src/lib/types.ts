@@ -126,7 +126,7 @@ export type LanguageToolConfig = { enabled: boolean, baseUrl: string, };
 /**
  * Result of the Settings Test button for a local LanguageTool server.
  */
-export type LanguageToolTestResult = { ok: boolean, software: string | null, elapsedMs: number | null, explanation: string | null, message: string | null, };
+export type LanguageToolTestResult = { ok: boolean, software: string | null, ngramsActive: boolean | null, elapsedMs: number | null, explanation: string | null, message: string | null, };
 
 export type LintResult = { diagnostics: Array<Diagnostic>, valeNotice: string | null, languagetoolNotice: string | null, };
 

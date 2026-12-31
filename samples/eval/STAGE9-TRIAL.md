@@ -37,7 +37,20 @@ Recorded 2026-12-31 against the Stage 7 baseline (`samples/eval/BASELINE-V2.md`)
 | `essay.txt` `The Rats of Torbay is` | False positive (title) | `are` | `skip` (`original`) | 0.744 | 0.256 | **Filtered FP** |
 | `essay.txt` `The Rats of Torbay has` | False positive (title) | `have` | `SURF` (`linter`) | 0.069 | 0.931 | 1 FP (starts rejected) |
 
-**Verdict (Track A)**: Keep LanguageTool **opt-in (off by default)** as shipped in Stage 9. It is fast (~1.5 s on 4,579 words), quiet on clean prose (`0` hits on `aif`/`gadfly`), and when paired with Stage 8 `d3:mini` catches real UK hyphenation/compound/grammar misses (`knick-knacks`, `stand-outs`, `it has`) while filtering most bad guesses. (Mounting LanguageTool's optional English n-gram dataset in the container would further unlock homophone rules like `principle`/`principal` and `meat`/`meet`.)
+**Verdict (Track A)**: Keep LanguageTool **opt-in (off by default)** as shipped in Stage 9. It is fast (~1.5 s on 4,579 words without n-grams, ~2.9 s with n-grams on SSD), quiet on clean prose (`0` hits on `aif`/`gadfly`), and when paired with Stage 8 `d3:mini` catches real UK hyphenation/compound/grammar misses (`knick-knacks`, `stand-outs`, `it has`) while filtering most bad guesses.
+
+### Live verification with English n-grams (`ngrams-en-20150817.zip` mounted via Podman Quadlet)
+
+Mounted extracted English n-grams (`~/.local/share/languagetool/ngrams/en/{1,2,3}grams`) read-only into `docker.io/erikvl87/languagetool` via `packaging/languagetool/languagetool.container` (`127.0.0.1:8010`, `Java_Xms=512m`, `Java_Xmx=2g`):
+
+- **Probe**: `Connected to LanguageTool 6.8 (ngrams_active=Some(true))` (`CONFUSION_RULE_BREAKS_BRAKES` fired live).
+- **Real-word confusable suite (10 cases)**: **8/10 caught** (`breaks → brakes`, `loose → lose`, `effect → affect`, `desert → dessert`, `aloud → allowed`, `weather → whether`, `stationary → stationery`, `passed → past`; missed `their → there` in `"over their yesterday"` and `cite → site` in `"construction cite"`).
+- **5 long samples with n-grams active (zero extra false positives vs. stock LT)**:
+  - `aif.txt`: `0` findings (`169 ms`)
+  - `gadfly.txt`: `0` findings (`144 ms`)
+  - `cheese.txt`: `16` total / `13` substantive (`533 ms`)
+  - `spoon.txt`: `7` total / `2` substantive (`592 ms`)
+  - `essay.txt` (4,579 w): `97` total / `75` substantive (`2,932 ms`)
 
 ---
 

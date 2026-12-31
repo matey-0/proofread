@@ -12,7 +12,11 @@ use ts_rs::TS;
 use crate::settings::Settings;
 
 const VALE_CONFIG: &str = "vale/default-uk.ini";
-const LANGUAGETOOL_LIVE_TIMEOUT_SECS: u64 = 4;
+/// Timeout cap for live input-box lint checks (long enough for pasted essays
+/// on local LanguageTool with n-grams, short enough to fail cleanly if down).
+pub const LANGUAGETOOL_LIVE_TIMEOUT_SECS: u64 = 10;
+/// Timeout cap for Stage A / Stage E proofread checks against local LanguageTool.
+pub const LANGUAGETOOL_PROOFREAD_TIMEOUT_SECS: u64 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
@@ -115,6 +119,23 @@ pub fn lint_text(config_dir: &Path, text: &str, settings: &Settings) -> LintResu
 /// Failures from LanguageTool surface as `languagetool_notice` and never block
 /// Harper or Vale diagnostics.
 pub async fn lint_text_async(config_dir: &Path, text: &str, settings: &Settings) -> LintResult {
+    lint_text_async_with_timeout(
+        config_dir,
+        text,
+        settings,
+        LANGUAGETOOL_LIVE_TIMEOUT_SECS,
+    )
+    .await
+}
+
+/// Same as [`lint_text_async`], with an explicit LanguageTool timeout cap in
+/// seconds (used by Stage A / Stage E proofread passes on long documents).
+pub async fn lint_text_async_with_timeout(
+    config_dir: &Path,
+    text: &str,
+    settings: &Settings,
+    languagetool_timeout_cap_secs: u64,
+) -> LintResult {
     let dir_owned = config_dir.to_path_buf();
     let text_owned = text.to_owned();
     let sync_settings = settings.clone();
@@ -128,7 +149,8 @@ pub async fn lint_text_async(config_dir: &Path, text: &str, settings: &Settings)
         }
         let dict = dictionary::load_dictionary(config_dir).unwrap_or_default();
         let timeout = Duration::from_secs(
-            u64::from(settings.request_timeout_sec.max(1)).min(LANGUAGETOOL_LIVE_TIMEOUT_SECS),
+            u64::from(settings.request_timeout_sec.max(1))
+                .min(languagetool_timeout_cap_secs.max(1)),
         );
         languagetool::lint(&settings.languagetool.base_url, text, &dict, timeout).await
     };

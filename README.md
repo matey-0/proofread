@@ -19,7 +19,8 @@ Optional at runtime:
 
 - [Vale](https://vale.sh), for the extra style rules. The app runs without it.
 - An OpenAI-compatible LLM server with a configured proofreading model.
-- A server with a `/v1/systemone` endpoint and a decision model, for the optional decision check.
+- A server with a `/v1/systemone` endpoint and a decision model (e.g. `d3:mini`), for the optional meaning-change check and linter disagreement adjudication.
+- A **self-hosted local LanguageTool server** (off by default, `http://localhost:8010`, optionally with English n-grams for real-word confusables like `meat`/`meet` and `principle`/`principal`). Public LanguageTool cloud URLs are blocked in code. See [packaging/languagetool/README.md](packaging/languagetool/README.md) for the exact setup, disk footprint (~8.3 GB download / ~14 GB extracted), and removal steps.
 
 ## Installation
 
@@ -75,7 +76,15 @@ It writes one folder per variant under `experiments/out/` with every run's outpu
 
 `pnpm test:rust` runs the Rust tests and regenerates `src/lib/types.ts` via ts-rs. Do not edit that file by hand.
 
-Config is plain JSON under `~/.config/proofread/` (`settings.json` and `vale/`). Missing files are created with defaults on load; malformed files are reported and left untouched. Legacy settings files and their active preset context/toggles migrate once into `settings.json`; old preset files are left untouched.
+## Where files live on disk
+
+Proofread keeps all local data in plain, human-editable XDG paths (no cloud sync, no telemetry, no hidden databases):
+
+- `~/.config/proofread/settings.json` — providers, model selection, context, linter toggles, and optional feature flags (created with defaults on load; legacy settings/presets migrate once without deleting old preset files).
+- `~/.config/proofread/dictionary.txt` — personal dictionary (one word per line; merged live into Harper and filtered from LanguageTool spelling matches).
+- `~/.config/proofread/vale/` — shipped UK Vale config (`default-uk.ini`) and `LocalProof` style rules.
+- `~/.config/proofread/feedback.jsonl` — optional accept/reject decision log (**off by default**; stores edited sentence pairs and metadata only, never raw full documents; deletable from Settings).
+- `~/.local/share/languagetool/ngrams/` — optional LanguageTool English n-gram index if you run the self-hosted container in [packaging/languagetool/README.md](packaging/languagetool/README.md).
 
 Test fixtures live in `samples/`.
 

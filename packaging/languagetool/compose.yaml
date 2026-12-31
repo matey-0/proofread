@@ -1,0 +1,14 @@
+services:
+  languagetool:
+    image: docker.io/erikvl87/languagetool:latest
+    container_name: proofread-languagetool
+    restart: unless-stopped
+    ports:
+      # Bind strictly to localhost so text never leaves this machine.
+      - "127.0.0.1:8010:8010"
+    environment:
+      langtool_languageModel: /ngrams
+      Java_Xms: 512m
+      Java_Xmx: 2g
+    volumes:
+      - "${XDG_DATA_HOME:-$HOME/.local/share}/languagetool/ngrams:/ngrams:ro"

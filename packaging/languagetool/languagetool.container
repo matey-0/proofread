@@ -1,0 +1,21 @@
+[Unit]
+Description=Local LanguageTool server (en-GB with English n-grams) for Proofread
+After=network-online.target
+
+[Container]
+Image=docker.io/erikvl87/languagetool:latest
+ContainerName=proofread-languagetool
+# Bind strictly to localhost so text never leaves this machine.
+PublishPort=127.0.0.1:8010:8010
+Environment=langtool_languageModel=/ngrams
+Environment=Java_Xms=512m
+Environment=Java_Xmx=2g
+# Mount extracted English n-grams read-only (%h expands to the user's home directory).
+Volume=%h/.local/share/languagetool/ngrams:/ngrams:ro,Z
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target
