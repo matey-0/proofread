@@ -17,6 +17,8 @@
   let collapsed = $state(false);
   let overflowOpen = $state(false);
   let hasOverflow = $state(false);
+  let canScrollLeft = $state(false);
+  let canScrollRight = $state(false);
   let stripEl: HTMLDivElement | undefined = $state();
   let overflowWrapEl: HTMLDivElement | undefined = $state();
 
@@ -71,7 +73,10 @@
     if (!strip) {
       return;
     }
-    hasOverflow = strip.scrollWidth > strip.clientWidth + 1;
+    const maxScroll = strip.scrollWidth - strip.clientWidth;
+    hasOverflow = maxScroll > 1;
+    canScrollLeft = hasOverflow && strip.scrollLeft > 2;
+    canScrollRight = hasOverflow && strip.scrollLeft < maxScroll - 2;
     if (!hasOverflow) {
       overflowOpen = false;
     }
@@ -132,7 +137,17 @@
 {#if app.output.status === "done" || (app.output.status === "streaming" && app.output.corrections.length > 0)}
   <section class="analysis-panel" aria-label="Analysis">
     <header class="panel-header">
-      <div class="tab-scroll" bind:this={stripEl} role="tablist" aria-label="Analysis tabs">
+      <div
+        class={[
+          "tab-scroll",
+          canScrollLeft && "fade-left",
+          canScrollRight && "fade-right",
+        ]}
+        bind:this={stripEl}
+        onscroll={measureOverflow}
+        role="tablist"
+        aria-label="Analysis tabs"
+      >
         {#each tabs as tab (tab.id)}
           <button
             type="button"
@@ -164,14 +179,12 @@
                 viewBox="0 0 16 16"
                 width="14"
                 height="14"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-                stroke-linecap="round"
-                stroke-linejoin="round"
+                fill="currentColor"
                 aria-hidden="true"
               >
-                <path d="M4 6l4 4 4-4" />
+                <circle cx="3.25" cy="8" r="1.25" />
+                <circle cx="8" cy="8" r="1.25" />
+                <circle cx="12.75" cy="8" r="1.25" />
               </svg>
             </button>
             {#if overflowOpen}
@@ -191,6 +204,7 @@
               </div>
             {/if}
           </div>
+          <span class="control-divider" aria-hidden="true"></span>
         {/if}
 
         <button
@@ -251,22 +265,57 @@
   .panel-header {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
     flex-shrink: 0;
     height: 34px;
-    padding: 0 12px 0 16px;
+    padding: 0 10px 0 14px;
     border-bottom: 1px solid var(--border);
   }
 
   .tab-scroll {
     display: flex;
     align-items: stretch;
-    gap: 16px;
+    gap: 12px;
     flex: 1;
     min-width: 0;
     height: 100%;
     overflow-x: auto;
     scrollbar-width: none;
+  }
+
+  .tab-scroll.fade-right {
+    mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent 100%);
+    -webkit-mask-image: linear-gradient(
+      to right,
+      #000 calc(100% - 22px),
+      transparent 100%
+    );
+  }
+
+  .tab-scroll.fade-left {
+    mask-image: linear-gradient(to left, #000 calc(100% - 22px), transparent 100%);
+    -webkit-mask-image: linear-gradient(
+      to left,
+      #000 calc(100% - 22px),
+      transparent 100%
+    );
+  }
+
+  .tab-scroll.fade-left.fade-right {
+    mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      #000 18px,
+      #000 calc(100% - 22px),
+      transparent 100%
+    );
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      #000 18px,
+      #000 calc(100% - 22px),
+      transparent 100%
+    );
   }
 
   .tab-scroll::-webkit-scrollbar {
@@ -276,7 +325,7 @@
   .tab {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     flex-shrink: 0;
     height: 33px;
     padding: 0;
@@ -303,9 +352,9 @@
   .count {
     display: inline-grid;
     place-items: center;
-    min-width: 18px;
+    min-width: 17px;
     height: 16px;
-    padding: 0 5px;
+    padding: 0 4px;
     border-radius: 999px;
     background: var(--bg);
     color: var(--text-muted);
@@ -317,8 +366,14 @@
   .panel-controls {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 4px;
     flex-shrink: 0;
+  }
+
+  .control-divider {
+    width: 1px;
+    height: 14px;
+    background: var(--border);
   }
 
   .overflow-wrap {

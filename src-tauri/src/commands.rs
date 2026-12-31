@@ -1891,7 +1891,8 @@ mod tests {
             let sent_prompt = body["messages"][0]["content"].as_str().unwrap();
             assert!(!sent_prompt.contains("→ Tiths"));
             assert!(!sent_prompt.contains("tithes"));
-            assert!(sent_prompt.contains("infer the intended word from the sentence"));
+            assert!(!sent_prompt.contains("[Capitalisation]"));
+            assert!(sent_prompt.contains("- [Spelling] “tiths”"));
             MockResponse::Sse {
                 chunks: vec![sse_delta(CORRECTED), sse_done()],
                 delay_ms: 0,

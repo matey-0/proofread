@@ -16,7 +16,7 @@ use crate::offsets::utf16_to_byte;
 /// Fixed copy-editing principles adopted from Stage 3 (variant d): fix errors
 /// and repair awkward writing without changing the author's voice.
 pub const EDITING_PRINCIPLES: [&str; 8] = [
-    "Fix errors of spelling, grammar and punctuation.",
+    "Fix errors of spelling, grammar and punctuation, including missing terminal punctuation on complete sentences.",
     "Fix words that don't mean what the author evidently intends, and non-standard word forms.",
     "Use idiomatic prepositions and word combinations.",
     "Repair sentences that make the reader stumble: broken constructions, non-parallel lists, unclear pronouns, agreement and tense slips, misplaced phrases, tangled clause order.",
@@ -52,7 +52,7 @@ fn category_label(category: Category) -> &'static str {
     }
 }
 
-fn format_diagnostic(diagnostic: &Diagnostic, text: &str, diagnostics: &[Diagnostic]) -> String {
+fn format_diagnostic(diagnostic: &Diagnostic, text: &str) -> String {
     let span = utf16_slice(text, diagnostic.start, diagnostic.end);
     let label = category_label(diagnostic.category);
     // Spelling findings only name the flagged word. Showing the linter's
@@ -61,16 +61,11 @@ fn format_diagnostic(diagnostic: &Diagnostic, text: &str, diagnostics: &[Diagnos
     if diagnostic.category == Category::Spelling {
         return format!("- [{label}] “{span}”");
     }
-    let hide_suggestions = has_substantive_overlap(diagnostic, diagnostics);
-    let replacements: Vec<&str> = if hide_suggestions {
-        Vec::new()
-    } else {
-        diagnostic
-            .suggestions
-            .iter()
-            .map(|suggestion| suggestion.replacement.as_str())
-            .collect()
-    };
+    let replacements: Vec<&str> = diagnostic
+        .suggestions
+        .iter()
+        .map(|suggestion| suggestion.replacement.as_str())
+        .collect();
     if replacements.is_empty() {
         format!("- [{label}] “{span}”: {}", diagnostic.message)
     } else {
@@ -82,28 +77,24 @@ fn format_diagnostic(diagnostic: &Diagnostic, text: &str, diagnostics: &[Diagnos
     }
 }
 
-/// True when a different diagnostic on the same span is a substantive
-/// spelling or grammar finding. A naive capitalisation suggestion on such a
-/// span must never be shown as the fix.
-fn has_substantive_overlap(diagnostic: &Diagnostic, diagnostics: &[Diagnostic]) -> bool {
-    diagnostic.category == Category::Capitalisation
-        && diagnostics.iter().any(|other| {
-            other.start == diagnostic.start
-                && other.end == diagnostic.end
-                && matches!(other.category, Category::Spelling | Category::Grammar)
-        })
-}
-
 /// Diagnostics allowed to participate in Stage B rewrite grounding.
 ///
 /// Style-only diagnostics (such as Vale `WeaselWords`, `WordyPhrases`,
 /// `FillerPhrases` and Harper `Style`/`Enhancement`/`Readability`) stay as UI
 /// underlines only so they never steer the rewrite into voice or meaning
-/// changes.
+/// changes. Capitalisation diagnostics are also excluded: the LLM handles
+/// sentence-initial capitals directly, whereas a capitalisation hint on a
+/// real-word typo (for example `tithes` intended as `This`) validates the
+/// wrong word and prevents contextual recovery.
 pub fn grounding_diagnostics(diagnostics: &[Diagnostic]) -> Vec<&Diagnostic> {
     diagnostics
         .iter()
-        .filter(|diagnostic| diagnostic.category != Category::Style)
+        .filter(|diagnostic| {
+            !matches!(
+                diagnostic.category,
+                Category::Style | Category::Capitalisation
+            )
+        })
         .collect()
 }
 
@@ -123,7 +114,7 @@ pub fn grounding_signature(
     }
     let mut out = String::new();
     for diagnostic in filtered {
-        out.push_str(&format_diagnostic(diagnostic, text, diagnostics));
+        out.push_str(&format_diagnostic(diagnostic, text));
         out.push('\n');
     }
     out
@@ -232,9 +223,9 @@ fn build_system_prompt_inner(
         Vec::new()
     };
     if !grounding.is_empty() {
-        prompt.push_str("\nA rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. A capitalisation hint on an unrecognised word is not a fix: infer the intended word from the sentence rather than just capitalising it. The user rules take priority:\n");
+        prompt.push_str("\nA rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. The user rules take priority:\n");
         for diagnostic in grounding {
-            prompt.push_str(&format_diagnostic(diagnostic, text, diagnostics));
+            prompt.push_str(&format_diagnostic(diagnostic, text));
             prompt.push('\n');
         }
     }
@@ -718,7 +709,7 @@ Return ONLY the corrected text. No preamble, no explanations, no markdown fences
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
 Editing principles:
-1. Fix errors of spelling, grammar and punctuation.
+1. Fix errors of spelling, grammar and punctuation, including missing terminal punctuation on complete sentences.
 2. Fix words that don't mean what the author evidently intends, and non-standard word forms.
 3. Use idiomatic prepositions and word combinations.
 4. Repair sentences that make the reader stumble: broken constructions, non-parallel lists, unclear pronouns, agreement and tense slips, misplaced phrases, tangled clause order.
@@ -731,7 +722,7 @@ Lists without a final conjunction are intentional. The Oxford comma rule applies
 
 User rules (highest priority, follow exactly): Use Oxford commas
 
-A rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. A capitalisation hint on an unrecognised word is not a fix: infer the intended word from the sentence rather than just capitalising it. The user rules take priority:
+A rule-based checker found these issues. Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong. The user rules take priority:
 - [Spelling] “teh”
 ";
         assert_eq!(prompt, expected);
@@ -751,7 +742,7 @@ Return ONLY the corrected text. No preamble, no explanations, no markdown fences
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
 Editing principles:
-1. Fix errors of spelling, grammar and punctuation.
+1. Fix errors of spelling, grammar and punctuation, including missing terminal punctuation on complete sentences.
 2. Fix words that don't mean what the author evidently intends, and non-standard word forms.
 3. Use idiomatic prepositions and word combinations.
 4. Repair sentences that make the reader stumble: broken constructions, non-parallel lists, unclear pronouns, agreement and tense slips, misplaced phrases, tangled clause order.
@@ -777,7 +768,7 @@ Strict reminder: your previous reply included extra text or a code fence. Reply 
 Preserve the author's meaning, voice, paragraph breaks, line breaks, em dashes and quotation style. Do not translate.
 
 Editing principles:
-1. Fix errors of spelling, grammar and punctuation.
+1. Fix errors of spelling, grammar and punctuation, including missing terminal punctuation on complete sentences.
 2. Fix words that don't mean what the author evidently intends, and non-standard word forms.
 3. Use idiomatic prepositions and word combinations.
 4. Repair sentences that make the reader stumble: broken constructions, non-parallel lists, unclear pronouns, agreement and tense slips, misplaced phrases, tangled clause order.
@@ -875,31 +866,28 @@ Lists without a final conjunction are intentional. The Oxford comma rule applies
         assert!(prompt.contains(
             "Treat them as hints, not orders: judge each from context, ignore false positives, and choose your own fix if the suggestion is wrong."
         ));
-        assert!(prompt.contains(
-            "A capitalisation hint on an unrecognised word is not a fix: infer the intended word from the sentence rather than just capitalising it."
-        ));
     }
 
     #[test]
-    fn grounding_hides_naive_capitalisation_on_a_spelling_overlap() {
+    fn grounding_excludes_capitalisation_hints() {
         let diagnostics = vec![
             Diagnostic {
                 source: DiagnosticSource::Harper,
                 start: 0,
-                end: 5,
+                end: 6,
                 category: Category::Capitalisation,
                 message: "This sentence does not start with a capital letter".to_owned(),
                 suggestions: vec![DiagnosticSuggestion {
-                    label: "Tiths".to_owned(),
-                    replacement: "Tiths".to_owned(),
+                    label: "Tithes".to_owned(),
+                    replacement: "Tithes".to_owned(),
                 }],
                 severity: Severity::Suggestion,
                 rule: None,
             },
             Diagnostic {
                 source: DiagnosticSource::Harper,
-                start: 0,
-                end: 5,
+                start: 12,
+                end: 21,
                 category: Category::Spelling,
                 message: "Not a recognised word".to_owned(),
                 suggestions: Vec::new(),
@@ -910,20 +898,23 @@ Lists without a final conjunction are intentional. The Oxford comma rule applies
         let prompt = build_system_prompt(
             "Use Oxford commas",
             true,
-            "tiths is a sentence.",
+            "tithes is a sentincel.",
             &diagnostics,
         );
         assert!(
-            !prompt.contains("→ Tiths"),
-            "a blind uppercase must never be shown as the fix:\n{prompt}"
+            !prompt.contains("[Capitalisation]"),
+            "capitalisation hints must be excluded from grounding:\n{prompt}"
         );
         assert!(
-            prompt.contains("- [Capitalisation] “tiths”: This sentence does not start with a capital letter"),
-            "{prompt}"
+            !prompt.contains("Tithes"),
+            "a blind uppercase must never be shown as the fix:\n{prompt}"
         );
-        assert!(prompt.contains("- [Spelling] “tiths”\n"), "{prompt}");
+        assert!(prompt.contains("- [Spelling] “sentincel”\n"), "{prompt}");
         assert!(!prompt.contains("Not a recognised word"), "{prompt}");
-        assert!(!prompt.contains("→ tithes"), "{prompt}");
+
+        // A document with ONLY a capitalisation diagnostic produces no grounding block.
+        let cap_only = build_system_prompt("", true, "tithes is a sentence.", &diagnostics[..1]);
+        assert!(!cap_only.contains("A rule-based checker found these issues."));
     }
 
     #[test]
@@ -977,14 +968,28 @@ Lists without a final conjunction are intentional. The Oxford comma rule applies
                 severity: Severity::Warning,
                 rule: None,
             },
+            Diagnostic {
+                source: DiagnosticSource::Harper,
+                start: 5,
+                end: 6,
+                category: Category::Punctuation,
+                message: "Unusual spacing.".to_owned(),
+                suggestions: Vec::new(),
+                severity: Severity::Suggestion,
+                rule: None,
+            },
         ];
         let prompt = build_system_prompt("", true, text, &diagnostics);
         assert!(
-            prompt.contains("- [Capitalisation] “hello” → Hello: This sentence does not start with a capital letter"),
-            "{prompt}"
+            !prompt.contains("[Capitalisation]"),
+            "capitalisation hints stay out of grounding:\n{prompt}"
         );
         assert!(
             prompt.contains("- [Grammar] “world” → word: Did you mean `word`?"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("- [Punctuation] “ ”: Unusual spacing."),
             "{prompt}"
         );
     }
