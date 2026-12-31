@@ -51,12 +51,11 @@ Both stay strictly local/offline and opt-in; benchmark each on `samples/eval/` b
 - Focuses on **real-word confusables and grammar gaps** that Harper misses (`meat`/`meet`, `principle`/`principal`, `complement`/`compliment`, `it’ve`, awkward missing words).
 - **Hard lesson from Stage 2/3 enforced in code**: LanguageTool runs for UI underlines, Stage E substantive verification, and Stage 8 disagreement adjudication (outranking Harper on `Grammar` confusables) — `prompts::grounding_diagnostics` explicitly excludes `DiagnosticSource::LanguageTool` so it is never injected into Gemma's rewrite prompt.
 
-### Track B — GECToR standalone trial (harness ready in `experiments/gector/`)
-- Built the standalone zero-dependency evaluation harness in `experiments/gector/` (`eval_gector.py`, `test_eval_gector.py`, `README.md`) targeting any local GECToR HTTP server on `samples/eval/` against Stage 7 Gemma outputs and `essay.kagi2.txt` (no runtime crates or model weights added to `src-tauri/`).
-- Measures both roles:
-  1. **Fast high-recall pre-scanner / sentence router**: latency (< 500 ms target on `essay.txt`), Gemma & Kagi2 sentence recall, skipped-sentence fraction, and projected speedup.
-  2. **Second-opinion verifier**: extra catches on sentences Gemma left unchanged vs. false-positive rate on clean sentences (`gadfly.txt`, `trap-*`, `protected-*`).
-- Integrate into the app only after running a live local GECToR server against the harness and confirming it beats the Stage 7 baseline.
+### Track B — GECToR standalone trial (complete — rejected for app integration)
+- Built the standalone zero-dependency evaluation harness in `experiments/gector/` (`eval_gector.py`, `test_eval_gector.py`, `README.md`) and benchmarked `gotutiyan/gector-roberta-base-5k` live on ROCm GPU against `samples/eval/` (alone, combined with LanguageTool 6.8, and adjudicated by `d3:mini`). Full numbers recorded in `samples/eval/STAGE9-TRIAL.md`.
+- **Outcome**: Do **not** integrate GECToR into `src-tauri/`.
+  1. **Role 1 (Pre-scanner / router) failed**: ~25 s on `essay.txt` (vs. `< 500 ms` target) and only **40.7%** recall of Stage 7 Gemma edits (`65.4%` even combined with LanguageTool; `10.0%` on `spoon.txt`).
+  2. **Role 2 (Second-opinion verifier) failed**: weaker edits than Gemma 4 26B and surfaced title/voice regressions (`Today is a Last Day on Earth` → `Today is the Last Day on Earth`) even after `d3:mini` adjudication.
 
 ---
 
