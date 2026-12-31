@@ -68,7 +68,7 @@ export function activeDecisionName(settings?: Settings | null): string | null {
   return null;
 }
 
-/** Concise summary of the configured pipeline stack shown when idle. */
+/** Concise summary of the configured model shown when idle (full stack in tooltip). */
 export function formatConfiguredStack(settings?: Settings | null): {
   summary: string;
   tooltip: string;
@@ -76,32 +76,28 @@ export function formatConfiguredStack(settings?: Settings | null): {
   if (!settings) {
     return { summary: "", tooltip: "" };
   }
-  const parts: string[] = [];
   const lines: string[] = [];
   const model = settings.model.trim();
+  const summary = model || "No model selected";
   if (model) {
-    parts.push(model);
     lines.push(`Proofread model: ${model} (${settings.depth})`);
   } else {
-    parts.push("No model selected");
     lines.push("Proofread model: not configured");
   }
   const linters = activeLinterNames(settings);
   if (linters.length > 0) {
-    parts.push(...linters);
     lines.push(`Linters: ${linters.join(", ")}`);
   } else {
     lines.push("Linters: off");
   }
   const decisionName = activeDecisionName(settings);
   if (decisionName) {
-    parts.push(decisionName);
     lines.push(
       `Decision model: ${decisionName}${settings.depth === "fast" ? " (runs in Thorough mode)" : ""}`,
     );
   }
   return {
-    summary: parts.join(" · "),
+    summary,
     tooltip: lines.join("\n"),
   };
 }

@@ -289,5 +289,7 @@ test("activity names active engines across linting, Pass 1/2, disagreements, exp
   assert.equal(explaining.detail, "gemma4-it:26b-a4b");
 
   const stack = formatConfiguredStack(sampleSettings);
-  assert.equal(stack.summary, "gemma4-it:26b-a4b · Harper · LanguageTool · d3:mini");
+  assert.equal(stack.summary, "gemma4-it:26b-a4b");
+  assert.match(stack.tooltip, /Harper, LanguageTool/);
+  assert.match(stack.tooltip, /d3:mini/);
 });

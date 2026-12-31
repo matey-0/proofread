@@ -127,7 +127,11 @@
         onclick={() => void app.checkEndpointHealth()}
       >
         <span
-          class="status-dot {app.endpointHealth}"
+          class="status-dot {app.endpointHealth === 'error'
+            ? 'error'
+            : app.endpointHealth === 'checking'
+              ? 'checking'
+              : 'unlit'}"
           aria-hidden="true"
         ></span>
         <span class="stage-detail">{stack.summary}</span>
@@ -235,10 +239,10 @@
   .pipeline-status {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     min-width: 0;
     max-width: calc(100% - 88px);
-    height: 26px;
+    height: 28px;
     padding: 0 9px;
     border-radius: 6px;
     border: 1px solid var(--border);
@@ -246,7 +250,7 @@
     color: var(--text-muted);
     font: inherit;
     font-size: 12px;
-    line-height: 1;
+    line-height: 1.4;
     white-space: nowrap;
   }
 
@@ -259,6 +263,7 @@
   .pipeline-status.idle {
     background: transparent;
     border-color: transparent;
+    color: color-mix(in srgb, var(--text-faint) 68%, var(--bg-output));
     padding: 0 6px;
     cursor: pointer;
   }
@@ -266,7 +271,7 @@
   .pipeline-status.idle:hover {
     background: var(--bg-raised);
     border-color: var(--border);
-    color: var(--text);
+    color: var(--text-muted);
   }
 
   .pipeline-status.warning {
@@ -289,6 +294,11 @@
     box-shadow:
       0 1px 2px rgba(0, 0, 0, 0.35),
       0 0 0 2px color-mix(in srgb, var(--text-faint) 22%, transparent);
+  }
+
+  .status-dot.unlit {
+    background: color-mix(in srgb, var(--text-faint) 40%, var(--bg-output));
+    box-shadow: none;
   }
 
   .status-dot.ok {
@@ -335,6 +345,8 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    line-height: 1.4;
+    padding-block: 1px;
     font-variant-numeric: tabular-nums;
   }
 
