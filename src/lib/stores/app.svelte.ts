@@ -12,6 +12,7 @@ import {
   loadConfig,
   loadDictionary,
   logFeedback,
+  readDroppedTextFile,
   removeFromDictionary as removeDictionaryTerm,
   runExplanation,
   runReadabilityAnalysis,
@@ -20,6 +21,7 @@ import {
   saveSettings,
   startProofread,
   stopProofread,
+  takeInitialFileText,
 } from "../api";
 import {
   clampReadingWpm,
@@ -34,6 +36,7 @@ import {
   initialCorrectionStates,
   mergeDecisionStates,
   resolveOutput,
+  updateCorrectionReplacement,
 } from "../corrections";
 import { emptyDecisionStatus, type DecisionStatus } from "../decision";
 import {
@@ -168,6 +171,14 @@ export class AppStore {
       void loadDictionary()
         .then((terms) => {
           this.dictionary = terms;
+        })
+        .catch(() => {});
+      void takeInitialFileText()
+        .then((initialText) => {
+          if (initialText !== null && this.inputText.length === 0) {
+            this.setInputText(initialText);
+            this.focusInputNonce += 1;
+          }
         })
         .catch(() => {});
       void this.checkEndpointHealth();
@@ -529,7 +540,53 @@ export class AppStore {
     );
     this.inputSelection = null;
     this.setInputText(updated);
+    this.focusInputNonce += 1;
     this.showOutputNotice("Applied to input");
+  }
+
+  /**
+   * Push the reviewed output (with accepted/rejected choices applied) back
+   * into the input box as a single undoable editor transaction. Works for both
+   * selection-only and whole-document runs.
+   */
+  applyOutputToInput(): void {
+    if (this.output.status !== "done" || this.correctionsStale) {
+      return;
+    }
+    if (this.output.selectionRange) {
+      this.applySelectionToInput();
+      return;
+    }
+    const updated = this.displayedText;
+    if (updated === this.inputText) {
+      this.showOutputNotice("No changes to apply");
+      return;
+    }
+    this.inputSelection = null;
+    this.setInputText(updated);
+    this.focusInputNonce += 1;
+    this.showOutputNotice("Applied to input");
+  }
+
+  /** Load a dropped `.txt` or `.md` file into the input box as a plain paste. */
+  async pasteFromDroppedFile(path: string): Promise<void> {
+    try {
+      const text = await readDroppedTextFile(path);
+      this.error = null;
+      this.inputSelection = null;
+      this.setInputText(text);
+      this.focusInputNonce += 1;
+    } catch (error) {
+      this.error = errorMessage(error);
+    }
+  }
+
+  /** Load text read from a browser DataTransfer `.txt`/`.md` drop into the input box. */
+  pasteDroppedText(text: string): void {
+    this.error = null;
+    this.inputSelection = null;
+    this.setInputText(text);
+    this.focusInputNonce += 1;
   }
 
   explanationReason(id: string): string | null {
@@ -1208,6 +1265,28 @@ export class AppStore {
       ...this.output,
       corrections: result.corrections,
       correctionStates: { ...this.output.correctionStates, [id]: "accepted" },
+    };
+    this.recordFeedback("accept", [id]);
+  }
+
+  /** Edit a single hunk's suggested replacement inline and accept it. */
+  editCorrectionReplacement(id: string, replacement: string): void {
+    if (this.correctionsStale || this.output.status !== "done") {
+      return;
+    }
+    const result = updateCorrectionReplacement(
+      this.output.corrections,
+      id,
+      replacement,
+    );
+    const nextStates = {
+      ...this.output.correctionStates,
+      [id]: "accepted" as CorrectionState,
+    };
+    this.output = {
+      ...this.output,
+      corrections: result.corrections,
+      correctionStates: nextStates,
     };
     this.recordFeedback("accept", [id]);
   }

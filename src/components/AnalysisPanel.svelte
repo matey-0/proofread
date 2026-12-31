@@ -1,11 +1,31 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import {
+    clampAnalysisHeightPct,
+    DEFAULT_ANALYSIS_HEIGHT_PCT,
+    MAX_ANALYSIS_HEIGHT_PCT,
+    MIN_ANALYSIS_HEIGHT_PCT,
+  } from "$lib/layout";
   import { app, type AnalysisTab } from "$lib/stores/app.svelte";
   import ConsistencyTab from "./ConsistencyTab.svelte";
   import CorrectionsTab from "./CorrectionsTab.svelte";
   import RepetitionTab from "./RepetitionTab.svelte";
   import StatsTab from "./StatsTab.svelte";
   import StyleTab from "./StyleTab.svelte";
+
+  interface Props {
+    heightPct?: number;
+    collapsed?: boolean;
+    onHeightChange?: (pct: number) => void;
+    onCollapsedChange?: (collapsed: boolean) => void;
+  }
+
+  let {
+    heightPct = DEFAULT_ANALYSIS_HEIGHT_PCT,
+    collapsed = false,
+    onHeightChange,
+    onCollapsedChange,
+  }: Props = $props();
 
   interface TabInfo {
     id: AnalysisTab;
@@ -14,13 +34,67 @@
     title: string;
   }
 
-  let collapsed = $state(false);
   let overflowOpen = $state(false);
   let hasOverflow = $state(false);
   let canScrollLeft = $state(false);
   let canScrollRight = $state(false);
   let stripEl: HTMLDivElement | undefined = $state();
   let overflowWrapEl: HTMLDivElement | undefined = $state();
+  let panelEl: HTMLElement | undefined = $state();
+
+  function setCollapsed(next: boolean): void {
+    collapsed = next;
+    onCollapsedChange?.(next);
+  }
+
+  function setHeight(next: number): void {
+    const clamped = clampAnalysisHeightPct(next);
+    heightPct = clamped;
+    onHeightChange?.(clamped);
+  }
+
+  function onResizePointerDown(event: PointerEvent): void {
+    const handle = event.currentTarget as HTMLElement;
+    const stack = panelEl?.parentElement;
+    if (!stack) {
+      return;
+    }
+    event.preventDefault();
+    handle.setPointerCapture(event.pointerId);
+    const rect = stack.getBoundingClientRect();
+    if (rect.height <= 0) {
+      return;
+    }
+    const move = (pointerEvent: PointerEvent) => {
+      const fromBottom = rect.bottom - pointerEvent.clientY;
+      setHeight((fromBottom / rect.height) * 100);
+    };
+    const stop = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", stop);
+      handle.removeEventListener("pointercancel", stop);
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", stop);
+    handle.addEventListener("pointercancel", stop);
+  }
+
+  function onResizeKeydown(event: KeyboardEvent): void {
+    const step = event.shiftKey ? 8 : 3;
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setHeight(heightPct + step);
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setHeight(heightPct - step);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setHeight(MAX_ANALYSIS_HEIGHT_PCT);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setHeight(MIN_ANALYSIS_HEIGHT_PCT);
+    }
+  }
 
   const repetitionReviewCount = $derived(
     (app.displayedRepetition?.words.filter(
@@ -135,7 +209,28 @@
 </script>
 
 {#if app.output.status === "done" || (app.output.status === "streaming" && app.output.corrections.length > 0)}
-  <section class="analysis-panel" aria-label="Analysis">
+  <section
+    class="analysis-panel {collapsed ? 'collapsed' : ''}"
+    style={!collapsed ? `height: ${heightPct}%;` : undefined}
+    bind:this={panelEl}
+    aria-label="Analysis"
+  >
+    {#if !collapsed}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="resize-handle"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize analysis panel"
+        aria-valuenow={Math.round(heightPct)}
+        aria-valuemin={MIN_ANALYSIS_HEIGHT_PCT}
+        aria-valuemax={MAX_ANALYSIS_HEIGHT_PCT}
+        tabindex="0"
+        onpointerdown={onResizePointerDown}
+        onkeydown={onResizeKeydown}
+      ></div>
+    {/if}
     <header class="panel-header">
       <div
         class={[
@@ -213,7 +308,7 @@
           aria-expanded={!collapsed}
           aria-label={collapsed ? "Expand analysis panel" : "Collapse analysis panel"}
           title={collapsed ? "Expand" : "Collapse"}
-          onclick={() => (collapsed = !collapsed)}
+          onclick={() => setCollapsed(!collapsed)}
         >
           <svg
             viewBox="0 0 16 16"
@@ -253,13 +348,50 @@
 
 <style>
   .analysis-panel {
+    position: relative;
     display: flex;
     flex-direction: column;
     flex: 0 0 auto;
-    min-height: 0;
-    max-height: 46%;
+    min-height: 140px;
+    max-height: 75%;
     border-top: 1px solid var(--border);
     background: var(--bg-raised);
+  }
+
+  .analysis-panel.collapsed {
+    min-height: 0;
+    height: auto;
+  }
+
+  .resize-handle {
+    position: absolute;
+    top: -3px;
+    left: 0;
+    right: 0;
+    height: 6px;
+    z-index: 6;
+    cursor: row-resize;
+    touch-action: none;
+  }
+
+  .resize-handle::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 2px;
+    height: 2px;
+    background: transparent;
+  }
+
+  .resize-handle:hover::after,
+  .resize-handle:focus-visible::after,
+  .resize-handle:active::after {
+    background: var(--accent);
+  }
+
+  .resize-handle:focus-visible {
+    outline: none;
   }
 
   .panel-header {

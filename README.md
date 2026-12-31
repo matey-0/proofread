@@ -80,11 +80,14 @@ It writes one folder per variant under `experiments/out/` with every run's outpu
 
 Proofread keeps all local data in plain, human-editable XDG paths (no cloud sync, no telemetry, no hidden databases):
 
-- `~/.config/proofread/settings.json` — providers, model selection, context, linter toggles, and optional feature flags (created with defaults on load; legacy settings/presets migrate once without deleting old preset files).
+- `~/.config/proofread/settings.json` — providers, model selection, context, linter toggles, per-category protected-span toggles, and optional feature flags (created with defaults on load; legacy settings/presets migrate once without deleting old preset files).
+- `~/.config/proofread/window.json` — remembered window size (clamped to the current monitor on launch; split ratio and analysis panel height/collapse are stored locally in the app).
 - `~/.config/proofread/dictionary.txt` — personal dictionary (one word per line; merged live into Harper and filtered from LanguageTool spelling matches).
-- `~/.config/proofread/vale/` — shipped UK Vale config (`default-uk.ini`) and `LocalProof` style rules.
+- `~/.config/proofread/vale/` — shipped UK Vale config (`default-uk.ini`) and `LocalProof` style rules (manageable with **Run vale sync** in Settings).
 - `~/.config/proofread/feedback.jsonl` — optional accept/reject decision log (**off by default**; stores edited sentence pairs and metadata only, never raw full documents; deletable from Settings).
 - `~/.local/share/languagetool/ngrams/` — optional LanguageTool English n-gram index if you run the self-hosted container in [packaging/languagetool/README.md](packaging/languagetool/README.md).
+
+You can paste text directly, drag and drop a `.txt` or `.md` file onto the input box, or pass a `.txt`/`.md` path on the command line (used by the desktop MIME association). Proofread reads the text as a one-shot paste and never edits files in place.
 
 Test fixtures live in `samples/`.
 

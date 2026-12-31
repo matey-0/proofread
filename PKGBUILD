@@ -13,6 +13,7 @@ pkgdesc="Local-first desktop proofreader with linters, local LLM and analytics"
 arch=('x86_64' 'aarch64')
 license=('MIT')
 depends=('gtk3' 'webkit2gtk-4.1' 'librsvg')
+optdepends=('vale: extra UK English style rules')
 makedepends=('cargo' 'nodejs' 'pnpm')
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')

@@ -21,10 +21,9 @@ if ! is_arch_compatible; then
 fi
 
 pkgver=$(awk -F= '/^pkgver=/{print $2; exit}' PKGBUILD)
-workdir="/tmp/proofread-pkg"
+workdir=$(mktemp -d "${TMPDIR:-/tmp}/proofread-pkg.XXXXXX")
+trap 'rm -rf "$workdir"' EXIT
 
-rm -rf "$workdir"
-mkdir -p "$workdir"
 cp PKGBUILD "$workdir/"
 
 git archive --format=tar.gz \

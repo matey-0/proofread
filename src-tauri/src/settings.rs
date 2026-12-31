@@ -140,6 +140,32 @@ impl Default for LanguageToolConfig {
     }
 }
 
+/// Per-category toggles for Stage 5 protected-span guards. All five start
+/// enabled so direct quotations, numbers/dates/units, URLs/emails, code and
+/// proper nouns/diacritics are never silently edited by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct ProtectedSpansConfig {
+    pub quotes: bool,
+    pub numbers: bool,
+    pub urls_and_emails: bool,
+    pub code: bool,
+    pub proper_nouns: bool,
+}
+
+impl Default for ProtectedSpansConfig {
+    fn default() -> Self {
+        Self {
+            quotes: true,
+            numbers: true,
+            urls_and_emails: true,
+            code: true,
+            proper_nouns: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "types.ts", rename_all = "camelCase")]
@@ -159,6 +185,7 @@ pub struct Settings {
     pub enable_harper: bool,
     pub enable_vale: bool,
     pub ground_with_linters: bool,
+    pub protected_spans: ProtectedSpansConfig,
     /// Optional local accept/reject/undo feedback log (`~/.config/proofread/feedback.jsonl`).
     /// Off by default; stores edited sentence pairs and metadata locally (never full documents).
     pub feedback_log_enabled: bool,
@@ -181,6 +208,7 @@ impl Default for Settings {
             enable_harper: true,
             enable_vale: true,
             ground_with_linters: false,
+            protected_spans: ProtectedSpansConfig::default(),
             feedback_log_enabled: false,
         }
     }
@@ -217,6 +245,7 @@ struct SettingsWire {
     enable_harper: Option<bool>,
     enable_vale: Option<bool>,
     ground_with_linters: Option<bool>,
+    protected_spans: Option<ProtectedSpansConfig>,
     feedback_log_enabled: Option<bool>,
     modes: Option<LegacyModes>,
 }
@@ -258,6 +287,7 @@ impl<'de> Deserialize<'de> for Settings {
             ground_with_linters: wire
                 .ground_with_linters
                 .unwrap_or(defaults.ground_with_linters),
+            protected_spans: wire.protected_spans.unwrap_or(defaults.protected_spans),
             feedback_log_enabled: wire
                 .feedback_log_enabled
                 .unwrap_or(defaults.feedback_log_enabled),
@@ -429,6 +459,13 @@ mod tests {
                 "enableHarper": true,
                 "enableVale": true,
                 "groundWithLinters": false,
+                "protectedSpans": {
+                    "quotes": true,
+                    "numbers": true,
+                    "urlsAndEmails": true,
+                    "code": true,
+                    "properNouns": true
+                },
                 "feedbackLogEnabled": false
             })
         );
@@ -634,6 +671,17 @@ mod tests {
         assert_eq!(high.chunk_concurrency, 4);
         let valid: Settings = serde_json::from_str(r#"{"chunkConcurrency":3}"#).unwrap();
         assert_eq!(valid.chunk_concurrency, 3);
+    }
+
+    #[test]
+    fn protected_spans_partial_object_defaults_missing_fields_to_true() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"protectedSpans":{"quotes":false}}"#).unwrap();
+        assert!(!settings.protected_spans.quotes);
+        assert!(settings.protected_spans.numbers);
+        assert!(settings.protected_spans.urls_and_emails);
+        assert!(settings.protected_spans.code);
+        assert!(settings.protected_spans.proper_nouns);
     }
 
     #[test]

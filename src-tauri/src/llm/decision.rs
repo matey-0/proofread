@@ -1114,6 +1114,24 @@ pub fn select_disagreements(
     diagnostics: &[Diagnostic],
     dictionary_terms: &[String],
 ) -> Vec<DisagreementCandidate> {
+    select_disagreements_with_protected(
+        original,
+        diff_result,
+        diagnostics,
+        dictionary_terms,
+        crate::settings::ProtectedSpansConfig::default(),
+    )
+}
+
+/// Same as [`select_disagreements`], using the caller's per-category
+/// protected-span toggles.
+pub fn select_disagreements_with_protected(
+    original: &str,
+    diff_result: &DiffResult,
+    diagnostics: &[Diagnostic],
+    dictionary_terms: &[String],
+    protected_spans: crate::settings::ProtectedSpansConfig,
+) -> Vec<DisagreementCandidate> {
     let dictionary_set: HashSet<String> = dictionary_terms
         .iter()
         .filter_map(|term| dictionary::normalize_term(term).map(|clean| clean.to_lowercase()))
@@ -1202,7 +1220,12 @@ pub fn select_disagreements(
         match overlapping.as_slice() {
             // Trigger 1: linter flagged a substantive error that the model left unchanged.
             [] => {
-                if diff::span_is_protected(original, diagnostic.start, diagnostic.end) {
+                if diff::span_is_protected_with_config(
+                    original,
+                    diagnostic.start,
+                    diagnostic.end,
+                    protected_spans,
+                ) {
                     continue;
                 }
                 let sentence_range =
@@ -1584,12 +1607,53 @@ pub async fn adjudicate_disagreements_with_history<F>(
     voice_history: &[FeedbackEntry],
     timeout: Duration,
     cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<DecisionCheckOutcome, DecisionCheckFailure>
+where
+    F: FnMut(u32, u32) + Send,
+{
+    adjudicate_disagreements_with_options(
+        provider,
+        model,
+        original,
+        diff_result,
+        diagnostics,
+        dictionary_terms,
+        voice_history,
+        crate::settings::ProtectedSpansConfig::default(),
+        timeout,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+/// Same as [`adjudicate_disagreements_with_history`], additionally respecting
+/// per-category protected-span toggles.
+#[allow(clippy::too_many_arguments)]
+pub async fn adjudicate_disagreements_with_options<F>(
+    provider: &Provider,
+    model: &str,
+    original: &str,
+    diff_result: &DiffResult,
+    diagnostics: &[Diagnostic],
+    dictionary_terms: &[String],
+    voice_history: &[FeedbackEntry],
+    protected_spans: crate::settings::ProtectedSpansConfig,
+    timeout: Duration,
+    cancel: &CancellationToken,
     mut on_progress: F,
 ) -> Result<DecisionCheckOutcome, DecisionCheckFailure>
 where
     F: FnMut(u32, u32) + Send,
 {
-    let candidates = select_disagreements(original, diff_result, diagnostics, dictionary_terms);
+    let candidates = select_disagreements_with_protected(
+        original,
+        diff_result,
+        diagnostics,
+        dictionary_terms,
+        protected_spans,
+    );
     if candidates.is_empty() {
         return Ok(DecisionCheckOutcome {
             checked: 0,

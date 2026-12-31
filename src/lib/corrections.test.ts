@@ -6,8 +6,10 @@ import {
   buildSentenceCards,
   dictionaryCandidateFor,
   initialCorrectionStates,
+  isFlaggedCard,
   mergeDecisionStates,
   resolveOutput,
+  updateCorrectionReplacement,
 } from "./corrections.ts";
 import type { Correction, CorrectionState, SentenceGroup } from "./types.ts";
 
@@ -283,4 +285,46 @@ test("applyAlternativeReplacement swaps competing edits reversibly and keeps mis
   const appliedMissed = applyAlternativeReplacement([missed], "adj-1");
   assert.equal(appliedMissed.applied, true);
   assert.equal(appliedMissed.corrections[0].replacement, "meet");
+});
+
+test("isFlaggedCard identifies protected, guard, optional, alternative and warning cards", () => {
+  const source = "One two three four five six.";
+  const corrections = [
+    correction("plain", 0, 3, "One", "1"),
+    correction("prot", 4, 7, "two", "2", false, { protected: true, protectedReason: "Inside code" }),
+    correction("guard", 8, 13, "three", "3", false, { guardRejected: true }),
+    correction("opt", 14, 18, "four", "4", true),
+    correction("alt", 19, 23, "five", "5", false, {
+      alternative: { replacement: "V", source: "Harper", reason: null },
+    }),
+    correction("warn", 24, 27, "six", "6", false, { warnings: ["Check meaning."] }),
+  ];
+  const cards = buildSentenceCards(source, corrections, [], initialCorrectionStates(corrections));
+  assert.equal(isFlaggedCard(cards[0]), false);
+  assert.equal(isFlaggedCard(cards[1]), true);
+  assert.equal(isFlaggedCard(cards[2]), true);
+  assert.equal(isFlaggedCard(cards[3]), true);
+  assert.equal(isFlaggedCard(cards[4]), true);
+  assert.equal(isFlaggedCard(cards[5]), true);
+});
+
+test("updateCorrectionReplacement updates suggestion while keeping reject-all byte-exact", () => {
+  const original = "She moved later with the room.";
+  const hunks = [correction("h1", 10, 20, "later with", "later in")];
+  const updated = updateCorrectionReplacement(hunks, "h1", "later into");
+  assert.equal(updated.changed, true);
+  assert.equal(updated.corrections[0].origStart, 10);
+  assert.equal(updated.corrections[0].origEnd, 20);
+  assert.equal(
+    resolveOutput(original, updated.corrections, { h1: "accepted" }),
+    "She moved later into the room.",
+  );
+  assert.equal(
+    resolveOutput(original, updated.corrections, { h1: "rejected" }),
+    original,
+  );
+
+  // No-op edit leaves array reference untouched.
+  const same = updateCorrectionReplacement(updated.corrections, "h1", "later into");
+  assert.equal(same.changed, false);
 });

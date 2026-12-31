@@ -14,6 +14,8 @@ import type {
   RepetitionResult,
   Settings,
   StyleAnalysis,
+  ValeStatus,
+  ValeSyncResult,
 } from "./types";
 
 export function loadConfig(): Promise<AppConfig> {
@@ -56,6 +58,26 @@ export function testLanguageTool(
     baseUrl,
     timeoutSec,
   });
+}
+
+export function getValeStatus(valePath?: string | null): Promise<ValeStatus> {
+  return invoke<ValeStatus>("get_vale_status", {
+    valePath: valePath ?? null,
+  });
+}
+
+export function runValeSync(valePath?: string | null): Promise<ValeSyncResult> {
+  return invoke<ValeSyncResult>("run_vale_sync", {
+    valePath: valePath ?? null,
+  });
+}
+
+export function readDroppedTextFile(path: string): Promise<string> {
+  return invoke<string>("read_dropped_text_file", { path });
+}
+
+export function takeInitialFileText(): Promise<string | null> {
+  return invoke<string | null>("take_initial_file_text");
 }
 
 export function startProofread(

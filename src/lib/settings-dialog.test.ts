@@ -293,3 +293,41 @@ test("Chunk concurrency selector offers 1 to 4 parallel chunks", () => {
   });
   assert.deepEqual(optionValues, ["1", "2", "3", "4"]);
 });
+
+test("Protected spans section exposes all five per-category toggles", () => {
+  for (const field of [
+    "protectedSpans.quotes",
+    "protectedSpans.numbers",
+    "protectedSpans.urlsAndEmails",
+    "protectedSpans.code",
+    "protectedSpans.properNouns",
+  ]) {
+    assert.ok(
+      source.includes(field),
+      `expected ${field} toggle in SettingsDialog`,
+    );
+  }
+});
+
+test("Vale styles section exposes a Run vale sync button wired to triggerValeSync", () => {
+  const ast = parse(source, { modern: true });
+  const elements: AstNode[] = [];
+  walk(ast, (node) => {
+    if (node.type === "RegularElement") {
+      elements.push(node);
+    }
+  });
+
+  const syncBtn = elements.find(
+    (el) =>
+      el.name === "button" &&
+      attributesOf(el).some(
+        (attr) =>
+          attr.type === "Attribute" &&
+          attr.name === "id" &&
+          staticText(attr.value) === "vale-sync-button",
+      ),
+  );
+  assert.ok(syncBtn, "expected a #vale-sync-button in SettingsDialog");
+  assert.match(source, /runValeSync\(/, "Vale sync must invoke run_vale_sync");
+});

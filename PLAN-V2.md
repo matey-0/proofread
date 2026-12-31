@@ -111,7 +111,7 @@ Targeted speedups that preserve full-chunk prose quality:
 
 ---
 
-## Stage 13: Review & workflow polish nice-to-haves
+## Stage 13: Review & workflow polish nice-to-haves (complete)
 
 Quality-of-life improvements focused on the primary **paste → proofread → review → copy/export** workflow (keeping the left pane as a simple input box rather than a full text editor, and preserving the flat "Editor's Desk" design in `DESIGN.md`):
 

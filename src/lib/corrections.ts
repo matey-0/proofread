@@ -391,3 +391,41 @@ export function formatSummary(count: number, addedWords: number, removedWords: n
   const noun = count === 1 ? "correction" : "corrections";
   return `${count} ${noun} (+${addedWords}/−${removedWords})`;
 }
+
+/**
+ * True when a sentence card carries any triage flag (Protected, Guard,
+ * Optional, Alternative, or verification warning) so risky edits on long
+ * essays can be reviewed first in seconds.
+ */
+export function isFlaggedCard(card: SentenceCardData): boolean {
+  return (
+    card.protected ||
+    card.guardRejected ||
+    card.optional ||
+    card.hasAlternative ||
+    card.warnings.length > 0
+  );
+}
+
+/**
+ * Replace a single correction's suggested replacement inline while keeping
+ * its immutable original UTF-16 offsets untouched so Reject-all stays exact.
+ */
+export function updateCorrectionReplacement(
+  corrections: Correction[],
+  id: string,
+  replacement: string,
+): { corrections: Correction[]; changed: boolean } {
+  let changed = false;
+  const next = corrections.map((correction) => {
+    if (correction.id !== id || correction.replacement === replacement) {
+      return correction;
+    }
+    changed = true;
+    return {
+      ...correction,
+      replacement,
+    };
+  });
+  return { corrections: changed ? next : corrections, changed };
+}

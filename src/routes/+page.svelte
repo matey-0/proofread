@@ -8,10 +8,10 @@
   import RightHeader from "../components/RightHeader.svelte";
   import SettingsDialog from "../components/SettingsDialog.svelte";
   import { app } from "$lib/stores/app.svelte";
+  import { loadDeskLayout, saveDeskLayout } from "$lib/layout";
   import {
     MAX_SPLIT,
     MIN_SPLIT,
-    clampSplit,
     snapSplit,
   } from "$lib/split";
   import type { LlmEvent } from "$lib/types";
@@ -19,7 +19,20 @@
   let unlisten: UnlistenFn | undefined;
   let disposed = false;
 
-  let split = $state(50);
+  const initialLayout = loadDeskLayout();
+  let split = $state(initialLayout.split);
+  let analysisHeightPct = $state(initialLayout.analysisHeightPct);
+  let analysisCollapsed = $state(initialLayout.analysisCollapsed);
+
+  function persistLayout(): void {
+    saveDeskLayout({ split, analysisHeightPct, analysisCollapsed });
+  }
+
+  function updateSplit(next: number): void {
+    split = next;
+    persistLayout();
+  }
+
   const workspaceStyle = $derived(
     `grid-template-columns: minmax(0, ${split}fr) 5px minmax(0, ${100 - split}fr)`,
   );
@@ -28,16 +41,16 @@
     const step = event.shiftKey ? 10 : 2;
     if (event.key === "ArrowLeft") {
       event.preventDefault();
-      split = snapSplit(split - step);
+      updateSplit(snapSplit(split - step));
     } else if (event.key === "ArrowRight") {
       event.preventDefault();
-      split = snapSplit(split + step);
+      updateSplit(snapSplit(split + step));
     } else if (event.key === "Home") {
       event.preventDefault();
-      split = MIN_SPLIT;
+      updateSplit(MIN_SPLIT);
     } else if (event.key === "End") {
       event.preventDefault();
-      split = MAX_SPLIT;
+      updateSplit(MAX_SPLIT);
     }
   }
 
@@ -58,6 +71,7 @@
       divider.removeEventListener("pointermove", move);
       divider.removeEventListener("pointerup", stop);
       divider.removeEventListener("pointercancel", stop);
+      persistLayout();
     };
     divider.addEventListener("pointermove", move);
     divider.addEventListener("pointerup", stop);
@@ -197,7 +211,18 @@
       <div class="output-view">
         <OutputPane />
       </div>
-      <AnalysisPanel />
+      <AnalysisPanel
+        heightPct={analysisHeightPct}
+        collapsed={analysisCollapsed}
+        onHeightChange={(pct) => {
+          analysisHeightPct = pct;
+          persistLayout();
+        }}
+        onCollapsedChange={(next) => {
+          analysisCollapsed = next;
+          persistLayout();
+        }}
+      />
     </div>
   </section>
 </main>

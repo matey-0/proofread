@@ -19,6 +19,7 @@ use crate::lint::{
     Category, Diagnostic, DiagnosticSource, Severity as DiagnosticSeverity,
 };
 use crate::offsets::{byte_to_utf16, utf16_to_byte};
+use crate::settings::ProtectedSpansConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
@@ -760,13 +761,30 @@ fn category_for_hunk(orig: &str, replacement: &str, overlap: &[&Diagnostic]) -> 
     Category::Style
 }
 
-/// Compute corrections between `original` and `corrected`.
+/// Compute corrections between `original` and `corrected` using the default
+/// protected-span guards (all categories enabled).
 ///
 /// Offsets are UTF-16 code unit offsets in `original`.
 pub fn diff_corrections(
     original: &str,
     corrected: &str,
     diagnostics: &[Diagnostic],
+) -> DiffResult {
+    diff_corrections_with_protected(
+        original,
+        corrected,
+        diagnostics,
+        ProtectedSpansConfig::default(),
+    )
+}
+
+/// Compute corrections between `original` and `corrected`, applying only the
+/// protected-span categories enabled in `protected_spans`.
+pub fn diff_corrections_with_protected(
+    original: &str,
+    corrected: &str,
+    diagnostics: &[Diagnostic],
+    protected_spans: ProtectedSpansConfig,
 ) -> DiffResult {
     let old_tokens = tokenize(original);
     let new_tokens = tokenize(corrected);
@@ -834,7 +852,7 @@ pub fn diff_corrections(
         });
     }
 
-    apply_protected_span_guards(original, &mut corrections);
+    apply_protected_span_guards_with_config(original, &mut corrections, protected_spans);
     apply_sanity_guards(original, &mut corrections);
     apply_substantive_deletion_warnings(original, &mut corrections);
 
@@ -1579,46 +1597,63 @@ fn find_proper_noun_and_diacritic_spans(
     spans
 }
 
-fn find_protected_spans(original: &str) -> Vec<ProtectedSpan> {
+fn find_protected_spans_with_config(
+    original: &str,
+    config: ProtectedSpansConfig,
+) -> Vec<ProtectedSpan> {
+    if !config.code
+        && !config.urls_and_emails
+        && !config.quotes
+        && !config.numbers
+        && !config.proper_nouns
+    {
+        return Vec::new();
+    }
     let code_spans = find_code_spans(original);
-    let url_spans = find_url_and_email_spans(original, &code_spans);
-    let quote_spans = find_direct_quote_spans(original, &code_spans);
-    let number_spans = find_number_date_unit_spans(original, &code_spans);
-    let proper_spans = find_proper_noun_and_diacritic_spans(original, &code_spans);
 
     let mut out = Vec::new();
-    for range in code_spans {
-        out.push(ProtectedSpan {
-            start: range.start,
-            end: range.end,
-            kind: ProtectedKind::Code,
-            quote_close_end: None,
-        });
+    if config.code {
+        for range in &code_spans {
+            out.push(ProtectedSpan {
+                start: range.start,
+                end: range.end,
+                kind: ProtectedKind::Code,
+                quote_close_end: None,
+            });
+        }
     }
-    for range in url_spans {
-        out.push(ProtectedSpan {
-            start: range.start,
-            end: range.end,
-            kind: ProtectedKind::UrlOrEmail,
-            quote_close_end: None,
-        });
+    if config.urls_and_emails {
+        for range in find_url_and_email_spans(original, &code_spans) {
+            out.push(ProtectedSpan {
+                start: range.start,
+                end: range.end,
+                kind: ProtectedKind::UrlOrEmail,
+                quote_close_end: None,
+            });
+        }
     }
-    out.extend(quote_spans);
-    for range in number_spans {
-        out.push(ProtectedSpan {
-            start: range.start,
-            end: range.end,
-            kind: ProtectedKind::NumberDateUnit,
-            quote_close_end: None,
-        });
+    if config.quotes {
+        out.extend(find_direct_quote_spans(original, &code_spans));
     }
-    for range in proper_spans {
-        out.push(ProtectedSpan {
-            start: range.start,
-            end: range.end,
-            kind: ProtectedKind::ProperNounOrDiacritic,
-            quote_close_end: None,
-        });
+    if config.numbers {
+        for range in find_number_date_unit_spans(original, &code_spans) {
+            out.push(ProtectedSpan {
+                start: range.start,
+                end: range.end,
+                kind: ProtectedKind::NumberDateUnit,
+                quote_close_end: None,
+            });
+        }
+    }
+    if config.proper_nouns {
+        for range in find_proper_noun_and_diacritic_spans(original, &code_spans) {
+            out.push(ProtectedSpan {
+                start: range.start,
+                end: range.end,
+                kind: ProtectedKind::ProperNounOrDiacritic,
+                quote_close_end: None,
+            });
+        }
     }
     out
 }
@@ -1673,7 +1708,22 @@ fn is_possessive_only_on_proper_noun(correction: &Correction) -> bool {
 /// proper noun/diacritic). Used by Stage 8 disagreement adjudication so
 /// missed-error suggestions never propose editing protected text.
 pub fn span_is_protected(original: &str, orig_start: usize, orig_end: usize) -> bool {
-    let spans = find_protected_spans(original);
+    span_is_protected_with_config(
+        original,
+        orig_start,
+        orig_end,
+        ProtectedSpansConfig::default(),
+    )
+}
+
+/// Same as [`span_is_protected`], respecting per-category toggles in `config`.
+pub fn span_is_protected_with_config(
+    original: &str,
+    orig_start: usize,
+    orig_end: usize,
+    config: ProtectedSpansConfig,
+) -> bool {
+    let spans = find_protected_spans_with_config(original, config);
     if spans.is_empty() {
         return false;
     }
@@ -1684,14 +1734,22 @@ pub fn span_is_protected(original: &str, orig_start: usize, orig_end: usize) -> 
         .any(|span| overlaps_protected_interior(start, end, span.start, span.end))
 }
 
-/// Stage 5 protected-span guard: mark corrections that alter protected spans
-/// (code, URLs/emails, direct quotations, numbers/dates/units, or proper
-/// nouns/diacritics) so they start rejected and tagged "protected".
+/// Stage 5 protected-span guard with all categories enabled.
 pub fn apply_protected_span_guards(original: &str, corrections: &mut [Correction]) {
+    apply_protected_span_guards_with_config(original, corrections, ProtectedSpansConfig::default());
+}
+
+/// Stage 5 protected-span guard: mark corrections that alter protected spans
+/// enabled in `config` so they start rejected and tagged "protected".
+pub fn apply_protected_span_guards_with_config(
+    original: &str,
+    corrections: &mut [Correction],
+    config: ProtectedSpansConfig,
+) {
     if corrections.is_empty() {
         return;
     }
-    let spans = find_protected_spans(original);
+    let spans = find_protected_spans_with_config(original, config);
     if spans.is_empty() {
         return;
     }
@@ -3536,5 +3594,52 @@ mod tests {
             "{:?}",
             dup.corrections
         );
+    }
+
+    #[test]
+    fn protected_span_config_disables_individual_categories_cleanly() {
+        let orig = "He said, “We will meet at 10 kg near https://example.com with `foo_bar` in Paris.”";
+        let corr = "He said, “We shall meet at 12 kg near https://example.org with `foo_baz` in Lyons.”";
+
+        // Default: every edit is protected.
+        let all_on = diff_corrections(orig, corr, &[]);
+        assert!(all_on.corrections.iter().all(|c| c.protected));
+
+        // Disabling only `quotes` lets dialogue prose ("will" -> "shall")
+        // pass unflagged while numbers, URLs, code and proper nouns stay protected.
+        let no_quotes = ProtectedSpansConfig {
+            quotes: false,
+            ..ProtectedSpansConfig::default()
+        };
+        let dialogue_open = diff_corrections_with_protected(orig, corr, &[], no_quotes);
+        let will = dialogue_open
+            .corrections
+            .iter()
+            .find(|c| c.orig == "will")
+            .expect("expected will -> shall hunk");
+        assert!(!will.protected, "quote interior should not be protected when quotes=false");
+
+        for orig_word in ["10", "com", "foo_bar", "Paris"] {
+            let matching = dialogue_open
+                .corrections
+                .iter()
+                .find(|c| c.orig.contains(orig_word))
+                .unwrap_or_else(|| panic!("expected hunk containing {orig_word}"));
+            assert!(
+                matching.protected,
+                "expected {orig_word} to stay protected: {matching:?}"
+            );
+        }
+
+        // Disabling all categories leaves every edit unprotected.
+        let all_off = ProtectedSpansConfig {
+            quotes: false,
+            numbers: false,
+            urls_and_emails: false,
+            code: false,
+            proper_nouns: false,
+        };
+        let open = diff_corrections_with_protected(orig, corr, &[], all_off);
+        assert!(open.corrections.iter().all(|c| !c.protected));
     }
 }

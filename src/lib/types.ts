@@ -155,6 +155,13 @@ export type Occurrence = { start: number, end: number, };
  */
 export type ProofreadDepth = "fast" | "thorough";
 
+/**
+ * Per-category toggles for Stage 5 protected-span guards. All five start
+ * enabled so direct quotations, numbers/dates/units, URLs/emails, code and
+ * proper nouns/diacritics are never silently edited by default.
+ */
+export type ProtectedSpansConfig = { quotes: boolean, numbers: boolean, urlsAndEmails: boolean, code: boolean, properNouns: boolean, };
+
 export type Provider = { id: string, baseUrl: string, bearerToken: string | null, };
 
 /**
@@ -196,7 +203,7 @@ export type Settings = { providers: Array<Provider>, provider: string, model: st
 /**
  * Number of chunks to proofread in parallel (`1..=4`, default `1`).
  */
-chunkConcurrency: number, context: string, enableHarper: boolean, enableVale: boolean, groundWithLinters: boolean, 
+chunkConcurrency: number, context: string, enableHarper: boolean, enableVale: boolean, groundWithLinters: boolean, protectedSpans: ProtectedSpansConfig, 
 /**
  * Optional local accept/reject/undo feedback log (`~/.config/proofread/feedback.jsonl`).
  * Off by default; stores edited sentence pairs and metadata locally (never full documents).
@@ -212,5 +219,20 @@ export type StyleAnalysis = { tone: ToneAnalysis, voiceNote: string, };
 export type Theme = "system" | "light" | "dark";
 
 export type ToneAnalysis = { label: string, description: string, };
+
+/**
+ * Summary of the local Vale installation and styles under `~/.config/proofread/vale/`.
+ */
+export type ValeStatus = { binaryPath: string | null, configPath: string, stylesDir: string, activeStyles: Array<string>, };
+
+/**
+ * Streaming progress event emitted during `run_vale_sync`.
+ */
+export type ValeSyncEvent = { stream: string, line: string, };
+
+/**
+ * Result returned when `vale sync` completes.
+ */
+export type ValeSyncResult = { ok: boolean, message: string, output: string, status: ValeStatus, };
 
 export type VoiceStats = { activePercent: number, passivePercent: number, activeSentences: number, passiveSentences: number, passiveConstructions: number, };

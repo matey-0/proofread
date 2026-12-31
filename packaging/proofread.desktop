@@ -2,7 +2,10 @@
 Type=Application
 Name=Proofread
 Comment=Local-first desktop proofreader
-Exec=proofread
+Exec=proofread %f
 Icon=proofread
 Terminal=false
-Categories=Office;TextTools;Utility;
+Categories=Utility;TextTools;
+MimeType=text/plain;text/markdown;
+Keywords=grammar;spelling;copyedit;writing;uk;
+StartupWMClass=proofread

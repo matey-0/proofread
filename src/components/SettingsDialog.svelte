@@ -1,9 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import {
     deleteFeedbackLog,
     getFeedbackLogStatus,
+    getValeStatus,
     listModels,
+    runValeSync,
     testDecisionModel,
     testLanguageTool,
   } from "$lib/api";
@@ -19,9 +22,12 @@
     FeedbackLogStatus,
     LanguageToolConfig,
     LanguageToolTestResult,
+    ProtectedSpansConfig,
     Provider,
     Settings,
     Theme,
+    ValeStatus,
+    ValeSyncEvent,
   } from "$lib/types";
 
   interface DraftProvider extends Provider {
@@ -80,6 +86,28 @@
   let ltTestRunning = $state(false);
   let ltTestResult = $state<LanguageToolTestResult | null>(null);
   let ltTestRequestId = 0;
+  let protectedSpans = $state<ProtectedSpansConfig>(
+    initial?.protectedSpans
+      ? {
+          quotes: initial.protectedSpans.quotes,
+          numbers: initial.protectedSpans.numbers,
+          urlsAndEmails: initial.protectedSpans.urlsAndEmails,
+          code: initial.protectedSpans.code,
+          properNouns: initial.protectedSpans.properNouns,
+        }
+      : {
+          quotes: true,
+          numbers: true,
+          urlsAndEmails: true,
+          code: true,
+          properNouns: true,
+        },
+  );
+  let valeStatus = $state<ValeStatus | null>(null);
+  let valeSyncRunning = $state(false);
+  let valeSyncLines = $state<string[]>([]);
+  let valeSyncMessage = $state<string | null>(null);
+  let valeSyncOk = $state<boolean | null>(null);
   let theme = $state<Theme>(initial?.theme ?? "system");
   let chunkConcurrency = $state<number>(
     Math.min(4, Math.max(1, initial?.chunkConcurrency ?? 1)),
@@ -196,6 +224,50 @@
     }
   }
 
+  async function refreshValeStatus(): Promise<void> {
+    try {
+      valeStatus = await getValeStatus(valePath);
+    } catch {
+      valeStatus = null;
+    }
+  }
+
+  async function triggerValeSync(): Promise<void> {
+    if (valeSyncRunning) {
+      return;
+    }
+    valeSyncRunning = true;
+    valeSyncLines = [];
+    valeSyncMessage = null;
+    valeSyncOk = null;
+    let unlistenSync: UnlistenFn | undefined;
+    try {
+      unlistenSync = await listen<ValeSyncEvent>("vale:sync", (event) => {
+        valeSyncLines = [...valeSyncLines, event.payload.line];
+      });
+    } catch {
+      // Event listener unavailable outside Tauri webview.
+    }
+    try {
+      const result = await runValeSync(valePath);
+      valeStatus = result.status;
+      valeSyncOk = result.ok;
+      valeSyncMessage = result.message;
+      if (valeSyncLines.length === 0 && result.output.trim().length > 0) {
+        valeSyncLines = result.output.split("\n");
+      }
+      if (result.ok) {
+        app.requestLint();
+      }
+    } catch (error) {
+      valeSyncOk = false;
+      valeSyncMessage = `Couldn't run vale sync: ${messageOf(error)}`;
+    } finally {
+      unlistenSync?.();
+      valeSyncRunning = false;
+    }
+  }
+
   async function clearFeedbackLog(): Promise<void> {
     if (deletingFeedback) {
       return;
@@ -230,6 +302,7 @@
       void loadModels(provider);
     }
     void refreshFeedbackStatus();
+    void refreshValeStatus();
     return () => {
       invalidateTest();
       previouslyFocused?.focus();
@@ -536,6 +609,13 @@
       enableHarper: initial?.enableHarper ?? true,
       enableVale: initial?.enableVale ?? true,
       groundWithLinters: initial?.groundWithLinters ?? false,
+      protectedSpans: {
+        quotes: protectedSpans.quotes,
+        numbers: protectedSpans.numbers,
+        urlsAndEmails: protectedSpans.urlsAndEmails,
+        code: protectedSpans.code,
+        properNouns: protectedSpans.properNouns,
+      },
       feedbackLogEnabled,
     };
 
@@ -1072,6 +1152,115 @@
       </section>
 
       <section class="section">
+        <h3>Protected spans</h3>
+        <p class="section-note">
+          Edits touching enabled spans start rejected with a Protected tag. Turn off direct quotations when copy-editing fiction dialogue.
+        </p>
+        <div class="protected-grid">
+          <label class="toggle-row">
+            <input
+              type="checkbox"
+              checked={protectedSpans.quotes}
+              onchange={(event) =>
+                (protectedSpans.quotes = (
+                  event.currentTarget as HTMLInputElement
+                ).checked)}
+            />
+            <span>Direct quotations</span>
+          </label>
+          <label class="toggle-row">
+            <input
+              type="checkbox"
+              checked={protectedSpans.numbers}
+              onchange={(event) =>
+                (protectedSpans.numbers = (
+                  event.currentTarget as HTMLInputElement
+                ).checked)}
+            />
+            <span>Numbers, dates and units</span>
+          </label>
+          <label class="toggle-row">
+            <input
+              type="checkbox"
+              checked={protectedSpans.urlsAndEmails}
+              onchange={(event) =>
+                (protectedSpans.urlsAndEmails = (
+                  event.currentTarget as HTMLInputElement
+                ).checked)}
+            />
+            <span>URLs and email addresses</span>
+          </label>
+          <label class="toggle-row">
+            <input
+              type="checkbox"
+              checked={protectedSpans.code}
+              onchange={(event) =>
+                (protectedSpans.code = (
+                  event.currentTarget as HTMLInputElement
+                ).checked)}
+            />
+            <span>Code blocks and inline code</span>
+          </label>
+          <label class="toggle-row">
+            <input
+              type="checkbox"
+              checked={protectedSpans.properNouns}
+              onchange={(event) =>
+                (protectedSpans.properNouns = (
+                  event.currentTarget as HTMLInputElement
+                ).checked)}
+            />
+            <span>Proper nouns and diacritics</span>
+          </label>
+        </div>
+      </section>
+
+      <section class="section">
+        <h3>Vale styles</h3>
+        <p class="section-note">
+          Loaded from ~/.config/proofread/vale/styles/. Run <code>vale sync</code> after adding packages to default-uk.ini.
+        </p>
+        <div class="vale-row">
+          {#if valeStatus === null}
+            <span class="feedback-count">Checking Vale styles…</span>
+          {:else if valeStatus.activeStyles.length === 0}
+            <span class="feedback-count">No styles found in ~/.config/proofread/vale/styles/.</span>
+          {:else}
+            <div class="dict-chips" role="list" aria-label="Active Vale styles">
+              {#each valeStatus.activeStyles as styleName (styleName)}
+                <span class="style-chip" role="listitem">{styleName}</span>
+              {/each}
+            </div>
+          {/if}
+          <button
+            type="button"
+            class="ghost"
+            id="vale-sync-button"
+            disabled={valeSyncRunning || !valeStatus?.binaryPath}
+            onclick={() => void triggerValeSync()}
+          >
+            {valeSyncRunning ? "Syncing…" : "Run vale sync"}
+          </button>
+        </div>
+        {#if valeStatus && !valeStatus.binaryPath}
+          <p class="field-note">
+            Vale isn't installed on this machine, so only Harper is checking your text.
+          </p>
+        {/if}
+        {#if valeSyncMessage}
+          <p
+            class="field-note {valeSyncOk === false ? 'error-note' : ''}"
+            role="status"
+          >
+            {valeSyncMessage}
+          </p>
+        {/if}
+        {#if valeSyncLines.length > 0}
+          <pre class="sync-log" aria-live="polite">{valeSyncLines.join("\n")}</pre>
+        {/if}
+      </section>
+
+      <section class="section">
         <h3>Personal dictionary</h3>
         <p class="section-note">
           Stored one term per line in ~/.config/proofread/dictionary.txt and merged into Harper immediately.
@@ -1343,6 +1532,48 @@
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 10px;
+  }
+
+  .protected-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 8px 16px;
+  }
+
+  .vale-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .style-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 24px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg-raised);
+    color: var(--text);
+    font-size: 12px;
+  }
+
+  .sync-log {
+    margin: 0;
+    padding: 8px 10px;
+    max-height: 120px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-input);
+    color: var(--text-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .feedback-count {

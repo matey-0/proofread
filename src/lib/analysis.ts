@@ -249,3 +249,15 @@ export function splitHighlights(
   }
   return parts;
 }
+
+/** Wrap a highlight match index cleanly within `[0, total - 1]`. */
+export function stepHighlightIndex(
+  current: number,
+  delta: number,
+  total: number,
+): number {
+  if (total <= 0) {
+    return 0;
+  }
+  return (((current + delta) % total) + total) % total;
+}

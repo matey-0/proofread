@@ -1,6 +1,11 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+  import {
+    defaultKeymap,
+    history,
+    historyKeymap,
+    isolateHistory,
+  } from "@codemirror/commands";
   import {
     setDiagnostics,
     type Diagnostic as CodeMirrorDiagnostic,
@@ -13,7 +18,9 @@
     placeholder,
     type ViewUpdate,
   } from "@codemirror/view";
+  import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { lint } from "$lib/api";
+  import { validateDroppedFile } from "$lib/file-drop";
   import { app } from "$lib/stores/app.svelte";
   import type { Diagnostic } from "$lib/types";
 
@@ -22,6 +29,7 @@
   let host: HTMLDivElement;
   let view: EditorView | null = null;
   let mounted = $state(false);
+  let dragOver = $state(false);
   let lintTimer: ReturnType<typeof setTimeout> | undefined;
   let requestSequence = 0;
   let activeRequest = 0;
@@ -305,7 +313,8 @@
   let handledFocusNonce = app.focusInputNonce;
 
   $effect(() => {
-    // Mirror external changes (paste button, Ctrl+Shift+V, Clear) into the editor.
+    // Mirror external changes (paste button, Ctrl+Shift+V, Clear, Apply to input,
+    // file drop) into the editor as one isolated undoable transaction.
     const text = app.inputText;
     if (!mounted || !view) {
       return;
@@ -315,6 +324,7 @@
     }
     view.dispatch({
       changes: { from: 0, to: view.state.doc.length, insert: text },
+      annotations: isolateHistory.of("full"),
     });
   });
 
@@ -348,11 +358,47 @@
     runLintNow();
   });
 
+  function onDomDragOver(event: DragEvent): void {
+    if (event.dataTransfer?.types.includes("Files")) {
+      event.preventDefault();
+      dragOver = true;
+    }
+  }
+
+  function onDomDragLeave(event: DragEvent): void {
+    const related = event.relatedTarget as Node | null;
+    if (!related || !(event.currentTarget as HTMLElement).contains(related)) {
+      dragOver = false;
+    }
+  }
+
+  async function onDomDrop(event: DragEvent): Promise<void> {
+    const files = event.dataTransfer?.files;
+    if (!files || files.length === 0) {
+      dragOver = false;
+      return;
+    }
+    event.preventDefault();
+    dragOver = false;
+    const file = files[0];
+    const invalid = validateDroppedFile(file.name, file.size);
+    if (invalid) {
+      app.error = invalid;
+      return;
+    }
+    try {
+      const text = await file.text();
+      app.pasteDroppedText(text);
+    } catch {
+      app.error = "Couldn't read that file.";
+    }
+  }
+
   onMount(() => {
     const editor = new EditorView({
       parent: host,
       state: EditorState.create({
-        doc: "",
+        doc: app.inputText,
         extensions: [
           history(),
           drawSelection(),
@@ -367,8 +413,41 @@
     view = editor;
     mounted = true;
 
+    let unlistenDrop: (() => void) | undefined;
+    let destroyed = false;
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          const payload = event.payload;
+          if (payload.type === "enter" || payload.type === "over") {
+            dragOver = true;
+          } else if (payload.type === "leave") {
+            dragOver = false;
+          } else if (payload.type === "drop") {
+            dragOver = false;
+            const firstPath = payload.paths[0];
+            if (firstPath) {
+              void app.pasteFromDroppedFile(firstPath);
+            }
+          }
+        })
+        .then((stop) => {
+          if (destroyed) {
+            stop();
+          } else {
+            unlistenDrop = stop;
+          }
+        })
+        .catch(() => {});
+    } catch {
+      // Running outside Tauri webview (e.g. vite dev in a browser): DOM drop handles it.
+    }
+
     return () => {
+      destroyed = true;
       mounted = false;
+      dragOver = false;
+      unlistenDrop?.();
       cancelPending();
       editor.destroy();
       view = null;
@@ -376,15 +455,56 @@
   });
 </script>
 
-<div class="editor" bind:this={host}></div>
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="editor {dragOver ? 'drag-over' : ''}"
+  ondragover={onDomDragOver}
+  ondragleave={onDomDragLeave}
+  ondrop={(event) => void onDomDrop(event)}
+>
+  <div class="editor-host" bind:this={host}></div>
+  {#if dragOver}
+    <div class="drop-overlay" aria-hidden="true">
+      <span class="drop-pill">Drop a .txt or .md file to paste</span>
+    </div>
+  {/if}
+</div>
 
 <style>
   .editor {
+    position: relative;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .editor-host {
     height: 100%;
     min-height: 0;
   }
 
   .editor :global(.cm-editor) {
     height: 100%;
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 10px;
+    z-index: 8;
+    display: grid;
+    place-items: center;
+    border: 1.5px dashed var(--accent);
+    border-radius: 6px;
+    background: var(--selection);
+    pointer-events: none;
+  }
+
+  .drop-pill {
+    padding: 6px 12px;
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    background: var(--bg-raised);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 500;
   }
 </style>

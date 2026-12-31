@@ -14,6 +14,7 @@ use crate::diff::{self, Correction, DiffResult};
 use crate::feedback::{self, FeedbackEntryInput, FeedbackLogStatus};
 use crate::lint::dictionary;
 use crate::lint::languagetool::{self, LanguageToolTestResult};
+use crate::lint::vale::{self, ValeStatus, ValeSyncEvent, ValeSyncResult};
 use crate::lint::{Diagnostic, LintResult};
 use crate::llm::chunk::{self, ChunkCache, ChunkCacheKey};
 use crate::llm::client::{self, CancellationToken};
@@ -558,6 +559,96 @@ pub async fn test_decision_model(
     Ok(decision::probe_endpoint(&provider, &model, timeout, &CancellationToken::new()).await)
 }
 
+/// Maximum size (in bytes) accepted when dropping or opening a `.txt`/`.md`
+/// file to paste into the input box.
+pub const MAX_DROPPED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Optional initial text loaded when Proofread is launched with a `.txt`/`.md`
+/// file path argument (e.g. via the desktop MIME association `Exec=proofread %f`).
+#[derive(Default)]
+pub struct InitialFileText(Mutex<Option<String>>);
+
+impl InitialFileText {
+    pub fn from_option(text: Option<String>) -> Self {
+        Self(Mutex::new(text))
+    }
+
+    pub fn take(&self) -> Option<String> {
+        self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+/// Validate and read a dropped or CLI-supplied `.txt` / `.md` file as plain
+/// UTF-8 text. Never tracks or writes back to the file.
+pub fn read_text_file_for_paste(path: &std::path::Path) -> Result<String, String> {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("txt" | "md")) {
+        return Err("Only .txt and .md files can be pasted here.".to_owned());
+    }
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("Couldn't read that file: {error}"))?;
+    if !metadata.is_file() {
+        return Err("Only regular .txt and .md files can be pasted here.".to_owned());
+    }
+    if metadata.len() > MAX_DROPPED_FILE_BYTES {
+        return Err("File is too large to paste (limit 2 MB).".to_owned());
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("Couldn't read that file: {error}"))?;
+    String::from_utf8(bytes)
+        .map_err(|_| "That file isn't plain UTF-8 text.".to_owned())
+}
+
+/// Read a dropped `.txt` or `.md` file's UTF-8 text for pasting into the input
+/// box (without tracking the path or editing the file in place).
+#[tauri::command]
+pub fn read_dropped_text_file(path: String) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("No file path was provided.".to_owned());
+    }
+    read_text_file_for_paste(std::path::Path::new(trimmed))
+}
+
+/// Return any initial `.txt`/`.md` text supplied on the command line once.
+#[tauri::command]
+pub fn take_initial_file_text(state: State<'_, InitialFileText>) -> Option<String> {
+    state.take()
+}
+
+/// Inspect the local Vale binary, config path, and active styles directory.
+#[tauri::command]
+pub fn get_vale_status(vale_path: Option<String>) -> Result<ValeStatus, String> {
+    let config_dir = settings::config_dir()?;
+    Ok(vale::vale_status(&config_dir, vale_path.as_deref()))
+}
+
+/// Run `vale sync` against `~/.config/proofread/vale/default-uk.ini`, streaming
+/// stdout/stderr lines on the `vale:sync` event channel.
+#[tauri::command]
+pub async fn run_vale_sync(
+    app: AppHandle,
+    vale_path: Option<String>,
+) -> Result<ValeSyncResult, String> {
+    let config_dir = settings::config_dir()?;
+    tokio::task::spawn_blocking(move || {
+        vale::sync_styles(&config_dir, vale_path.as_deref(), move |stream, line| {
+            let _ = app.emit(
+                "vale:sync",
+                ValeSyncEvent {
+                    stream: stream.to_owned(),
+                    line: line.to_owned(),
+                },
+            );
+        })
+    })
+    .await
+    .map_err(|error| format!("`vale sync` task failed: {error}"))
+}
+
 /// Test a local/LAN LanguageTool server (`/v2/check`, `en-GB`) from Settings.
 #[tauri::command]
 pub async fn test_languagetool(
@@ -1097,7 +1188,12 @@ where
             }
             corrected.push(cached);
             let partial_text = chunked.join_completed_partial(&corrected);
-            let partial_diff = diff::diff_corrections(text, &partial_text, diagnostics);
+            let partial_diff = diff::diff_corrections_with_protected(
+                text,
+                &partial_text,
+                diagnostics,
+                settings.protected_spans,
+            );
             emit(LlmEvent::chunk_done(
                 run_id,
                 chunk_number,
@@ -1192,7 +1288,12 @@ where
                     corrected.push(outcome.cleanup.text);
                     if total > 1 {
                         let partial_text = chunked.join_completed_partial(&corrected);
-                        let partial_diff = diff::diff_corrections(text, &partial_text, diagnostics);
+                        let partial_diff = diff::diff_corrections_with_protected(
+                            text,
+                            &partial_text,
+                            diagnostics,
+                            settings.protected_spans,
+                        );
                         emit(LlmEvent::chunk_done(
                             run_id,
                             chunk_number,
@@ -1306,7 +1407,12 @@ where
             slots[index] = Some(cached);
             completed_count += 1;
             let partial_text = chunked.join_completed_sparse(&slots);
-            let partial_diff = diff::diff_corrections(text, &partial_text, diagnostics);
+            let partial_diff = diff::diff_corrections_with_protected(
+                text,
+                &partial_text,
+                diagnostics,
+                settings.protected_spans,
+            );
             emit(LlmEvent::progress(run_id, completed_count, total_u32));
             emit(LlmEvent::chunk_done(
                 run_id,
@@ -1428,7 +1534,12 @@ where
                 slots[result.index] = Some(result.text);
                 completed_count += 1;
                 let partial_text = chunked.join_completed_sparse(&slots);
-                let partial_diff = diff::diff_corrections(text, &partial_text, diagnostics);
+                let partial_diff = diff::diff_corrections_with_protected(
+                    text,
+                    &partial_text,
+                    diagnostics,
+                    settings.protected_spans,
+                );
                 emit(LlmEvent::progress(run_id, completed_count, total_u32));
                 emit(LlmEvent::chunk_done(
                     run_id,
@@ -1600,7 +1711,12 @@ where
     )
     .await?;
 
-    let mut diff_result = diff::diff_corrections(text, &outcome.corrected, &diagnostics);
+    let mut diff_result = diff::diff_corrections_with_protected(
+        text,
+        &outcome.corrected,
+        &diagnostics,
+        settings.protected_spans,
+    );
 
     // Fast depth (default): Pass 1 + Stage 5 deterministic guards (< 1 ms) only.
     // Skips Stage E re-linting, d3:mini checks, and Pass 2.
@@ -1837,7 +1953,12 @@ where
                 if p2_outcome.corrected != pass1_corrected {
                     pass2_changed = true;
                     final_corrected = p2_outcome.corrected;
-                    final_diff = diff::diff_corrections(text, &final_corrected, &diagnostics);
+                    final_diff = diff::diff_corrections_with_protected(
+                        text,
+                        &final_corrected,
+                        &diagnostics,
+                        settings.protected_spans,
+                    );
                     if !cancel.is_cancelled() {
                         emit(LlmEvent::phase(run_id, "Checking draft"));
                         verify_corrected_text(
@@ -1909,7 +2030,12 @@ async fn run_proofread(
         Err(ProofreadFailure::Cancelled) => emit(LlmEvent::cancelled(run_id)),
         Err(ProofreadFailure::CancelledPartial(outcome)) => {
             let (diagnostics, _) = lint_for_proofread(&settings, &text).await;
-            let diff_result = diff::diff_corrections(&text, &outcome.corrected, &diagnostics);
+            let diff_result = diff::diff_corrections_with_protected(
+                &text,
+                &outcome.corrected,
+                &diagnostics,
+                settings.protected_spans,
+            );
             emit(LlmEvent::decision_status_off(run_id));
             emit(LlmEvent::done(
                 run_id,
@@ -1971,11 +2097,12 @@ async fn run_proofread(
                         Vec::new()
                     };
                     let disagreement_count = if settings.decision_model.adjudicate_disagreements {
-                        decision::select_disagreements(
+                        decision::select_disagreements_with_protected(
                             &text,
                             &diff_result,
                             &diagnostics,
                             &dictionary_terms,
+                            settings.protected_spans,
                         )
                         .len() as u32
                     } else {
@@ -2076,7 +2203,7 @@ async fn run_proofread(
                     {
                         let base_checked = meaning_result.checked;
                         let base_updated = meaning_result.updated;
-                        match decision::adjudicate_disagreements_with_history(
+                        match decision::adjudicate_disagreements_with_options(
                             &decision_provider,
                             &decision_model,
                             &text,
@@ -2084,6 +2211,7 @@ async fn run_proofread(
                             &diagnostics,
                             &dictionary_terms,
                             &voice_history,
+                            settings.protected_spans,
                             timeout,
                             &cancel,
                             |completed, total| {
@@ -2290,6 +2418,26 @@ mod tests {
             "Café — corrected.\n"
         );
         assert!(write_export_file("  ".to_owned(), "text".to_owned()).is_err());
+    }
+
+    #[test]
+    fn read_text_file_for_paste_accepts_txt_and_md_and_rejects_other_files() {
+        let dir = crate::test_temp_dir("paste-drop");
+        let md = dir.join("notes.MD");
+        std::fs::write(&md, "Hello, café.\n").unwrap();
+        assert_eq!(read_text_file_for_paste(&md).unwrap(), "Hello, café.\n");
+
+        let txt = dir.join("draft.txt");
+        std::fs::write(&txt, "Plain text.").unwrap();
+        assert_eq!(read_text_file_for_paste(&txt).unwrap(), "Plain text.");
+
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+        assert!(read_text_file_for_paste(&pdf).unwrap_err().contains(".txt and .md"));
+
+        let bin = dir.join("bad.txt");
+        std::fs::write(&bin, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(read_text_file_for_paste(&bin).unwrap_err().contains("UTF-8"));
     }
 
     #[test]

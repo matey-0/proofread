@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { deriveActivity } from "$lib/activity";
-  import { splitHighlights } from "$lib/analysis";
+  import { splitHighlights, stepHighlightIndex } from "$lib/analysis";
   import { CATEGORY_LABELS, splitForDiff } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
   import type { Correction, CorrectionState } from "$lib/types";
@@ -21,6 +22,10 @@
   let elapsed = $state(0);
   let startedAt = 0;
   let activeRunId: number | null = null;
+  let highlightIndex = $state(0);
+  let highlightCount = $state(0);
+  let lastHighlightKey = "";
+  let scrollHighlightNonce = $state(0);
 
   const activity = $derived(deriveActivity(app.output, app.decisionStatus));
 
@@ -64,9 +69,78 @@
   );
   const isDone = $derived(app.output.status === "done");
   const isSelection = $derived(app.output.selectionRange !== null);
+  const canApplyToInput = $derived(
+    isDone && !stale && (isSelection || app.displayedText !== app.inputText),
+  );
   const highlightQueries = $derived(
     app.selectedRepetition?.variants ?? [],
   );
+  const highlightLabel = $derived.by(() => {
+    const sel = app.selectedRepetition;
+    if (!sel) {
+      return "";
+    }
+    if (sel.kind === "consistency") {
+      return sel.variants.length > 0
+        ? `Consistency: ${sel.variants.slice(0, 2).join(" / ")}`
+        : "Consistency";
+    }
+    return `“${sel.text}”`;
+  });
+
+  $effect(() => {
+    const sel = app.selectedRepetition;
+    const key = sel ? `${sel.kind}:${sel.text}:${sel.variants.join("|")}` : "";
+    if (key !== lastHighlightKey) {
+      lastHighlightKey = key;
+      highlightIndex = 0;
+      if (key) {
+        scrollHighlightNonce += 1;
+      }
+    }
+  });
+
+  $effect(() => {
+    const queries = highlightQueries;
+    const container = doneScroll;
+    void app.outputView;
+    void app.displayedText;
+    const targetIndex = highlightIndex;
+    const scrollToken = scrollHighlightNonce;
+    if (!container || queries.length === 0) {
+      highlightCount = 0;
+      return;
+    }
+    let cancelled = false;
+    void tick().then(() => {
+      if (cancelled) {
+        return;
+      }
+      const marks = Array.from(container.querySelectorAll<HTMLElement>("mark"));
+      highlightCount = marks.length;
+      if (marks.length === 0) {
+        return;
+      }
+      const activeIdx = Math.max(0, Math.min(targetIndex, marks.length - 1));
+      for (let i = 0; i < marks.length; i += 1) {
+        marks[i].classList.toggle("active-mark", i === activeIdx);
+      }
+      if (scrollToken > 0) {
+        marks[activeIdx]?.scrollIntoView({ block: "center" });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  function stepHighlight(delta: number): void {
+    if (highlightCount <= 0) {
+      return;
+    }
+    highlightIndex = stepHighlightIndex(highlightIndex, delta, highlightCount);
+    scrollHighlightNonce += 1;
+  }
 
   $effect(() => {
     const id = app.output.selectedCorrectionId;
@@ -248,6 +322,85 @@
       </div>
     {/if}
 
+    {#if highlightQueries.length > 0}
+      <div class="highlight-bar" role="region" aria-label="Highlighted matches">
+        <span class="highlight-term">{highlightLabel}</span>
+        <span class="highlight-count" aria-live="polite">
+          {highlightCount > 0
+            ? `${Math.min(highlightIndex + 1, highlightCount)} / ${highlightCount}`
+            : "0 matches"}
+        </span>
+        <div class="highlight-controls">
+          <button
+            type="button"
+            class="highlight-btn"
+            aria-label="Previous match"
+            title="Previous match"
+            disabled={highlightCount <= 1}
+            onclick={() => stepHighlight(-1)}
+          >
+            <svg
+              viewBox="0 0 16 16"
+              width="13"
+              height="13"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 10l4-4 4 4" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="highlight-btn"
+            aria-label="Next match"
+            title="Next match"
+            disabled={highlightCount <= 1}
+            onclick={() => stepHighlight(1)}
+          >
+            <svg
+              viewBox="0 0 16 16"
+              width="13"
+              height="13"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 6l4 4 4-4" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="highlight-btn"
+            aria-label="Clear highlight"
+            title="Clear highlight"
+            onclick={() => app.clearRepetitionSelection()}
+          >
+            <svg
+              viewBox="0 0 16 16"
+              width="13"
+              height="13"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 4l8 8" />
+              <path d="M12 4L4 12" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    {/if}
+
     <div class="done-scroll" bind:this={doneScroll}>
       {#if app.outputView === "diff"}
         <div class="text diff-text {stale ? 'stale' : ''}">
@@ -295,17 +448,17 @@
         {#if app.outputNotice}
           <span class="output-notice" role="status">{app.outputNotice}</span>
         {/if}
-        {#if isSelection}
-          <button
-            type="button"
-            class="toolbar-button apply-selection"
-            disabled={stale}
-            onclick={() => app.applySelectionToInput()}
-            title="Replace the selected passage in the input editor"
-          >
-            Apply to input
-          </button>
-        {/if}
+        <button
+          type="button"
+          class="toolbar-button apply-selection"
+          disabled={!canApplyToInput}
+          onclick={() => app.applyOutputToInput()}
+          title={isSelection
+            ? "Replace the selected passage in the input editor"
+            : "Replace the input text with the reviewed output (undoable with Ctrl+Z)"}
+        >
+          Apply to input
+        </button>
         <button
           type="button"
           class="toolbar-button"
@@ -568,6 +721,68 @@
     flex-shrink: 0;
   }
 
+  .highlight-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 20px 6px 32px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-raised);
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+
+  .highlight-term {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+    font-weight: 500;
+  }
+
+  .highlight-count {
+    margin-left: auto;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .highlight-controls {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .highlight-btn {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .highlight-btn:hover:not(:disabled) {
+    border-color: var(--border);
+    background: var(--bg);
+    color: var(--text);
+  }
+
+  .highlight-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .highlight-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
   .done-scroll {
     flex: 1;
     min-height: 0;
@@ -641,6 +856,11 @@
     background: var(--selection);
     color: inherit;
     box-shadow: inset 0 -1.5px 0 var(--accent);
+  }
+
+  mark:global(.active-mark) {
+    outline: 1.5px solid var(--accent);
+    outline-offset: 1px;
   }
 
   .hunk.rejected {

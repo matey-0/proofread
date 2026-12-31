@@ -1,16 +1,18 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import {
     CATEGORY_LABELS,
     SEVERITY_LABELS,
     buildSentenceCards,
     dictionaryCandidateFor,
+    isFlaggedCard,
     type SentenceCardData,
   } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
   import type { Category, CorrectionSeverity } from "$lib/types";
 
   type SortMode = "order" | "category" | "severity";
-  type StateFilter = "all" | "pending" | "accepted" | "rejected";
+  type StateFilter = "all" | "flagged" | "pending" | "accepted" | "rejected";
   type OpenMenu = "categories" | "sort" | null;
 
   const CATEGORIES: Category[] = [
@@ -39,6 +41,7 @@
   ];
   const FILTER_OPTIONS: { value: StateFilter; label: string }[] = [
     { value: "all", label: "All sentences" },
+    { value: "flagged", label: "Flagged" },
     { value: "pending", label: "Pending" },
     { value: "accepted", label: "Accepted" },
     { value: "rejected", label: "Rejected" },
@@ -55,6 +58,9 @@
   let stateFilter = $state<StateFilter>("all");
   let openMenu = $state<OpenMenu>(null);
   let expandedGroups = $state<Record<string, boolean>>({});
+  let editingHunkId = $state<string | null>(null);
+  let editingValue = $state("");
+  let editInputEl: HTMLInputElement | undefined = $state();
   let menuWrapEl: HTMLDivElement | undefined = $state();
   let listEl: HTMLDivElement | undefined = $state();
 
@@ -72,6 +78,9 @@
       app.output.groups,
       app.output.correctionStates,
     ),
+  );
+  const flaggedCount = $derived(
+    allCards.filter((card) => isFlaggedCard(card)).length,
   );
 
   interface RenderedAlternative {
@@ -111,6 +120,9 @@
       }
       if (stateFilter === "all") {
         return true;
+      }
+      if (stateFilter === "flagged") {
+        return isFlaggedCard(card);
       }
       if (card.state === stateFilter) {
         return true;
@@ -201,10 +213,54 @@
   });
 
   $effect(() => {
-    // Clear manual expand state on a brand-new proofread run.
+    // Clear manual expand and inline edit state on a brand-new proofread run.
     void app.output.runId;
     expandedGroups = {};
+    editingHunkId = null;
+    editingValue = "";
   });
+
+  $effect(() => {
+    if (stale && editingHunkId !== null) {
+      editingHunkId = null;
+    }
+  });
+
+  async function startEdit(id: string, currentReplacement: string): Promise<void> {
+    if (stale) {
+      return;
+    }
+    editingHunkId = id;
+    editingValue = currentReplacement;
+    await tick();
+    editInputEl?.focus();
+    editInputEl?.select();
+  }
+
+  function commitEdit(): void {
+    if (!editingHunkId || stale) {
+      editingHunkId = null;
+      return;
+    }
+    app.editCorrectionReplacement(editingHunkId, editingValue);
+    editingHunkId = null;
+  }
+
+  function cancelEdit(): void {
+    editingHunkId = null;
+  }
+
+  function onEditKeydown(event: KeyboardEvent): void {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      commitEdit();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      cancelEdit();
+    }
+  }
 
   $effect(() => {
     const id = app.output.selectedCorrectionId;
@@ -505,6 +561,18 @@
         ? `Reject shown (${cards.length})`
         : `Reject all (${cards.length})`}
     </button>
+    {#if flaggedCount > 0 || stateFilter === "flagged"}
+      <button
+        type="button"
+        class="triage-button {stateFilter === 'flagged' ? 'active' : ''}"
+        aria-pressed={stateFilter === "flagged"}
+        title="Show only flagged edits (Protected, Guard, Optional, Alternative, Verify)"
+        onclick={() =>
+          (stateFilter = stateFilter === "flagged" ? "all" : "flagged")}
+      >
+        Flagged ({flaggedCount})
+      </button>
+    {/if}
     {#if stale}
       <span class="stale-note" role="status">Text changed: re-run</span>
     {/if}
@@ -661,7 +729,9 @@
       <p class="no-corrections">
         {count === 0
           ? "Nothing to change."
-          : "No corrections match these filters."}
+          : stateFilter === "flagged"
+            ? "No flagged corrections in this run."
+            : "No corrections match these filters."}
       </p>
     {:else}
       {#each cards as card (card.data.group.id)}
@@ -816,7 +886,36 @@
             </div>
           </div>
 
-          {#if !card.expanded && (card.alternatives.length > 0 || card.dictionaryTerms.length > 0 || (!stale && app.output.status === "done" && card.reasons.length === 0 && app.explanation.status !== "loading"))}
+          {#if card.ids.length === 1 && editingHunkId === card.ids[0]}
+            <form
+              class="inline-edit"
+              onsubmit={(event) => {
+                event.preventDefault();
+                commitEdit();
+              }}
+            >
+              <input
+                type="text"
+                class="inline-edit-input"
+                aria-label="Edit suggested replacement"
+                bind:this={editInputEl}
+                value={editingValue}
+                oninput={(event) =>
+                  (editingValue = (event.currentTarget as HTMLInputElement).value)}
+                onkeydown={onEditKeydown}
+              />
+              <button type="submit" class="inline-edit-apply">Apply</button>
+              <button
+                type="button"
+                class="dict-button"
+                onclick={cancelEdit}
+              >
+                Cancel
+              </button>
+            </form>
+          {/if}
+
+          {#if !card.expanded && (card.alternatives.length > 0 || card.dictionaryTerms.length > 0 || (!stale && app.output.status === "done" && (card.ids.length === 1 || (card.reasons.length === 0 && app.explanation.status !== "loading"))))}
             <div class="card-dict-bar">
               {#each card.alternatives as alt (alt.id)}
                 <button
@@ -829,6 +928,20 @@
                   Use {alt.source}: “{alt.replacement}”
                 </button>
               {/each}
+              {#if !stale && app.output.status === "done" && card.ids.length === 1 && editingHunkId !== card.ids[0]}
+                <button
+                  type="button"
+                  class="dict-button"
+                  title="Edit suggested replacement inline"
+                  onclick={() =>
+                    void startEdit(
+                      card.data.corrections[0].id,
+                      card.data.corrections[0].replacement,
+                    )}
+                >
+                  Edit
+                </button>
+              {/if}
               {#each card.dictionaryTerms as term (term)}
                 <button
                   type="button"
@@ -963,6 +1076,17 @@
                     </button>
 
                     <div class="sub-actions">
+                      {#if !stale && app.output.status === "done" && editingHunkId !== item.hunk.id}
+                        <button
+                          type="button"
+                          class="dict-button compact"
+                          title="Edit suggested replacement inline"
+                          onclick={() =>
+                            void startEdit(item.hunk.id, item.hunk.replacement)}
+                        >
+                          Edit
+                        </button>
+                      {/if}
                       {#if item.alternativeAction}
                         <button
                           type="button"
@@ -1056,6 +1180,34 @@
                       {/if}
                     </div>
                   </div>
+                  {#if editingHunkId === item.hunk.id}
+                    <form
+                      class="inline-edit sub-inline-edit"
+                      onsubmit={(event) => {
+                        event.preventDefault();
+                        commitEdit();
+                      }}
+                    >
+                      <input
+                        type="text"
+                        class="inline-edit-input"
+                        aria-label="Edit suggested replacement"
+                        bind:this={editInputEl}
+                        value={editingValue}
+                        oninput={(event) =>
+                          (editingValue = (event.currentTarget as HTMLInputElement).value)}
+                        onkeydown={onEditKeydown}
+                      />
+                      <button type="submit" class="inline-edit-apply">Apply</button>
+                      <button
+                        type="button"
+                        class="dict-button compact"
+                        onclick={cancelEdit}
+                      >
+                        Cancel
+                      </button>
+                    </form>
+                  {/if}
                 {/each}
               </div>
             {/if}
@@ -1147,6 +1299,77 @@
   .bulk-button:disabled {
     opacity: 0.45;
     cursor: default;
+  }
+
+  .triage-button {
+    height: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-output);
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+  }
+
+  .triage-button:hover {
+    border-color: var(--text-faint);
+    color: var(--text);
+  }
+
+  .triage-button.active {
+    border-color: var(--accent);
+    background: var(--selection);
+    color: var(--text);
+  }
+
+  .inline-edit {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px 9px 12px;
+  }
+
+  .sub-inline-edit {
+    padding: 0 10px 8px 14px;
+  }
+
+  .inline-edit-input {
+    flex: 1;
+    min-width: 0;
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--bg-input);
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+  }
+
+  .inline-edit-input:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+  }
+
+  .inline-edit-apply {
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid var(--accent);
+    border-radius: 5px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .inline-edit-apply:hover {
+    filter: brightness(1.08);
   }
 
   .round-icon {

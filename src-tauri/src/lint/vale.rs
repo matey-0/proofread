@@ -1,17 +1,49 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::offsets::OffsetIndex;
 
 use super::{Category, Diagnostic, DiagnosticSource, DiagnosticSuggestion, Severity};
+
+/// Summary of the local Vale installation and styles under `~/.config/proofread/vale/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct ValeStatus {
+    pub binary_path: Option<String>,
+    pub config_path: String,
+    pub styles_dir: String,
+    pub active_styles: Vec<String>,
+}
+
+/// Result returned when `vale sync` completes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct ValeSyncResult {
+    pub ok: bool,
+    pub message: String,
+    pub output: String,
+    pub status: ValeStatus,
+}
+
+/// Streaming progress event emitted during `run_vale_sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct ValeSyncEvent {
+    pub stream: String,
+    pub line: String,
+}
 
 const DEFAULT_CONFIG_NAME: &str = "default-uk.ini";
 const DEFAULT_CONFIG: &str = include_str!("../../resources/vale/default-uk.ini");
@@ -358,6 +390,170 @@ pub fn lint(
     })
 }
 
+/// List style directories under `<config_dir>/vale/styles/` (sorted alphabetically).
+pub fn list_active_styles(config_dir: &Path) -> Vec<String> {
+    let styles_dir = config_dir.join("vale").join("styles");
+    let Ok(entries) = fs::read_dir(&styles_dir) else {
+        return Vec::new();
+    };
+    let mut styles = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && let Some(name) = entry.file_name().to_str()
+            && !name.starts_with('.')
+        {
+            styles.push(name.to_owned());
+        }
+    }
+    styles.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    styles
+}
+
+/// Inspect the local Vale binary, config path and installed styles.
+pub fn vale_status(config_dir: &Path, configured_binary: Option<&str>) -> ValeStatus {
+    let _ = ensure_default_files(config_dir);
+    let path_var = std::env::var_os("PATH");
+    let binary_path = resolve_vale_binary(configured_binary, path_var.as_deref())
+        .map(|path| path.display().to_string());
+    let vale_dir = config_dir.join("vale");
+    ValeStatus {
+        binary_path,
+        config_path: vale_dir.join(DEFAULT_CONFIG_NAME).display().to_string(),
+        styles_dir: vale_dir.join("styles").display().to_string(),
+        active_styles: list_active_styles(config_dir),
+    }
+}
+
+/// Run `vale sync` against `~/.config/proofread/vale/default-uk.ini`, streaming
+/// each stdout/stderr line via `on_line` and returning the updated style list.
+pub fn sync_styles<F>(
+    config_dir: &Path,
+    configured_binary: Option<&str>,
+    on_line: F,
+) -> ValeSyncResult
+where
+    F: Fn(&str, &str) + Send + Sync + 'static,
+{
+    if let Err(error) = ensure_default_files(config_dir) {
+        return ValeSyncResult {
+            ok: false,
+            message: format!("Vale's configuration couldn't be prepared: {error}"),
+            output: String::new(),
+            status: vale_status(config_dir, configured_binary),
+        };
+    }
+
+    let path_var = std::env::var_os("PATH");
+    let Some(binary) = resolve_vale_binary(configured_binary, path_var.as_deref()) else {
+        return ValeSyncResult {
+            ok: false,
+            message: missing_binary_notice(configured_binary),
+            output: String::new(),
+            status: vale_status(config_dir, configured_binary),
+        };
+    };
+
+    let vale_dir = config_dir.join("vale");
+    let config_path = vale_dir.join(DEFAULT_CONFIG_NAME);
+    let mut child = match Command::new(&binary)
+        .arg("sync")
+        .arg(format!("--config={}", config_path.display()))
+        .current_dir(&vale_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return ValeSyncResult {
+                ok: false,
+                message: format!("Couldn't start Vale: {error}"),
+                output: String::new(),
+                status: vale_status(config_dir, configured_binary),
+            };
+        }
+    };
+
+    let callback = Arc::new(on_line);
+    let combined = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        let cb = Arc::clone(&callback);
+        let out = Arc::clone(&combined);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                cb("stdout", &line);
+                if let Ok(mut buf) = out.lock() {
+                    buf.push(line);
+                }
+            }
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        let cb = Arc::clone(&callback);
+        let out = Arc::clone(&combined);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                cb("stderr", &line);
+                if let Ok(mut buf) = out.lock() {
+                    buf.push(line);
+                }
+            }
+        })
+    });
+
+    let exit = child.wait();
+    if let Some(handle) = stdout_handle {
+        let _ = handle.join();
+    }
+    if let Some(handle) = stderr_handle {
+        let _ = handle.join();
+    }
+
+    let output = combined
+        .lock()
+        .map(|lines| lines.join("\n"))
+        .unwrap_or_default();
+    let status = vale_status(config_dir, configured_binary);
+
+    match exit {
+        Ok(code) if code.success() => ValeSyncResult {
+            ok: true,
+            message: format!(
+                "Vale sync completed ({} active {}).",
+                status.active_styles.len(),
+                if status.active_styles.len() == 1 {
+                    "style"
+                } else {
+                    "styles"
+                }
+            ),
+            output,
+            status,
+        },
+        Ok(code) => ValeSyncResult {
+            ok: false,
+            message: match code.code() {
+                Some(n) => format!("`vale sync` exited with status {n}."),
+                None => "`vale sync` was terminated.".to_owned(),
+            },
+            output,
+            status,
+        },
+        Err(error) => ValeSyncResult {
+            ok: false,
+            message: format!("Failed while waiting for `vale sync`: {error}"),
+            output,
+            status,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,5 +795,42 @@ mod tests {
         );
         assert_eq!(oxford.source, DiagnosticSource::Vale);
         assert_eq!(oxford.category, Category::Punctuation);
+    }
+
+    #[test]
+    fn list_active_styles_finds_localproof_and_extra_styles() {
+        let dir = test_temp_dir("vale-styles");
+        ensure_default_files(&dir).unwrap();
+        fs::create_dir_all(dir.join("vale/styles/Google")).unwrap();
+        fs::create_dir_all(dir.join("vale/styles/.hidden")).unwrap();
+
+        assert_eq!(list_active_styles(&dir), vec!["Google", "LocalProof"]);
+    }
+
+    #[test]
+    fn sync_styles_streams_output_and_refreshes_active_styles() {
+        let dir = test_temp_dir("vale-sync");
+        ensure_default_files(&dir).unwrap();
+        let mock_bin = dir.join("mock-vale");
+        fs::write(
+            &mock_bin,
+            "#!/bin/sh\necho 'Syncing packages...'\necho 'Installed Google' >&2\nmkdir -p styles/Google\n",
+        )
+        .unwrap();
+        make_executable(&mock_bin);
+
+        let streamed = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let sink = Arc::clone(&streamed);
+        let result = sync_styles(&dir, mock_bin.to_str(), move |stream, line| {
+            sink.lock()
+                .unwrap()
+                .push((stream.to_owned(), line.to_owned()));
+        });
+
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.status.active_styles, vec!["Google", "LocalProof"]);
+        let lines = streamed.lock().unwrap();
+        assert!(lines.iter().any(|(s, l)| s == "stdout" && l == "Syncing packages..."));
+        assert!(lines.iter().any(|(s, l)| s == "stderr" && l == "Installed Google"));
     }
 }
