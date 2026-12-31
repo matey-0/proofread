@@ -283,21 +283,36 @@
   .status-dot {
     width: 7px;
     height: 7px;
-    border-radius: 50%;
+    border-radius: 1px;
     flex-shrink: 0;
     background: var(--text-faint);
+    box-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.35),
+      0 0 0 2px color-mix(in srgb, var(--text-faint) 22%, transparent);
   }
 
   .status-dot.ok {
     background: var(--diff-add);
+    box-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.35),
+      0 0 5px color-mix(in srgb, var(--diff-add) 55%, transparent),
+      0 0 0 2px var(--diff-add-bg);
   }
 
   .status-dot.checking {
     background: var(--lint-grammar);
+    box-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.35),
+      0 0 5px color-mix(in srgb, var(--lint-grammar) 55%, transparent),
+      0 0 0 2px color-mix(in srgb, var(--lint-grammar) 22%, transparent);
   }
 
   .status-dot.error {
     background: var(--danger);
+    box-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.35),
+      0 0 5px color-mix(in srgb, var(--danger) 55%, transparent),
+      0 0 0 2px var(--diff-del-bg);
   }
 
   .stage-name {
