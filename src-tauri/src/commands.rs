@@ -127,8 +127,14 @@ impl LlmEvent {
         }
     }
 
-    fn decision_progress(run_id: u32, completed: u32, total: u32) -> Self {
+    fn decision_phase_progress(
+        run_id: u32,
+        phase: &str,
+        completed: u32,
+        total: u32,
+    ) -> Self {
         Self {
+            phase: Some(phase.to_owned()),
             decision_index: Some(completed),
             decision_total: Some(total),
             ..Self::new(run_id, LlmEventKind::Progress)
@@ -1960,7 +1966,7 @@ where
                         settings.protected_spans,
                     );
                     if !cancel.is_cancelled() {
-                        emit(LlmEvent::phase(run_id, "Checking draft"));
+                        emit(LlmEvent::phase(run_id, "Checking Pass 2 draft"));
                         verify_corrected_text(
                             settings,
                             text,
@@ -2159,8 +2165,9 @@ async fn run_proofread(
                                 let target_total = combined_total.max(total);
                                 if target_total > 0 {
                                     progress_started = true;
-                                    emit(LlmEvent::decision_progress(
+                                    emit(LlmEvent::decision_phase_progress(
                                         run_id,
+                                        "Checking meaning",
                                         completed,
                                         target_total,
                                     ));
@@ -2185,8 +2192,11 @@ async fn run_proofread(
                                 |completed, total| {
                                     if total > 0 {
                                         progress_started = true;
-                                        emit(LlmEvent::decision_progress(
-                                            run_id, completed, total,
+                                        emit(LlmEvent::decision_phase_progress(
+                                            run_id,
+                                            "Checking meaning",
+                                            completed,
+                                            total,
                                         ));
                                     }
                                 },
@@ -2218,8 +2228,9 @@ async fn run_proofread(
                                 let target_total = disagreement_count.max(total);
                                 if target_total > 0 {
                                     progress_started = true;
-                                    emit(LlmEvent::decision_progress(
+                                    emit(LlmEvent::decision_phase_progress(
                                         run_id,
+                                        "Adjudicating disagreements",
                                         completed,
                                         target_total,
                                     ));
@@ -2292,7 +2303,12 @@ async fn run_proofread(
                             |completed, total| {
                                 if total > 0 {
                                     progress_started = true;
-                                    emit(LlmEvent::decision_progress(run_id, completed, total));
+                                    emit(LlmEvent::decision_phase_progress(
+                                        run_id,
+                                        "Checking meaning",
+                                        completed,
+                                        total,
+                                    ));
                                 }
                             },
                         )

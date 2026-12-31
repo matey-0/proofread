@@ -1,11 +1,9 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { deriveActivity } from "$lib/activity";
   import { splitHighlights, stepHighlightIndex } from "$lib/analysis";
   import { CATEGORY_LABELS, splitForDiff } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
   import type { Correction, CorrectionState } from "$lib/types";
-  import ActivityIndicator from "./ActivityIndicator.svelte";
 
   type RenderSegment =
     | { kind: "equal"; text: string }
@@ -19,36 +17,10 @@
   let doneScroll: HTMLDivElement | undefined = $state();
   let exportMenuOpen = $state(false);
   let exportWrapEl: HTMLDivElement | undefined = $state();
-  let elapsed = $state(0);
-  let startedAt = 0;
-  let activeRunId: number | null = null;
   let highlightIndex = $state(0);
   let highlightCount = $state(0);
   let lastHighlightKey = "";
   let scrollHighlightNonce = $state(0);
-
-  const activity = $derived(deriveActivity(app.output, app.decisionStatus));
-
-  $effect(() => {
-    const runId = app.output.runId;
-    if (!activity.active) {
-      startedAt = 0;
-      activeRunId = null;
-      elapsed = 0;
-      return;
-    }
-    if (startedAt === 0 || activeRunId !== runId) {
-      activeRunId = runId;
-      startedAt = Date.now();
-      elapsed = 0;
-    }
-    const tick = () => {
-      elapsed = Math.floor((Date.now() - startedAt) / 1000);
-    };
-    tick();
-    const interval = setInterval(tick, 1000);
-    return () => clearInterval(interval);
-  });
 
   const segments = $derived.by<RenderSegment[]>(() =>
     splitForDiff(app.output.sourceText, app.output.corrections).map((segment) =>
@@ -307,17 +279,6 @@
     {#if stale}
       <p class="stale-banner" role="status">Text changed: re-run</p>
     {/if}
-    {#if activity.label}
-      <div class="activity-bar">
-        <ActivityIndicator
-          label={activity.label}
-          spinner={activity.spinner}
-          {elapsed}
-          title={activity.title}
-          tone={app.decisionStatus.state === "failed" ? "warning" : "normal"}
-        />
-      </div>
-    {/if}
 
     {#if highlightQueries.length > 0}
       <div class="highlight-bar" role="region" aria-label="Highlighted matches">
@@ -520,16 +481,6 @@
   </div>
 {:else}
   <div class="output">
-    {#if activity.label}
-      <div class="activity-bar streaming-bar">
-        <ActivityIndicator
-          label={activity.label}
-          spinner={activity.spinner}
-          {elapsed}
-        />
-      </div>
-    {/if}
-
     {#if app.output.status === "error"}
       <div class="error" role="alert">
         <p class="error-title">The proofread request failed.</p>
@@ -601,13 +552,6 @@
     height: 100%;
     overflow-y: auto;
     padding: 28px 32px;
-  }
-
-  .streaming-bar {
-    margin: -28px -32px 22px;
-    padding: 9px 32px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-raised);
   }
 
   .done-view {
@@ -699,13 +643,6 @@
     background: var(--bg-raised);
     color: var(--text-muted);
     font-size: 12px;
-    flex-shrink: 0;
-  }
-
-  .activity-bar {
-    padding: 8px 32px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-raised);
     flex-shrink: 0;
   }
 

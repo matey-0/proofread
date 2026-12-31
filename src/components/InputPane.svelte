@@ -229,6 +229,7 @@
       lintTimer = undefined;
     }
     activeRequest = ++requestSequence;
+    app.setLinting(false);
   }
 
   function scheduleLint(): void {
@@ -258,6 +259,7 @@
       return;
     }
 
+    app.setLinting(true);
     try {
       const result = await lint(text, settings);
       if (token !== activeRequest || view !== editor) {
@@ -297,6 +299,10 @@
         0,
         "Linters couldn't run. Check the settings and try again.",
       );
+    } finally {
+      if (token === activeRequest) {
+        app.setLinting(false);
+      }
     }
   }
 

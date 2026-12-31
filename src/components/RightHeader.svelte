@@ -1,7 +1,50 @@
 <script lang="ts">
   import { getCurrentWindow } from "@tauri-apps/api/window";
+  import {
+    deriveActivity,
+    formatConfiguredStack,
+  } from "$lib/activity";
   import { formatSummary } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
+
+  let elapsed = $state(0);
+  let startedAt = 0;
+  let activeKey = "";
+
+  const activity = $derived(
+    deriveActivity(app.output, app.decisionStatus, {
+      settings: app.settings,
+      isLinting: app.isLinting,
+      explaining:
+        app.explanation.status === "loading" || app.explainingGroupId !== null,
+    }),
+  );
+
+  const stack = $derived(formatConfiguredStack(app.settings));
+  const isWarning = $derived(app.decisionStatus.state === "failed");
+
+  $effect(() => {
+    const key = activity.active
+      ? `${app.output.runId}:${activity.stage ?? ""}`
+      : "";
+    if (!activity.active) {
+      startedAt = 0;
+      activeKey = "";
+      elapsed = 0;
+      return;
+    }
+    if (startedAt === 0 || activeKey !== key) {
+      activeKey = key;
+      startedAt = Date.now();
+      elapsed = 0;
+    }
+    const tick = () => {
+      elapsed = Math.floor((Date.now() - startedAt) / 1000);
+    };
+    tick();
+    const interval = setInterval(tick, 1000);
+    return () => clearInterval(interval);
+  });
 
   const summary = $derived(
     formatSummary(
@@ -28,6 +71,69 @@
 
 <header class="pane-header right-header" data-tauri-drag-region>
   <div class="header-row" data-tauri-drag-region>
+    {#if activity.stage}
+      <div
+        class="pipeline-status {activity.active ? 'active' : 'settled'} {isWarning
+          ? 'warning'
+          : ''}"
+        title={activity.title ?? activity.label}
+        role="status"
+        aria-live={activity.spinner ? "polite" : undefined}
+      >
+        {#if activity.spinner}
+          <svg
+            class="spinner"
+            viewBox="0 0 16 16"
+            width="13"
+            height="13"
+            fill="none"
+            aria-hidden="true"
+          >
+            <circle
+              cx="8"
+              cy="8"
+              r="6"
+              stroke="currentColor"
+              stroke-opacity="0.22"
+              stroke-width="1.75"
+            />
+            <path
+              d="M8 2a6 6 0 0 1 6 6"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+            />
+          </svg>
+        {:else}
+          <span
+            class="status-dot {isWarning ? 'error' : 'ok'}"
+            aria-hidden="true"
+          ></span>
+        {/if}
+        <span class="stage-name">{activity.stage}</span>
+        {#if activity.detail}
+          <span class="stage-sep" aria-hidden="true">·</span>
+          <span class="stage-detail">{activity.detail}</span>
+        {/if}
+        {#if activity.spinner && elapsed >= 1}
+          <span class="stage-elapsed">{elapsed} s</span>
+        {/if}
+      </div>
+    {:else if stack.summary}
+      <button
+        type="button"
+        class="pipeline-status idle"
+        title={`${stack.tooltip}\nClick to recheck server status`}
+        onclick={() => void app.checkEndpointHealth()}
+      >
+        <span
+          class="status-dot {app.endpointHealth}"
+          aria-hidden="true"
+        ></span>
+        <span class="stage-detail">{stack.summary}</span>
+      </button>
+    {/if}
+
     <div class="header-actions" data-tauri-drag-region>
       <button
         type="button"
@@ -122,9 +228,117 @@
   .header-row {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 6px 8px;
+    gap: 8px;
     min-width: 0;
+  }
+
+  .pipeline-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: calc(100% - 88px);
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  .pipeline-status.active {
+    border-color: var(--accent);
+    background: var(--selection);
+    color: var(--text);
+  }
+
+  .pipeline-status.idle {
+    background: transparent;
+    border-color: transparent;
+    padding: 0 6px;
+    cursor: pointer;
+  }
+
+  .pipeline-status.idle:hover {
+    background: var(--bg-raised);
+    border-color: var(--border);
+    color: var(--text);
+  }
+
+  .pipeline-status.warning {
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+
+  .spinner {
+    flex-shrink: 0;
+    color: var(--accent);
+    animation: turn 0.9s linear infinite;
+  }
+
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--text-faint);
+  }
+
+  .status-dot.ok {
+    background: var(--diff-add);
+  }
+
+  .status-dot.checking {
+    background: var(--lint-grammar);
+  }
+
+  .status-dot.error {
+    background: var(--danger);
+  }
+
+  .stage-name {
+    font-weight: 600;
+    color: var(--text);
+    flex-shrink: 0;
+  }
+
+  .pipeline-status.warning .stage-name {
+    color: var(--danger);
+  }
+
+  .stage-sep {
+    color: var(--text-faint);
+    flex-shrink: 0;
+  }
+
+  .stage-detail {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .stage-elapsed {
+    flex-shrink: 0;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  @keyframes turn {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .spinner {
+      animation: none;
+    }
   }
 
   .header-actions {

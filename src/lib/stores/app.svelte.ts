@@ -118,6 +118,7 @@ export class AppStore {
   harperCount = $state(0);
   valeCount = $state(0);
   languagetoolCount = $state(0);
+  isLinting = $state(false);
   valeNotice = $state<string | null>(null);
   inputText = $state("");
   inputSelection = $state<SelectionRange | null>(null);
@@ -488,6 +489,7 @@ export class AppStore {
     this.harperCount = 0;
     this.valeCount = 0;
     this.languagetoolCount = 0;
+    this.isLinting = false;
     this.valeNotice = null;
     this.decisionStatus = emptyDecisionStatus();
     this.error = null;
@@ -1584,11 +1586,13 @@ export class AppStore {
           this.output = total > 0
             ? {
                 ...output,
+                phase: event.phase ?? output.phase,
                 decisionIndex: event.decisionIndex ?? 0,
                 decisionTotal: total,
               }
             : {
                 ...output,
+                phase: null,
                 decisionIndex: null,
                 decisionTotal: null,
               };
@@ -1738,6 +1742,7 @@ export class AppStore {
             output.correctionStates,
             corrections,
           ),
+          phase: null,
           decisionIndex: null,
           decisionTotal: null,
         };
@@ -1859,6 +1864,10 @@ export class AppStore {
     this.error = null;
     applyTheme(settings.theme);
     void this.checkEndpointHealth();
+  }
+
+  setLinting(active: boolean): void {
+    this.isLinting = active;
   }
 
   setLintCounts(
