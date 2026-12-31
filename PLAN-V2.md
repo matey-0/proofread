@@ -60,7 +60,28 @@ Both stay strictly local/offline and opt-in; benchmark each on `samples/eval/` b
 
 ---
 
-## Stage 10: Voice history (feedback-driven personalisation)
+## Stage 10: `Fast | Thorough` depth toggle & Pass 2 verification
+
+Same fixed UK English light-touch copy-editing behaviour and same configured model — no Basic/Standard/Best modes, presets, or aggressiveness sliders. The toggle only controls **pipeline depth**: how many verification and second-look passes run.
+
+- **UI & defaults**:
+  - Compact 2-state segmented control (`Fast | Thorough`, matching `Diff | Clean` in `RightHeader`) placed in the top-left header (`LeftHeader`) next to **Proofread**.
+  - Persisted `depth: "fast" | "thorough"` setting in `settings.json`, defaulting to **`fast`**.
+  - Update `AGENTS.md` and `SPEC.md` to distinguish this two-state pipeline depth toggle from the removed editorial modes/presets.
+- **What each depth runs**:
+  - **Fast (default)**: Pass 1 chunked rewrite + Stage 5 deterministic guards (< 1 ms: protected spans, repeated-word / paragraph-break guards). Skips Pass 2, skips `d3:mini` decision/disagreement checks, skips post-pass linter re-verification, and switches Stage D hunk explanations to **on-demand** (one-click **Explain** button on a card) so review starts immediately.
+  - **Thorough**: Pass 1 → post-Pass-1 verification (Harper + Vale / LanguageTool if enabled + Stage 5 guards) → `d3:mini` checks (meaning-change + Stage 8 linter disagreement adjudication) → **Pass 2 second-look repair** → final Stage E verification → automatic Stage D explanations.
+  - **Free Fast → Thorough upgrade**: reuse the in-memory Pass 1 chunk cache when switching from `Fast` to `Thorough` on unchanged text so Pass 1 isn't re-run from scratch.
+  - **Progress & partial cancel**: show clear phase progress (`Pass 1 of 2` → `Checking draft` → `Pass 2 of 2` → `Checking meaning`), and pressing **Stop** during Pass 2 retains the completed Pass 1 diff instead of discarding it.
+- **Benchmark Pass 2 in `experiments/` before shipping** (must beat Pass 1 on `samples/eval/` without increasing over-editing or voice drift):
+  - **Option A — Full auditor pass**: pass both `<original>` and `<draft>` (plus post-Pass-1 linter findings) with a strict auditor prompt (fix missed clear errors; revert Pass 1 edits that distorted meaning or voice; do not polish sound prose).
+  - **Option B — Targeted thinking pass (`think: true`)**: send only flagged/suspicious sentences (residual linter errors, `d3:mini` flags, Stage 5 guards, heavy multi-word edits) with their full surrounding paragraph (both before and after) to Gemma 4 26B with `think: true` — avoiding over-editing untouched prose and addressing lookahead (`context-after`) errors.
+  - **Option C — Hybrid**: full auditor / brief thinking pass on short drafts (≤ 1 chunk), targeted pass on multi-chunk documents.
+  - Include new `context-before` and `context-after` regression cases in `samples/eval/` alongside the existing 13 short cases and 5 long samples.
+
+---
+
+## Stage 11: Voice history (feedback-driven personalisation)
 
 Unlocked once `~/.config/proofread/feedback.jsonl` holds ~300 real accept/reject decisions.
 
@@ -70,18 +91,17 @@ Unlocked once `~/.config/proofread/feedback.jsonl` holds ~300 real accept/reject
 
 ---
 
-## Stage 11: Speed without giving up Gemma 4 26B quality
+## Stage 12: Speed without giving up Gemma 4 26B quality
 
 Targeted speedups that preserve full-chunk prose quality:
 
 - **Prompt-only sparse JSON test (`experiments/`)**: re-run `dg` *without* `response_format: json_schema` (plain prompt-instructed JSON only) to check whether constrained grammar decoding caused the 2 short-case regressions and the `essay.txt` slowdown. Only revisit sparse mode if it achieves full quality parity with `app`.
 - **Leaner neighbour context (`<before>`/`<after>`)**: benchmark trimming neighbour context from ~120 words / 3 sentences down to ~60–80 words / 2 sentences — cuts prompt prefill tokens on every chunk and increases per-chunk cache hit rates when editing near paragraph boundaries.
-- **On-demand Stage D explanations**: right now Stage D asks Gemma to explain *every* correction automatically right after a proofread finishes (extra model call right when you want to start reviewing). Switch to generating the one-sentence summary + reasons for flagged/substantive cards only, with a one-click **Explain** button on any card (or make auto-explain a lightweight toggle).
 - **Optional chunk concurrency**: default `1` (best for single-slot NPU servers like FastFlowLM), configurable `1–4` for multi-slot llama.cpp / vLLM servers.
 
 ---
 
-## Stage 12: Editorial UX & polish nice-to-haves
+## Stage 13: Editorial UX & polish nice-to-haves
 
 Quality-of-life improvements for daily writing sessions, keeping the flat "Editor's Desk" design (`DESIGN.md`):
 
