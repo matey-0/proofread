@@ -69,9 +69,6 @@
   );
   const isDone = $derived(app.output.status === "done");
   const isSelection = $derived(app.output.selectionRange !== null);
-  const canApplyToInput = $derived(
-    isDone && !stale && (isSelection || app.displayedText !== app.inputText),
-  );
   const highlightQueries = $derived(
     app.selectedRepetition?.variants ?? [],
   );
@@ -448,17 +445,17 @@
         {#if app.outputNotice}
           <span class="output-notice" role="status">{app.outputNotice}</span>
         {/if}
-        <button
-          type="button"
-          class="toolbar-button apply-selection"
-          disabled={!canApplyToInput}
-          onclick={() => app.applyOutputToInput()}
-          title={isSelection
-            ? "Replace the selected passage in the input editor"
-            : "Replace the input text with the reviewed output (undoable with Ctrl+Z)"}
-        >
-          Apply to input
-        </button>
+        {#if isSelection}
+          <button
+            type="button"
+            class="toolbar-button"
+            disabled={stale}
+            onclick={() => app.applySelectionToInput()}
+            title="Replace the selected passage in the input editor"
+          >
+            Apply to input
+          </button>
+        {/if}
         <button
           type="button"
           class="toolbar-button"
@@ -649,22 +646,13 @@
     cursor: pointer;
   }
 
-  .toolbar-button.apply-selection {
-    border-color: var(--accent);
-    color: var(--accent);
+  .toolbar-button:hover:not(:disabled) {
+    border-color: var(--text-faint);
   }
 
-  .toolbar-button.apply-selection:hover:not(:disabled) {
-    background: var(--selection);
-  }
-
-  .toolbar-button.apply-selection:disabled {
+  .toolbar-button:disabled {
     opacity: 0.45;
     cursor: default;
-  }
-
-  .toolbar-button:hover {
-    border-color: var(--text-faint);
   }
 
   .export-wrap {
