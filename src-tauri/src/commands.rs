@@ -11,6 +11,7 @@ use crate::analysis::repetition::RepetitionResult;
 use crate::diff::{self, Correction, DiffResult};
 use crate::feedback::{self, FeedbackEntryInput, FeedbackLogStatus};
 use crate::lint::dictionary;
+use crate::lint::languagetool::{self, LanguageToolTestResult};
 use crate::lint::{Diagnostic, LintResult};
 use crate::llm::chunk::{self, ChunkCache, ChunkCacheKey};
 use crate::llm::client::{self, CancellationToken};
@@ -430,12 +431,8 @@ pub fn load_config() -> Result<AppConfig, String> {
 
 #[tauri::command]
 pub async fn lint(text: String, settings: Settings) -> Result<LintResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let config_dir = settings::config_dir()?;
-        Ok(crate::lint::lint_text(&config_dir, &text, &settings))
-    })
-    .await
-    .map_err(|error| format!("lint task failed: {error}"))?
+    let config_dir = settings::config_dir()?;
+    Ok(crate::lint::lint_text_async(&config_dir, &text, &settings).await)
 }
 
 #[tauri::command]
@@ -527,6 +524,16 @@ pub async fn test_decision_model(
 ) -> Result<decision::DecisionTestResult, String> {
     let timeout = Duration::from_secs(u64::from(timeout_sec.max(1)));
     Ok(decision::probe_endpoint(&provider, &model, timeout, &CancellationToken::new()).await)
+}
+
+/// Test a local/LAN LanguageTool server (`/v2/check`, `en-GB`) from Settings.
+#[tauri::command]
+pub async fn test_languagetool(
+    base_url: String,
+    timeout_sec: u32,
+) -> Result<LanguageToolTestResult, String> {
+    let timeout = Duration::from_secs(u64::from(timeout_sec.max(1)).min(15));
+    Ok(languagetool::probe_endpoint(&base_url, timeout).await)
 }
 
 /// Compute all local analysis (repetition, statistics, readability and voice)
@@ -864,17 +871,11 @@ impl std::fmt::Display for ProofreadFailure {
 impl std::error::Error for ProofreadFailure {}
 
 async fn lint_for_proofread(settings: &Settings, text: &str) -> (Vec<Diagnostic>, Option<String>) {
-    let lint_settings = settings.clone();
-    let ground_text = text.to_owned();
-    tauri::async_runtime::spawn_blocking(move || {
-        let config_dir = settings::config_dir().ok()?;
-        let result = crate::lint::lint_text(&config_dir, &ground_text, &lint_settings);
-        Some((result.diagnostics, result.vale_notice))
-    })
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_default()
+    let Ok(config_dir) = settings::config_dir() else {
+        return (Vec::new(), None);
+    };
+    let result = crate::lint::lint_text_async(&config_dir, text, settings).await;
+    (result.diagnostics, result.vale_notice)
 }
 
 fn elapsed_ms(started: Instant) -> u32 {
@@ -1143,24 +1144,20 @@ async fn verify_corrected_text(
     original_diagnostics: &[Diagnostic],
     diff_result: &mut DiffResult,
 ) {
-    let lint_settings = settings.clone();
-    let verify_text = corrected.to_owned();
-    let verified = tauri::async_runtime::spawn_blocking(move || {
-        let config_dir = settings::config_dir().ok()?;
-        Some(crate::lint::lint_text(&config_dir, &verify_text, &lint_settings).diagnostics)
-    })
-    .await
-    .ok()
-    .flatten();
-    if let Some(corrected_diagnostics) = verified {
-        diff::attach_verification_warnings(
-            original,
-            corrected,
-            original_diagnostics,
-            &corrected_diagnostics,
-            &mut diff_result.corrections,
-        );
-    }
+    let Ok(config_dir) = settings::config_dir() else {
+        return;
+    };
+    let corrected_diagnostics =
+        crate::lint::lint_text_async(&config_dir, corrected, settings)
+            .await
+            .diagnostics;
+    diff::attach_verification_warnings(
+        original,
+        corrected,
+        original_diagnostics,
+        &corrected_diagnostics,
+        &mut diff_result.corrections,
+    );
 }
 
 /// Run the real proofreading pipeline without a Tauri app handle: Stage A

@@ -97,7 +97,7 @@ export type DecisionTestResult = { ok: boolean, model: string | null, elapsedMs:
 
 export type Diagnostic = { source: DiagnosticSource, start: number, end: number, category: Category, message: string, suggestions: Array<DiagnosticSuggestion>, severity: Severity, rule: string | null, };
 
-export type DiagnosticSource = "harper" | "vale";
+export type DiagnosticSource = "harper" | "vale" | "languagetool";
 
 export type DiagnosticSuggestion = { label: string, replacement: string, };
 
@@ -117,7 +117,18 @@ export type FeedbackEntryInput = { action: FeedbackAction, originalSentence: str
 
 export type FeedbackLogStatus = { count: number, path: string, };
 
-export type LintResult = { diagnostics: Array<Diagnostic>, valeNotice: string | null, };
+/**
+ * Optional self-hosted LanguageTool configuration (`en-GB`, local/LAN only).
+ * Off by default; never injected into the rewrite prompt.
+ */
+export type LanguageToolConfig = { enabled: boolean, baseUrl: string, };
+
+/**
+ * Result of the Settings Test button for a local LanguageTool server.
+ */
+export type LanguageToolTestResult = { ok: boolean, software: string | null, elapsedMs: number | null, explanation: string | null, message: string | null, };
+
+export type LintResult = { diagnostics: Array<Diagnostic>, valeNotice: string | null, languagetoolNotice: string | null, };
 
 /**
  * Event sent to the UI on the `llm:event` channel during a proofread run.
@@ -167,7 +178,7 @@ export type RepetitionVerdict = "intentional" | "distracting";
  */
 export type SentenceGroup = { id: string, origStart: number, origEnd: number, orig: string, correctionIds: Array<string>, };
 
-export type Settings = { providers: Array<Provider>, provider: string, model: string, decisionModel: DecisionModelConfig, theme: Theme, valePath: string | null, requestTimeoutSec: number, context: string, enableHarper: boolean, enableVale: boolean, groundWithLinters: boolean, 
+export type Settings = { providers: Array<Provider>, provider: string, model: string, decisionModel: DecisionModelConfig, languagetool: LanguageToolConfig, theme: Theme, valePath: string | null, requestTimeoutSec: number, context: string, enableHarper: boolean, enableVale: boolean, groundWithLinters: boolean, 
 /**
  * Optional local accept/reject/undo feedback log (`~/.config/proofread/feedback.jsonl`).
  * Off by default; stores edited sentence pairs and metadata locally (never full documents).

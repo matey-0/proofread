@@ -42,21 +42,21 @@ Optional, off by default (`decisionModel.adjudicateDisagreements: false`); verif
 
 ---
 
-## Stage 9: Self-hosted LanguageTool & standalone GECToR trial
+## Stage 9: Self-hosted LanguageTool & standalone GECToR trial (complete)
 
-Both stay strictly local/offline and opt-in; benchmark each on `samples/eval/` before shipping in the app.
+Both stay strictly local/offline and opt-in; benchmark each on `samples/eval/` before enabling by default or shipping GECToR inside `src-tauri/`.
 
-### Track A — Self-hosted LanguageTool
-- Connect to a user-configured local LanguageTool server (default `http://localhost:8010/v2/check`, `language=en-GB`, never the public cloud API), off by default in Settings with a Test button.
-- Focus on **real-word confusables and grammar gaps** that Harper misses (`meat`/`meet`, `principle`/`principal`, `complement`/`compliment`, `it’ve`, awkward missing words).
-- **Hard lesson from Stage 2/3**: use LanguageTool for UI underlines, Stage E substantive verification, and Stage 8 disagreement adjudication — **do not** inject its style/picky rules into Gemma's rewrite prompt.
+### Track A — Self-hosted LanguageTool (implemented, off by default)
+- Added `settings.languagetool` (`enabled: false`, default `http://localhost:8010`, `language=en-GB`, `level=default`) with hard public-cloud URL blocking (`languagetool.org` / `languagetoolplus.com`), a **Test** button in Settings, personal-dictionary filtering, and an opt-in live benchmark (`src-tauri/tests/languagetool_eval.rs`).
+- Focuses on **real-word confusables and grammar gaps** that Harper misses (`meat`/`meet`, `principle`/`principal`, `complement`/`compliment`, `it’ve`, awkward missing words).
+- **Hard lesson from Stage 2/3 enforced in code**: LanguageTool runs for UI underlines, Stage E substantive verification, and Stage 8 disagreement adjudication (outranking Harper on `Grammar` confusables) — `prompts::grounding_diagnostics` explicitly excludes `DiagnosticSource::LanguageTool` so it is never injected into Gemma's rewrite prompt.
 
-### Track B — GECToR standalone trial (outside `src-tauri/` first)
-- Build a small standalone evaluation harness in `experiments/` against a local GECToR model (e.g. ONNX/Python server) on `samples/eval/`.
-- Test two concrete roles:
-  1. **Fast high-recall pre-scanner / sentence router**: if GECToR runs in < 500 ms over a 4,500-word essay and accurately flags which sentences need attention, test whether routing only flagged sentences (plus context) to Gemma cuts runtime by 2× without hurting Gemma's copy-edit quality.
-  2. **Second-opinion verifier**: measure whether GECToR catches genuine errors Gemma missed without introducing false positives.
-- Integrate into the app only if the standalone trial clearly beats the Stage 7 baseline (and check dependency size before adding any runtime crate).
+### Track B — GECToR standalone trial (harness ready in `experiments/gector/`)
+- Built the standalone zero-dependency evaluation harness in `experiments/gector/` (`eval_gector.py`, `test_eval_gector.py`, `README.md`) targeting any local GECToR HTTP server on `samples/eval/` against Stage 7 Gemma outputs and `essay.kagi2.txt` (no runtime crates or model weights added to `src-tauri/`).
+- Measures both roles:
+  1. **Fast high-recall pre-scanner / sentence router**: latency (< 500 ms target on `essay.txt`), Gemma & Kagi2 sentence recall, skipped-sentence fraction, and projected speedup.
+  2. **Second-opinion verifier**: extra catches on sentences Gemma left unchanged vs. false-positive rate on clean sentences (`gadfly.txt`, `trap-*`, `protected-*`).
+- Integrate into the app only after running a live local GECToR server against the harness and confirming it beats the Stage 7 baseline.
 
 ---
 

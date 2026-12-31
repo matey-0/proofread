@@ -189,3 +189,46 @@ test("Disagreement adjudication toggle is present, off by default, and disabled 
   assert.ok(disabled, "adjudicateDisagreements toggle must be disabled when decision model is off");
   assert.match(attributeText(disabled), /!decision\.enabled/);
 });
+
+test("Self-hosted LanguageTool URL and Test button are disabled when LanguageTool is off", () => {
+  const ast = parse(source, { modern: true });
+  const elements: AstNode[] = [];
+  walk(ast, (node) => {
+    if (node.type === "RegularElement") {
+      elements.push(node);
+    }
+  });
+
+  const urlInput = elements.find(
+    (el) =>
+      el.name === "input" &&
+      attributesOf(el).some(
+        (attr) =>
+          attr.type === "Attribute" &&
+          attr.name === "id" &&
+          staticText(attr.value) === "languagetool-url",
+      ),
+  );
+  assert.ok(urlInput, "expected a languagetool-url input in SettingsDialog");
+  const urlDisabled = attributesOf(urlInput).find(
+    (attr) => attr.type === "Attribute" && attr.name === "disabled",
+  );
+  assert.ok(urlDisabled, "LanguageTool URL input must be disabled when off");
+  assert.match(attributeText(urlDisabled), /!languagetool\.enabled/);
+
+  const testBtn = elements.find(
+    (el) =>
+      el.name === "button" &&
+      attributesOf(el).some(
+        (attr) =>
+          attr.type === "Attribute" &&
+          attributeText(attr).includes("runLanguageToolTest"),
+      ),
+  );
+  assert.ok(testBtn, "expected a LanguageTool Test button in SettingsDialog");
+  const btnDisabled = attributesOf(testBtn).find(
+    (attr) => attr.type === "Attribute" && attr.name === "disabled",
+  );
+  assert.ok(btnDisabled, "LanguageTool Test button must be disabled when off");
+  assert.match(attributeText(btnDisabled), /!languagetool\.enabled/);
+});

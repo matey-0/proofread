@@ -5,13 +5,20 @@
     getFeedbackLogStatus,
     listModels,
     testDecisionModel,
+    testLanguageTool,
   } from "$lib/api";
-  import { decisionModelSuggestions, decisionTestText } from "$lib/decision";
+  import {
+    decisionModelSuggestions,
+    decisionTestText,
+    formatDecisionDuration,
+  } from "$lib/decision";
   import { app } from "$lib/stores/app.svelte";
   import type {
     DecisionModelConfig,
     DecisionTestResult,
     FeedbackLogStatus,
+    LanguageToolConfig,
+    LanguageToolTestResult,
     Provider,
     Settings,
     Theme,
@@ -60,6 +67,17 @@
           adjudicateDisagreements: false,
         },
   );
+  let languagetool = $state<LanguageToolConfig>(
+    initial?.languagetool
+      ? {
+          enabled: Boolean(initial.languagetool.enabled),
+          baseUrl: initial.languagetool.baseUrl || "http://localhost:8010",
+        }
+      : { enabled: false, baseUrl: "http://localhost:8010" },
+  );
+  let ltTestRunning = $state(false);
+  let ltTestResult = $state<LanguageToolTestResult | null>(null);
+  let ltTestRequestId = 0;
   let theme = $state<Theme>(initial?.theme ?? "system");
   let feedbackLogEnabled = $state<boolean>(initial?.feedbackLogEnabled ?? false);
   let feedbackStatus = $state<FeedbackLogStatus | null>(null);
@@ -414,6 +432,37 @@
     }
   }
 
+  async function runLanguageToolTest(): Promise<void> {
+    const requestId = ++ltTestRequestId;
+    ltTestRunning = true;
+    ltTestResult = null;
+    try {
+      const result = await testLanguageTool(
+        languagetool.baseUrl.trim(),
+        Math.min(requestTimeoutSec, 15),
+      );
+      if (requestId !== ltTestRequestId) {
+        return;
+      }
+      ltTestResult = result;
+    } catch (error) {
+      if (requestId !== ltTestRequestId) {
+        return;
+      }
+      ltTestResult = {
+        ok: false,
+        software: null,
+        elapsedMs: null,
+        explanation: "The LanguageTool test failed.",
+        message: messageOf(error),
+      };
+    } finally {
+      if (requestId === ltTestRequestId) {
+        ltTestRunning = false;
+      }
+    }
+  }
+
   async function save(): Promise<void> {
     saveError = null;
     const seen = new Set<string>();
@@ -466,6 +515,10 @@
         model: decision.model.trim(),
         fallbackToMainModel: Boolean(decision.fallbackToMainModel),
         adjudicateDisagreements: Boolean(decision.adjudicateDisagreements),
+      },
+      languagetool: {
+        enabled: languagetool.enabled,
+        baseUrl: languagetool.baseUrl.trim() || "http://localhost:8010",
       },
       theme,
       valePath,
@@ -891,6 +944,79 @@
       </section>
 
       <section class="section">
+        <h3>LanguageTool (self-hosted)</h3>
+        <label class="toggle-row">
+          <input
+            type="checkbox"
+            checked={languagetool.enabled}
+            onchange={(event) => {
+              languagetool.enabled = (
+                event.currentTarget as HTMLInputElement
+              ).checked;
+              ltTestResult = null;
+            }}
+          />
+          <span>Use a local LanguageTool server</span>
+        </label>
+        <p class="section-note">
+          Checks en-GB locally for editor underlines, verification, and Stage 8 disagreement adjudication. Never injected into the rewrite prompt; public cloud URLs are blocked.
+        </p>
+        <div class="lt-row">
+          <label class="model-field">
+            <span>Server URL</span>
+            <div class="model-picker">
+              <input
+                id="languagetool-url"
+                type="text"
+                value={languagetool.baseUrl}
+                disabled={!languagetool.enabled}
+                placeholder="http://localhost:8010"
+                autocomplete="off"
+                spellcheck="false"
+                oninput={(event) => {
+                  languagetool.baseUrl = (
+                    event.currentTarget as HTMLInputElement
+                  ).value;
+                  ltTestResult = null;
+                }}
+              />
+              <button
+                type="button"
+                class="ghost test"
+                disabled={!languagetool.enabled ||
+                  !languagetool.baseUrl.trim() ||
+                  ltTestRunning}
+                onclick={() => void runLanguageToolTest()}
+              >
+                {ltTestRunning ? "Testing…" : "Test"}
+              </button>
+            </div>
+          </label>
+          {#if languagetool.enabled && ltTestResult}
+            <div
+              class="field-note test-result {ltTestResult.ok ? 'ok' : 'error'}"
+              role="status"
+            >
+              {#if ltTestResult.ok}
+                <span>
+                  {ltTestResult.software ?? "LanguageTool"} answered in {formatDecisionDuration(
+                    ltTestResult.elapsedMs ?? 0,
+                  )}.
+                </span>
+              {:else}
+                <span>
+                  {ltTestResult.explanation ?? "Couldn't reach LanguageTool."}
+                </span>
+                {#if ltTestResult.message}
+                  <span class="server-message">{ltTestResult.message}</span>
+                {/if}
+              {/if}
+            </div>
+          {/if}
+        </div>
+      </section>
+
+      <section class="section">
         <h3>Personal dictionary</h3>
         <p class="section-note">
           Stored one term per line in ~/.config/proofread/dictionary.txt and merged into Harper immediately.
@@ -1195,6 +1321,16 @@
     grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1.5fr) auto;
     gap: 0.75rem;
     align-items: end;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg-raised);
+  }
+
+  .lt-row {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
     padding: 10px;
     border: 1px solid var(--border);
     border-radius: 7px;

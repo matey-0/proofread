@@ -144,11 +144,12 @@ fn spans_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> 
     }
 }
 
-/// Harper beats Vale when two fixes overlap.
+/// Harper beats LanguageTool and Vale when two fixes overlap on a hunk.
 fn correction_priority(source: DiagnosticSource) -> u8 {
     match source {
         DiagnosticSource::Harper => 0,
-        DiagnosticSource::Vale => 1,
+        DiagnosticSource::LanguageTool => 1,
+        DiagnosticSource::Vale => 2,
     }
 }
 
@@ -2136,7 +2137,7 @@ pub fn is_substantive_verification_diagnostic(diagnostic: &Diagnostic) -> bool {
         }
     }
     match diagnostic.source {
-        DiagnosticSource::Harper => {
+        DiagnosticSource::Harper | DiagnosticSource::LanguageTool => {
             matches!(diagnostic.category, Category::Spelling | Category::Grammar)
                 && matches!(
                     diagnostic.severity,

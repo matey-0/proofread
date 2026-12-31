@@ -10,7 +10,7 @@ use crate::analysis::repetition::RepetitionReviewItem;
 use crate::analysis::stats::sentence_spans;
 use crate::analysis::voice::VoiceStats;
 use crate::diff::{Correction, group_corrections_by_sentence};
-use crate::lint::{Category, Diagnostic};
+use crate::lint::{Category, Diagnostic, DiagnosticSource};
 use crate::offsets::utf16_to_byte;
 
 /// Fixed copy-editing principles adopted from Stage 3 (variant d): fix errors
@@ -85,15 +85,18 @@ fn format_diagnostic(diagnostic: &Diagnostic, text: &str) -> String {
 /// changes. Capitalisation diagnostics are also excluded: the LLM handles
 /// sentence-initial capitals directly, whereas a capitalisation hint on a
 /// real-word typo (for example `tithes` intended as `This`) validates the
-/// wrong word and prevents contextual recovery.
+/// wrong word and prevents contextual recovery. Self-hosted LanguageTool
+/// findings are also excluded from rewrite grounding (used only for UI
+/// underlines, Stage E verification, and Stage 8 disagreement adjudication).
 pub fn grounding_diagnostics(diagnostics: &[Diagnostic]) -> Vec<&Diagnostic> {
     diagnostics
         .iter()
         .filter(|diagnostic| {
-            !matches!(
-                diagnostic.category,
-                Category::Style | Category::Capitalisation
-            )
+            diagnostic.source != DiagnosticSource::LanguageTool
+                && !matches!(
+                    diagnostic.category,
+                    Category::Style | Category::Capitalisation
+                )
         })
         .collect()
 }
@@ -969,6 +972,23 @@ Lists without a final conjunction are intentional. The Oxford comma rule applies
         // A document with ONLY a capitalisation diagnostic produces no grounding block.
         let cap_only = build_system_prompt("", true, "tithes is a sentence.", &diagnostics[..1]);
         assert!(!cap_only.contains("A rule-based checker found these issues."));
+
+        // Self-hosted LanguageTool diagnostics never enter rewrite grounding.
+        let lt_only = vec![Diagnostic {
+            source: DiagnosticSource::LanguageTool,
+            start: 0,
+            end: 4,
+            category: Category::Grammar,
+            message: "Did you mean 'meet'?".to_owned(),
+            suggestions: vec![DiagnosticSuggestion {
+                label: "meet".to_owned(),
+                replacement: "meet".to_owned(),
+            }],
+            severity: Severity::Warning,
+            rule: Some("CONFUSION_RULE".to_owned()),
+        }];
+        let lt_prompt = build_system_prompt("", true, "meat at noon.", &lt_only);
+        assert!(!lt_prompt.contains("A rule-based checker found these issues."));
     }
 
     #[test]

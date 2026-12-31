@@ -167,7 +167,11 @@
           ? diagnostic.rule
             ? `Vale · ${diagnostic.rule}`
             : "Vale"
-          : "Harper";
+          : diagnostic.source === "languagetool"
+            ? diagnostic.rule
+              ? `LanguageTool · ${diagnostic.rule}`
+              : "LanguageTool"
+            : "Harper";
       const actions = diagnostic.suggestions.map((suggestion) => ({
         name: suggestion.label,
         apply(targetView: EditorView, actionFrom: number, actionTo: number) {
@@ -178,7 +182,11 @@
           targetView.focus();
         },
       }));
-      if (diagnostic.source === "harper" && diagnostic.category === "spelling") {
+      if (
+        (diagnostic.source === "harper" ||
+          diagnostic.source === "languagetool") &&
+        diagnostic.category === "spelling"
+      ) {
         const flagged = editor.state.doc.sliceString(from, to).trim();
         if (
           flagged.length >= 2 &&
@@ -254,14 +262,23 @@
       applyDiagnostics(editor, result.diagnostics);
       let harperCount = 0;
       let valeCount = 0;
+      let languagetoolCount = 0;
       for (const diagnostic of result.diagnostics) {
         if (diagnostic.source === "harper") {
           harperCount += 1;
+        } else if (diagnostic.source === "languagetool") {
+          languagetoolCount += 1;
         } else {
           valeCount += 1;
         }
       }
-      app.setLintResult(harperCount, valeCount, result.valeNotice ?? null);
+      app.setLintResult(
+        harperCount,
+        valeCount,
+        result.valeNotice ?? null,
+        languagetoolCount,
+        result.languagetoolNotice ?? null,
+      );
     } catch (error) {
       if (token !== activeRequest || view !== editor) {
         return;

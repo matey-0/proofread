@@ -23,6 +23,7 @@ pub fn run() {
             commands::lint,
             commands::list_models,
             commands::test_decision_model,
+            commands::test_languagetool,
             commands::analyze_text,
             commands::cancel_analysis,
             commands::run_style_analysis,

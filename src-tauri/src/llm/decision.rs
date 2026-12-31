@@ -904,14 +904,20 @@ pub struct DisagreementCandidate {
 fn source_label(source: DiagnosticSource) -> &'static str {
     match source {
         DiagnosticSource::Harper => "Harper",
+        DiagnosticSource::LanguageTool => "LanguageTool",
         DiagnosticSource::Vale => "Vale",
     }
 }
 
-fn diagnostic_source_priority(source: DiagnosticSource) -> u8 {
-    match source {
-        DiagnosticSource::Harper => 0,
-        DiagnosticSource::Vale => 1,
+fn diagnostic_source_priority(source: DiagnosticSource, category: Category) -> u8 {
+    match (source, category) {
+        // LanguageTool's grammar/confusables engine outranks Harper on Grammar;
+        // Harper's UK dictionary + personal dictionary outranks LT on Spelling.
+        (DiagnosticSource::LanguageTool, Category::Grammar) => 0,
+        (DiagnosticSource::Harper, Category::Grammar) => 1,
+        (DiagnosticSource::Harper, _) => 0,
+        (DiagnosticSource::LanguageTool, _) => 1,
+        (DiagnosticSource::Vale, _) => 2,
     }
 }
 
@@ -1034,10 +1040,11 @@ pub fn select_disagreements(
     }
 
     // Rank highest-priority diagnostics first so overlapping findings keep one
-    // authoritative linter suggestion (Harper > Vale, Spelling > Grammar).
+    // authoritative linter suggestion (LT > Harper on Grammar, Harper > LT on
+    // Spelling, both > Vale).
     qualifying.sort_by_key(|(diag, _, _, _, _)| {
         (
-            diagnostic_source_priority(diag.source),
+            diagnostic_source_priority(diag.source, diag.category),
             diagnostic_category_priority(diag.category),
             std::cmp::Reverse(diag.end - diag.start),
             diag.start,

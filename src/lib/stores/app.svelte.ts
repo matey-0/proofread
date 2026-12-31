@@ -112,6 +112,7 @@ export class AppStore {
   ready = $state(false);
   harperCount = $state(0);
   valeCount = $state(0);
+  languagetoolCount = $state(0);
   valeNotice = $state<string | null>(null);
   inputText = $state("");
   inputSelection = $state<SelectionRange | null>(null);
@@ -471,6 +472,7 @@ export class AppStore {
     this.applyDerivedState(emptyDerivedState());
     this.harperCount = 0;
     this.valeCount = 0;
+    this.languagetoolCount = 0;
     this.valeNotice = null;
     this.decisionStatus = emptyDecisionStatus();
     this.error = null;
@@ -1681,19 +1683,35 @@ export class AppStore {
     void this.checkEndpointHealth();
   }
 
-  setLintCounts(harperCount: number, valeCount: number): void {
+  setLintCounts(
+    harperCount: number,
+    valeCount: number,
+    languagetoolCount = 0,
+  ): void {
     this.harperCount = harperCount;
     this.valeCount = valeCount;
+    this.languagetoolCount = languagetoolCount;
   }
 
-  setLintResult(harperCount: number, valeCount: number, valeNotice: string | null): void {
+  setLintResult(
+    harperCount: number,
+    valeCount: number,
+    valeNotice: string | null,
+    languagetoolCount = 0,
+    languagetoolNotice: string | null = null,
+  ): void {
     this.harperCount = harperCount;
     this.valeCount = valeCount;
-    if (valeNotice === null) {
+    this.languagetoolCount = languagetoolCount;
+    const notice = [valeNotice, languagetoolNotice]
+      .filter((item): item is string => Boolean(item && item.trim().length > 0))
+      .join(" ");
+    const combined = notice.length > 0 ? notice : null;
+    if (combined === null) {
       this.valeNotice = null;
       this.dismissedValeNotice = null;
-    } else if (valeNotice !== this.dismissedValeNotice) {
-      this.valeNotice = valeNotice;
+    } else if (combined !== this.dismissedValeNotice) {
+      this.valeNotice = combined;
     }
   }
 

@@ -6,6 +6,7 @@ import type {
   ExplanationResult,
   FeedbackEntryInput,
   FeedbackLogStatus,
+  LanguageToolTestResult,
   LintResult,
   LocalAnalysis,
   Provider,
@@ -43,6 +44,16 @@ export function testDecisionModel(
   return invoke<DecisionTestResult>("test_decision_model", {
     provider,
     model,
+    timeoutSec,
+  });
+}
+
+export function testLanguageTool(
+  baseUrl: string,
+  timeoutSec: number,
+): Promise<LanguageToolTestResult> {
+  return invoke<LanguageToolTestResult>("test_languagetool", {
+    baseUrl,
     timeoutSec,
   });
 }

@@ -12,6 +12,8 @@ pub const SETTINGS_FILE: &str = "settings.json";
 pub const DEFAULT_PROVIDER_ID: &str = "ollama";
 /// Default LLM base URL shipped on first run.
 pub const DEFAULT_BASE_URL: &str = "http://localhost:11434";
+/// Default self-hosted LanguageTool server URL shipped on first run.
+pub const DEFAULT_LANGUAGETOOL_URL: &str = "http://localhost:8010";
 /// Default proofreading instructions sent with every request.
 pub const DEFAULT_CONTEXT: &str = "Use Oxford commas";
 /// Maximum number of characters the context box accepts.
@@ -91,6 +93,25 @@ impl Default for DecisionModelConfig {
     }
 }
 
+/// Optional self-hosted LanguageTool configuration (`en-GB`, local/LAN only).
+/// Off by default; never injected into the rewrite prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export, export_to = "types.ts", rename_all = "camelCase")]
+pub struct LanguageToolConfig {
+    pub enabled: bool,
+    pub base_url: String,
+}
+
+impl Default for LanguageToolConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: DEFAULT_LANGUAGETOOL_URL.to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "types.ts", rename_all = "camelCase")]
@@ -99,6 +120,7 @@ pub struct Settings {
     pub provider: String,
     pub model: String,
     pub decision_model: DecisionModelConfig,
+    pub languagetool: LanguageToolConfig,
     pub theme: Theme,
     pub vale_path: Option<String>,
     pub request_timeout_sec: u32,
@@ -118,6 +140,7 @@ impl Default for Settings {
             provider: DEFAULT_PROVIDER_ID.to_owned(),
             model: String::new(),
             decision_model: DecisionModelConfig::default(),
+            languagetool: LanguageToolConfig::default(),
             theme: Theme::System,
             vale_path: None,
             request_timeout_sec: 120,
@@ -151,6 +174,7 @@ struct SettingsWire {
     provider: Option<String>,
     model: Option<String>,
     decision_model: Option<DecisionModelConfig>,
+    languagetool: Option<LanguageToolConfig>,
     theme: Option<Theme>,
     vale_path: Option<String>,
     request_timeout_sec: Option<u32>,
@@ -183,6 +207,7 @@ impl<'de> Deserialize<'de> for Settings {
             provider,
             model,
             decision_model: wire.decision_model.unwrap_or(defaults.decision_model),
+            languagetool: wire.languagetool.unwrap_or(defaults.languagetool),
             theme: wire.theme.unwrap_or(defaults.theme),
             vale_path: wire.vale_path,
             request_timeout_sec: wire
@@ -351,6 +376,10 @@ mod tests {
                     "enabled": false,
                     "provider": "ollama",
                     "model": ""
+                },
+                "languagetool": {
+                    "enabled": false,
+                    "baseUrl": "http://localhost:8010"
                 },
                 "theme": "system",
                 "valePath": null,
@@ -527,9 +556,13 @@ mod tests {
 
         assert_eq!(load_settings(&dir).unwrap(), settings);
 
-        // fallback_to_main_model and adjudicate_disagreements roundtrip when enabled.
+        // fallback_to_main_model, adjudicate_disagreements, and languagetool roundtrip when enabled.
         settings.decision_model.fallback_to_main_model = true;
         settings.decision_model.adjudicate_disagreements = true;
+        settings.languagetool = LanguageToolConfig {
+            enabled: true,
+            base_url: "http://127.0.0.1:8010".to_owned(),
+        };
         save_settings(&dir, &settings).unwrap();
         assert_eq!(load_settings(&dir).unwrap(), settings);
     }

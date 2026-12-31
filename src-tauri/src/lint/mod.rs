@@ -1,8 +1,10 @@
 pub mod dictionary;
 pub mod harper;
+pub mod languagetool;
 pub mod vale;
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -10,6 +12,7 @@ use ts_rs::TS;
 use crate::settings::Settings;
 
 const VALE_CONFIG: &str = "vale/default-uk.ini";
+const LANGUAGETOOL_LIVE_TIMEOUT_SECS: u64 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
@@ -17,6 +20,9 @@ const VALE_CONFIG: &str = "vale/default-uk.ini";
 pub enum DiagnosticSource {
     Harper,
     Vale,
+    #[serde(rename = "languagetool")]
+    #[ts(rename = "languagetool")]
+    LanguageTool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -67,9 +73,11 @@ pub struct Diagnostic {
 pub struct LintResult {
     pub diagnostics: Vec<Diagnostic>,
     pub vale_notice: Option<String>,
+    #[serde(default)]
+    pub languagetool_notice: Option<String>,
 }
 
-/// Run the enabled linters against `text`.
+/// Run the local in-process/CLI linters (Harper + Vale) synchronously against `text`.
 ///
 /// Harper and Vale are independent: a missing or failing Vale installation
 /// produces a notice and never prevents Harper diagnostics from being
@@ -98,7 +106,47 @@ pub fn lint_text(config_dir: &Path, text: &str, settings: &Settings) -> LintResu
     LintResult {
         diagnostics,
         vale_notice,
+        languagetool_notice: None,
     }
+}
+
+/// Run all enabled linters against `text`, including the optional local
+/// LanguageTool server when `settings.languagetool.enabled` is true.
+/// Failures from LanguageTool surface as `languagetool_notice` and never block
+/// Harper or Vale diagnostics.
+pub async fn lint_text_async(config_dir: &Path, text: &str, settings: &Settings) -> LintResult {
+    let dir_owned = config_dir.to_path_buf();
+    let text_owned = text.to_owned();
+    let sync_settings = settings.clone();
+    let local_future = tauri::async_runtime::spawn_blocking(move || {
+        lint_text(&dir_owned, &text_owned, &sync_settings)
+    });
+
+    let lt_future = async {
+        if !settings.languagetool.enabled {
+            return Ok(Vec::new());
+        }
+        let dict = dictionary::load_dictionary(config_dir).unwrap_or_default();
+        let timeout = Duration::from_secs(
+            u64::from(settings.request_timeout_sec.max(1)).min(LANGUAGETOOL_LIVE_TIMEOUT_SECS),
+        );
+        languagetool::lint(&settings.languagetool.base_url, text, &dict, timeout).await
+    };
+
+    let (local_res, lt_res) = tokio::join!(local_future, lt_future);
+    let mut result = local_res.unwrap_or(LintResult {
+        diagnostics: Vec::new(),
+        vale_notice: None,
+        languagetool_notice: None,
+    });
+    match lt_res {
+        Ok(lt_diags) => result.diagnostics.extend(lt_diags),
+        Err(notice) => result.languagetool_notice = Some(notice),
+    }
+    result
+        .diagnostics
+        .sort_by_key(|diagnostic| (diagnostic.start, diagnostic.end));
+    result
 }
 
 #[cfg(test)]
