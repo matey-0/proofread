@@ -812,6 +812,7 @@ pub fn diff_corrections(
 
     apply_protected_span_guards(original, &mut corrections);
     apply_sanity_guards(original, &mut corrections);
+    apply_substantive_deletion_warnings(original, &mut corrections);
 
     let groups = group_corrections_by_sentence(original, &corrections);
     DiffResult {
@@ -1859,6 +1860,212 @@ pub fn apply_sanity_guards(original: &str, corrections: &mut [Correction]) {
                 push_unique_warning(&mut correction.warnings, warning.clone());
             }
         }
+    }
+}
+
+fn is_deletion_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "but"
+            | "nor"
+            | "yet"
+            | "so"
+            | "if"
+            | "as"
+            | "at"
+            | "by"
+            | "for"
+            | "from"
+            | "in"
+            | "into"
+            | "of"
+            | "on"
+            | "onto"
+            | "to"
+            | "with"
+            | "about"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "which"
+            | "who"
+            | "whom"
+            | "whose"
+            | "where"
+            | "when"
+            | "while"
+            | "is"
+            | "am"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "have"
+            | "has"
+            | "had"
+            | "do"
+            | "does"
+            | "did"
+            | "will"
+            | "would"
+            | "shall"
+            | "should"
+            | "can"
+            | "could"
+            | "may"
+            | "might"
+            | "must"
+            | "it"
+            | "its"
+            | "it's"
+            | "he"
+            | "him"
+            | "his"
+            | "she"
+            | "her"
+            | "hers"
+            | "they"
+            | "them"
+            | "their"
+            | "theirs"
+            | "we"
+            | "us"
+            | "our"
+            | "ours"
+            | "you"
+            | "your"
+            | "yours"
+            | "i"
+            | "me"
+            | "my"
+            | "mine"
+            | "well"
+            | "also"
+            | "now"
+            | "then"
+            | "just"
+            | "very"
+            | "really"
+            | "quite"
+            | "too"
+            | "only"
+            | "even"
+            | "still"
+            | "here"
+            | "there"
+            | "not"
+            | "no"
+    )
+}
+
+fn normalized_words(text: &str) -> Vec<String> {
+    tokenize(text)
+        .into_iter()
+        .filter(|t| t.kind == TokenKind::Word)
+        .map(|t| {
+            t.text
+                .chars()
+                .map(normalize_char)
+                .flat_map(char::to_lowercase)
+                .collect()
+        })
+        .collect()
+}
+
+fn shares_word_stem(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_chars: Vec<char> = a.chars().filter(|c| c.is_alphabetic()).collect();
+    let b_chars: Vec<char> = b.chars().filter(|c| c.is_alphabetic()).collect();
+    let common = a_chars
+        .iter()
+        .zip(b_chars.iter())
+        .take_while(|(x, y)| x == y)
+        .count();
+    common >= 4
+}
+
+fn is_immediate_phrase_duplicate(original: &str, start: usize, end: usize, words: &[String]) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    let before = normalized_words(&original[..start]);
+    if before.len() >= words.len() && before[before.len() - words.len()..] == *words {
+        return true;
+    }
+    let after = normalized_words(&original[end..]);
+    after.len() >= words.len() && after[..words.len()] == *words
+}
+
+/// Content words dropped by a net-deletion hunk (net word loss >= 2).
+///
+/// Function/stop words, words retained under a shared stem in `replacement`
+/// (e.g. `provided` -> `providing`), and verbatim immediate phrase duplicates
+/// are excluded so only substantive phrase drops surface.
+pub(crate) fn substantive_dropped_words(orig: &str, replacement: &str) -> Vec<String> {
+    let orig_words = normalized_words(orig);
+    let rep_words = normalized_words(replacement);
+    if orig_words.len() < rep_words.len() + 2 {
+        return Vec::new();
+    }
+    let mut dropped = Vec::new();
+    for word in orig_words {
+        if !word.chars().any(char::is_alphabetic) || is_deletion_stopword(&word) {
+            continue;
+        }
+        if rep_words.iter().any(|rep| shares_word_stem(&word, rep)) {
+            continue;
+        }
+        if !dropped.contains(&word) {
+            dropped.push(word);
+        }
+    }
+    dropped
+}
+
+/// True when a hunk drops at least two substantive content words (net loss of
+/// at least two words). Used both for the informational warning chip and to
+/// prioritise substantive deletions in the optional decision check.
+pub(crate) fn is_substantive_deletion(orig: &str, replacement: &str) -> bool {
+    substantive_dropped_words(orig, replacement).len() >= 2
+}
+
+/// Attach a lightweight informational warning chip (without auto-rejecting)
+/// when an edit drops at least two substantive content words (for example
+/// dropping `"or invested time"` from a list).
+pub fn apply_substantive_deletion_warnings(original: &str, corrections: &mut [Correction]) {
+    for correction in corrections.iter_mut() {
+        let dropped = substantive_dropped_words(&correction.orig, &correction.replacement);
+        if dropped.len() < 2 {
+            continue;
+        }
+        let start = utf16_to_byte(original, correction.orig_start);
+        let end = utf16_to_byte(original, correction.orig_end);
+        let orig_words = normalized_words(&correction.orig);
+        if start <= end
+            && end <= original.len()
+            && is_immediate_phrase_duplicate(original, start, end, &orig_words)
+        {
+            continue;
+        }
+        let shown: Vec<String> = dropped
+            .iter()
+            .take(4)
+            .map(|word| format!("“{word}”"))
+            .collect();
+        let suffix = if dropped.len() > 4 { ", …" } else { "" };
+        push_unique_warning(
+            &mut correction.warnings,
+            format!("Drops substantive words ({}{suffix}) — check meaning.", shown.join(", ")),
+        );
     }
 }
 
@@ -3244,5 +3451,50 @@ mod tests {
             rule: Some("Custom.Agreement".to_owned()),
         };
         assert!(is_substantive_verification_diagnostic(&vale_err));
+    }
+
+    #[test]
+    fn substantive_deletion_warning_flags_dropped_list_items_without_auto_rejecting() {
+        let original = "You expect something in return for your time, be that skill or invested time, humor, an escape.";
+        let corrected = "You expect something in return for your time, be that skill, humour, or an escape.";
+        let diff = diff_corrections(original, corrected, &[]);
+        let flagged: Vec<&Correction> = diff
+            .corrections
+            .iter()
+            .filter(|c| {
+                c.warnings
+                    .iter()
+                    .any(|w| w.contains("Drops substantive words"))
+            })
+            .collect();
+        assert_eq!(flagged.len(), 1, "{:?}", diff.corrections);
+        assert!(!flagged[0].guard_rejected);
+        assert!(flagged[0].warnings[0].contains("“invested”"));
+        assert!(flagged[0].warnings[0].contains("“time”"));
+
+        // Function-word / inflection tightening and immediate duplicates stay quiet.
+        let tightening = diff_corrections(
+            "She wrote essays, where she provided original thought, in the current situation as it is now.",
+            "She wrote essays, providing original thought, in the current situation.",
+            &[],
+        );
+        assert!(
+            tightening.corrections.iter().all(|c| c.warnings.is_empty()),
+            "{:?}",
+            tightening.corrections
+        );
+
+        let dup = diff_corrections(
+            "A big red car, big red car rolled past.",
+            "A big red car rolled past.",
+            &[],
+        );
+        assert!(
+            dup.corrections
+                .iter()
+                .all(|c| c.warnings.iter().all(|w| !w.contains("Drops substantive words"))),
+            "{:?}",
+            dup.corrections
+        );
     }
 }

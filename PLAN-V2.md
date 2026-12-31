@@ -13,7 +13,7 @@ Stages 1–6 in `PLAN.md` are complete. This file tracks follow-up work for the 
 
 ---
 
-## Stage 7: Live calibration & baseline refresh (`gemma4 26b` + `d3:mini`)
+## Stage 7: Live calibration & baseline refresh (`gemma4 26b` + `d3:mini`) (complete)
 
 Measure the full Stage 6 app as shipped before adding new moving parts.
 

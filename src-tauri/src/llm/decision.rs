@@ -32,12 +32,19 @@ use super::json;
 use super::prompts::{self, DecisionPromptItem};
 
 /// Mark a sentence group's eligible corrections optional at or above this
-/// "changes author's meaning?" probability (confident yeses only).
-pub const MEANING_CHANGE_THRESHOLD: f64 = 0.70;
+/// "changes author's meaning?" probability (calibrated in Stage 7 against
+/// `d3:mini` on 24 controlled cases + 58 real baseline edits: 0% FP, F1 0.800).
+pub const MEANING_CHANGE_THRESHOLD: f64 = 0.60;
 
 /// Maximum number of changed sentence groups batched into one `/v1/systemone`
-/// request before falling back to single-item requests if unsupported.
-pub const DECISION_BATCH_SIZE: usize = 6;
+/// request. Stage 7 live calibration on FastFlowLM `d3:mini` showed single-item
+/// requests (`1`) are ~2x faster than batch-6 (516 ms/item vs 1,053–1,295 ms/item)
+/// and eliminate cross-sentence score drift (up to ±0.33).
+pub const DECISION_BATCH_SIZE: usize = 1;
+
+/// Maximum number of large sentence rewrites batched into one chat completion
+/// when using the optional main-model JSON critic fallback.
+pub const MEANING_CRITIC_BATCH_SIZE: usize = 6;
 
 /// Minimum changed words in a sentence group for the lightweight main-model
 /// JSON critic fallback to inspect it.
@@ -323,7 +330,8 @@ fn classify_change(orig: &str, replacement: &str) -> Option<(ChangeKind, usize)>
     if old_words == 0 && new_words == 0 {
         return None;
     }
-    let kind = if old_words > 0 && new_words == 0 {
+    let kind = if (old_words > 0 && new_words == 0) || diff::is_substantive_deletion(orig, replacement)
+    {
         ChangeKind::Deletion
     } else if old_words == 0 && new_words > 0 {
         ChangeKind::Insertion
@@ -598,6 +606,35 @@ pub async fn check_optional_corrections_detailed<F>(
     diagnostics: &[Diagnostic],
     timeout: Duration,
     cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<DecisionCheckOutcome, DecisionCheckFailure>
+where
+    F: FnMut(u32, u32) + Send,
+{
+    check_optional_corrections_with_batch_size(
+        provider,
+        model,
+        original,
+        diff_result,
+        diagnostics,
+        timeout,
+        DECISION_BATCH_SIZE,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_optional_corrections_with_batch_size<F>(
+    provider: &Provider,
+    model: &str,
+    original: &str,
+    diff_result: &DiffResult,
+    diagnostics: &[Diagnostic],
+    timeout: Duration,
+    batch_size: usize,
+    cancel: &CancellationToken,
     mut on_progress: F,
 ) -> Result<DecisionCheckOutcome, DecisionCheckFailure>
 where
@@ -616,8 +653,9 @@ where
     let mut answers = HashMap::with_capacity(candidates.len());
     let mut completed = 0u32;
     let mut batching_supported = true;
+    let effective_batch = batch_size.max(1);
 
-    for chunk in candidates.chunks(DECISION_BATCH_SIZE) {
+    for chunk in candidates.chunks(effective_batch) {
         if cancel.is_cancelled() {
             return Err(DecisionCheckFailure {
                 checked: completed,
@@ -749,7 +787,7 @@ where
     let system_prompt = prompts::build_meaning_critic_system_prompt();
     let schema = prompts::meaning_critic_response_schema();
 
-    for chunk in candidates.chunks(DECISION_BATCH_SIZE) {
+    for chunk in candidates.chunks(MEANING_CRITIC_BATCH_SIZE) {
         if cancel.is_cancelled() {
             return Err(DecisionCheckFailure {
                 checked: completed,
@@ -1049,8 +1087,8 @@ mod tests {
         ];
         let answers = HashMap::from([
             ("low".to_owned(), 0.25),
-            ("just-below".to_owned(), 0.69),
-            ("at-threshold".to_owned(), 0.70),
+            ("just-below".to_owned(), 0.59),
+            ("at-threshold".to_owned(), 0.60),
             ("high".to_owned(), 0.92),
         ]);
         apply_decision_answers(&mut corrections, &answers);
@@ -1058,12 +1096,26 @@ mod tests {
         assert!(!corrections[1].optional);
         assert!(corrections[2].optional);
         assert!(corrections[3].optional);
-        assert!(!should_mark_optional(0.699));
-        assert!(should_mark_optional(0.70));
+        assert!(!should_mark_optional(0.599));
+        assert!(should_mark_optional(0.60));
     }
 
     #[test]
-    fn check_optional_corrections_batches_sentence_groups_and_reports_progress() {
+    fn substantive_net_deletions_sort_with_deletion_priority() {
+        let corrections = vec![
+            correction("replacement", 0, 1, "alpha beta", "gamma delta"),
+            correction("insertion", 0, 1, "", "extra words"),
+            correction("sub-del", 0, 1, "or invested time", ", humour"),
+        ];
+        let ids: Vec<String> = select_decision_indices(&corrections, &[])
+            .into_iter()
+            .map(|index| corrections[index].id.clone())
+            .collect();
+        assert_eq!(ids, vec!["sub-del", "insertion", "replacement"]);
+    }
+
+    #[test]
+    fn check_optional_corrections_sends_calibrated_single_item_requests_and_reports_progress() {
         let original = "Alpha beta gamma. Delta epsilon zeta.";
         let corrections = vec![
             correction("hunk-1", 0, 16, "Alpha beta gamma", ""),
@@ -1085,22 +1137,23 @@ mod tests {
             let state: serde_json::Value =
                 serde_json::from_str(body["state"].as_str().unwrap()).unwrap();
             let changes = state["changes"].as_array().unwrap();
-            assert_eq!(changes.len(), 2);
+            assert_eq!(changes.len(), 1);
             let questions = body["questions"].as_object().unwrap();
-            assert_eq!(questions.len(), 2);
-            for change in changes {
-                let id = change["id"].as_str().unwrap();
-                assert_eq!(questions[id]["type"], "noul");
-                assert_eq!(
-                    questions[id]["instructions"],
-                    prompts::decision_instructions(id)
-                );
-            }
+            assert_eq!(questions.len(), 1);
+            let id = changes[0]["id"].as_str().unwrap();
+            assert_eq!(questions[id]["type"], "noul");
+            assert_eq!(
+                questions[id]["instructions"],
+                prompts::decision_instructions(id)
+            );
             // Confident yes (0.85) on sent-1 flags meaning change; low (0.20)
             // on sent-2 keeps it pending.
+            let score = if id == "sent-1" { 0.85 } else { 0.20 };
             MockResponse::json(
                 200,
-                r#"{"model":"d1","answers":{"sent-1":{"type":"noul","noul":0.85},"sent-2":{"type":"noul","noul":0.20}},"usage":{}}"#,
+                &format!(
+                    r#"{{"model":"d1","answers":{{"{id}":{{"type":"noul","noul":{score}}}}},"usage":{{}}}}"#
+                ),
             )
         });
         let provider = Provider {
@@ -1120,14 +1173,14 @@ mod tests {
             |completed, total| progress.push((completed, total)),
         ))
         .unwrap();
-        assert_eq!(progress, vec![(0, 2), (2, 2)]);
+        assert_eq!(progress, vec![(0, 2), (1, 2), (2, 2)]);
         assert_eq!(updated.corrections.len(), 3);
         assert!(updated.corrections[0].optional);
         assert!(!updated.corrections[1].optional);
         assert!(!updated.corrections[2].optional);
         assert_eq!(updated.added_words, diff_result.added_words);
         assert_eq!(updated.removed_words, diff_result.removed_words);
-        assert_eq!(server.requests().len(), 1);
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[test]
@@ -1167,30 +1220,30 @@ mod tests {
             bearer_token: None,
         };
         let mut progress = Vec::new();
-        let updated = tauri::async_runtime::block_on(check_optional_corrections(
+        let outcome = tauri::async_runtime::block_on(check_optional_corrections_with_batch_size(
             &provider,
             "d1",
             original,
             &diff_result,
             &[],
             Duration::from_secs(2),
+            6,
             &CancellationToken::new(),
             |completed, total| progress.push((completed, total)),
         ))
         .unwrap();
         assert_eq!(progress, vec![(0, 2), (1, 2), (2, 2)]);
-        assert!(updated.corrections[0].optional);
-        assert!(!updated.corrections[1].optional);
+        assert!(outcome.updated.corrections[0].optional);
+        assert!(!outcome.updated.corrections[1].optional);
         // 1 rejected batch + 2 single-item fallbacks.
         assert_eq!(server.requests().len(), 3);
     }
 
     #[test]
-    fn check_optional_corrections_can_be_cancelled_between_batches() {
-        // 7 changed sentences -> 2 batches (6 + 1) so cancelling after batch 1 stops before batch 2.
-        let sentences: Vec<String> = (1..=7).map(|i| format!("Alpha beta{i} gamma.")).collect();
+    fn check_optional_corrections_can_be_cancelled_between_items() {
+        let sentences: Vec<String> = (1..=3).map(|i| format!("Alpha beta{i} gamma.")).collect();
         let original = sentences.join(" ");
-        let corrected = (1..=7)
+        let corrected = (1..=3)
             .map(|i| format!("One two{i} three."))
             .collect::<Vec<_>>()
             .join(" ");
@@ -1231,7 +1284,7 @@ mod tests {
             },
         ));
         assert_eq!(result, Err("Cancelled.".to_owned()));
-        assert_eq!(progress, vec![(0, 7), (6, 7)]);
+        assert_eq!(progress, vec![(0, 3), (1, 3)]);
         assert_eq!(server.requests().len(), 1);
     }
 
