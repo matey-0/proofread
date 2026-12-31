@@ -9,6 +9,10 @@
   const proofreadDisabled = $derived(
     app.inputText.trim().length === 0 || !app.settings,
   );
+  const depth = $derived(app.settings?.depth ?? "fast");
+  const depthDisabled = $derived(
+    !app.settings || app.isStreaming || app.isDecisionChecking,
+  );
 
   function onWindowPointerDown(event: PointerEvent): void {
     if (!app.optionsPopoverOpen || !optionsAnchor) {
@@ -89,6 +93,33 @@
         Stop
       </button>
     {/if}
+
+    <div
+      class="depth-toggle"
+      role="group"
+      aria-label="Proofread depth"
+    >
+      <button
+        type="button"
+        class="depth-option {depth === 'fast' ? 'active' : ''}"
+        aria-pressed={depth === "fast"}
+        disabled={depthDisabled}
+        title="Single pass with deterministic safety guards"
+        onclick={() => app.setDepth("fast")}
+      >
+        Fast
+      </button>
+      <button
+        type="button"
+        class="depth-option {depth === 'thorough' ? 'active' : ''}"
+        aria-pressed={depth === "thorough"}
+        disabled={depthDisabled}
+        title="Adds post-pass verification, optional decision checks, and a second-look pass on flagged edits"
+        onclick={() => app.setDepth("thorough")}
+      >
+        Thorough
+      </button>
+    </div>
 
     {#if app.inputText.length > 0}
       {#if clearArmed}
@@ -213,9 +244,45 @@
 
   .header-row > :global(button),
   .primary-wrap,
+  .depth-toggle,
   .header-divider,
   .options-anchor {
     flex-shrink: 0;
+  }
+
+  .depth-toggle {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 7px;
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+  }
+
+  .depth-option {
+    height: 24px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 12px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .depth-option:hover:not(:disabled) {
+    color: var(--text);
+  }
+
+  .depth-option.active {
+    background: var(--selection);
+    color: var(--text);
+  }
+
+  .depth-option:disabled {
+    opacity: 0.55;
+    cursor: default;
   }
 
   .primary-wrap {

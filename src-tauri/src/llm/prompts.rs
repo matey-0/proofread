@@ -265,6 +265,72 @@ pub fn build_chunk_user_message(
     message
 }
 
+/// Build the system prompt for Stage 10 Pass 2 targeted sentence auditing.
+///
+/// Used only on high-signal flagged sentence groups in Thorough mode (Stage 5
+/// guard rejections, substantive multi-word deletion warnings, or decision-model
+/// meaning-change flags).
+pub fn build_pass2_auditor_system_prompt(context: &str, has_neighbours: bool) -> String {
+    let mut prompt = String::from(
+        "You are a meticulous UK English copy-editor auditing a first-pass proofread.\n\
+         Return ONLY the final corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.\n\
+         You receive <original> (the author's text), <draft> (the first-pass proofread), and optional <notes> listing flagged safety or meaning checks.\n\
+         Your job is strictly to audit and repair:\n\
+         1. Fix clear errors that <draft> still missed (typos, real-word confusables, missing words, agreement or tense slips, or places where a typo was miscorrected into the wrong real word in context).\n\
+         2. Revert any edit in <draft> that altered the author's meaning, dropped substantive words, introduced repeated words, broke an intentional fragment or asyndetic list, or altered text inside direct quotations or titles.\n\
+         3. Do NOT rephrase, polish, or swap sound words in prose that is already accurate. If <draft> is already accurate, return <draft> unchanged.\n\
+         4. Preserve UK English, paragraph breaks, line breaks, em dashes, and quotation style.\n",
+    );
+    if has_neighbours {
+        prompt.push_str(
+            "In the user message, <before> and <after>, when present, are read-only neighbouring context. Do not repeat or edit them; return only the audited editable text.\n",
+        );
+    }
+    let context = context.trim();
+    if !context.is_empty() {
+        prompt.push_str("\nUser rules (highest priority, follow exactly): ");
+        prompt.push_str(context);
+        prompt.push('\n');
+    }
+    prompt
+}
+
+/// Build the user message for Stage 10 Pass 2 targeted sentence auditing.
+pub fn build_pass2_auditor_user_message(
+    original: &str,
+    draft: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+    notes: &[String],
+) -> String {
+    let mut message = String::new();
+    if let Some(before) = before.filter(|s| !s.trim().is_empty()) {
+        message.push_str("<before>\n");
+        message.push_str(before);
+        message.push_str("\n</before>\n");
+    }
+    message.push_str("<original>\n");
+    message.push_str(original);
+    message.push_str("\n</original>\n<draft>\n");
+    message.push_str(draft);
+    message.push_str("\n</draft>");
+    if !notes.is_empty() {
+        message.push_str("\n<notes>\n");
+        for note in notes {
+            message.push_str("- ");
+            message.push_str(note);
+            message.push('\n');
+        }
+        message.push_str("</notes>");
+    }
+    if let Some(after) = after.filter(|s| !s.trim().is_empty()) {
+        message.push_str("\n<after>\n");
+        message.push_str(after);
+        message.push_str("\n</after>");
+    }
+    message
+}
+
 /// System prompt for the on-demand Statistics tab readability assessment.
 /// The prompt defines the score bands and asks the model to weigh vocabulary,
 /// allusion, syntax and reader demands rather than sentence length alone.
@@ -1558,5 +1624,52 @@ Do not rewrite the text. Do not add markdown fences or commentary.";
         let item = &explanation["properties"]["reasons"]["items"];
         assert_eq!(item["required"], json!(["hunkId", "reason"]));
         assert_eq!(item["additionalProperties"], false);
+    }
+
+    #[test]
+    fn pass2_auditor_system_prompt_snapshot() {
+        let prompt = build_pass2_auditor_system_prompt("Use Oxford commas", true);
+        let expected = "\
+You are a meticulous UK English copy-editor auditing a first-pass proofread.
+Return ONLY the final corrected text. No preamble, no explanations, no markdown fences, no quotation marks added around the text.
+You receive <original> (the author's text), <draft> (the first-pass proofread), and optional <notes> listing flagged safety or meaning checks.
+Your job is strictly to audit and repair:
+1. Fix clear errors that <draft> still missed (typos, real-word confusables, missing words, agreement or tense slips, or places where a typo was miscorrected into the wrong real word in context).
+2. Revert any edit in <draft> that altered the author's meaning, dropped substantive words, introduced repeated words, broke an intentional fragment or asyndetic list, or altered text inside direct quotations or titles.
+3. Do NOT rephrase, polish, or swap sound words in prose that is already accurate. If <draft> is already accurate, return <draft> unchanged.
+4. Preserve UK English, paragraph breaks, line breaks, em dashes, and quotation style.
+In the user message, <before> and <after>, when present, are read-only neighbouring context. Do not repeat or edit them; return only the audited editable text.
+
+User rules (highest priority, follow exactly): Use Oxford commas
+";
+        assert_eq!(prompt, expected);
+    }
+
+    #[test]
+    fn pass2_auditor_user_message_snapshot() {
+        let msg = build_pass2_auditor_user_message(
+            "He wrote a quick draft.",
+            "He wrote a draft.",
+            Some("Earlier sentence."),
+            Some("Later sentence."),
+            &["Dropped qualifier.".to_owned()],
+        );
+        let expected = "\
+<before>
+Earlier sentence.
+</before>
+<original>
+He wrote a quick draft.
+</original>
+<draft>
+He wrote a draft.
+</draft>
+<notes>
+- Dropped qualifier.
+</notes>
+<after>
+Later sentence.
+</after>";
+        assert_eq!(msg, expected);
     }
 }

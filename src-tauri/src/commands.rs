@@ -17,9 +17,10 @@ use crate::llm::chunk::{self, ChunkCache, ChunkCacheKey};
 use crate::llm::client::{self, CancellationToken};
 use crate::llm::decision;
 use crate::llm::json::{self, ExplanationResult, ReadabilityAssessment, StyleAnalysis};
+use crate::llm::pass2;
 use crate::llm::prompts;
 use crate::llm::stream::retry_reason;
-use crate::settings::{self, Provider, Settings};
+use crate::settings::{self, ProofreadDepth, Provider, Settings};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +54,7 @@ pub struct LlmEvent {
     pub kind: LlmEventKind,
     pub text: Option<String>,
     pub message: Option<String>,
+    pub phase: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub chunk_index: Option<u32>,
@@ -74,6 +76,7 @@ impl LlmEvent {
             kind,
             text: None,
             message: None,
+            phase: None,
             provider: None,
             model: None,
             chunk_index: None,
@@ -105,6 +108,20 @@ impl LlmEvent {
 
     fn progress(run_id: u32, index: u32, total: u32) -> Self {
         Self::new(run_id, LlmEventKind::Progress).with_chunk(index, total)
+    }
+
+    fn phase(run_id: u32, label: &str) -> Self {
+        Self {
+            phase: Some(label.to_owned()),
+            ..Self::new(run_id, LlmEventKind::Progress)
+        }
+    }
+
+    fn phase_progress(run_id: u32, label: &str, index: u32, total: u32) -> Self {
+        Self {
+            phase: Some(label.to_owned()),
+            ..Self::new(run_id, LlmEventKind::Progress).with_chunk(index, total)
+        }
     }
 
     fn decision_progress(run_id: u32, completed: u32, total: u32) -> Self {
@@ -836,7 +853,20 @@ pub struct ProofreadOutcome {
     pub warning: Option<String>,
 }
 
-/// Result of the headless proofreading pipeline (Stages A, B, C and E).
+/// Decision check status captured inside Thorough mode before Pass 2 so we do
+/// not re-run meaning-change checks twice when Pass 2 leaves the draft unchanged.
+#[derive(Debug, Clone)]
+enum PreDecisionState {
+    NotRun,
+    Checked(u32),
+    Failed {
+        explanation: String,
+        message: String,
+    },
+}
+
+/// Result of the headless proofreading pipeline (Stages A, B, C, and in
+/// Thorough mode Stage E verification and Pass 2 targeted sentence repair).
 #[derive(Debug)]
 pub struct ProofreadResult {
     pub corrected: String,
@@ -846,6 +876,10 @@ pub struct ProofreadResult {
     pub total_ms: u32,
     pub warning: Option<String>,
     pub vale_notice: Option<String>,
+    /// True when Pass 2 modified the Pass 1 draft.
+    pub pass2_changed: bool,
+    /// Pre-Pass-2 meaning-change decision state when already run in Thorough mode.
+    pre_decision: PreDecisionState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -874,10 +908,25 @@ async fn lint_for_proofread(settings: &Settings, text: &str) -> (Vec<Diagnostic>
     let Ok(config_dir) = settings::config_dir() else {
         return (Vec::new(), None);
     };
+    // In Fast mode with prompt grounding off, skip the external LanguageTool
+    // HTTP call during Stage A so streaming starts immediately. Harper + Vale
+    // still run locally in milliseconds for Stage C hunk categorisation.
+    let effective;
+    let lint_settings = if settings.depth == ProofreadDepth::Fast
+        && !settings.ground_with_linters
+        && settings.languagetool.enabled
+    {
+        let mut copy = settings.clone();
+        copy.languagetool.enabled = false;
+        effective = copy;
+        &effective
+    } else {
+        settings
+    };
     let result = crate::lint::lint_text_async_with_timeout(
         &config_dir,
         text,
-        settings,
+        lint_settings,
         crate::lint::LANGUAGETOOL_PROOFREAD_TIMEOUT_SECS,
     )
     .await;
@@ -1190,6 +1239,13 @@ where
     proofread_text_with_cache(provider, model, settings, text, run_id, cancel, None, emit).await
 }
 
+fn append_warning(existing: Option<String>, extra: String) -> Option<String> {
+    match existing {
+        Some(prev) if !prev.trim().is_empty() => Some(format!("{prev} {extra}")),
+        _ => Some(extra),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn proofread_text_with_cache<E>(
     provider: &Provider,
@@ -1204,6 +1260,7 @@ async fn proofread_text_with_cache<E>(
 where
     E: FnMut(LlmEvent) + Send,
 {
+    let run_started = Instant::now();
     // Stage A always runs: its diagnostics ground the prompt when enabled
     // and categorise Stage C hunks even when prompt grounding is off.
     let (diagnostics, vale_notice) = lint_for_proofread(settings, text).await;
@@ -1213,6 +1270,9 @@ where
     }
 
     emit(LlmEvent::started(run_id, &provider.id, model));
+    if settings.depth == ProofreadDepth::Thorough {
+        emit(LlmEvent::phase(run_id, "Pass 1 of 2"));
+    }
 
     let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
     let outcome = proofread_chunks(
@@ -1230,27 +1290,279 @@ where
     .await?;
 
     let mut diff_result = diff::diff_corrections(text, &outcome.corrected, &diagnostics);
-    // Re-lint the corrected text and flag newly introduced diagnostics on the
-    // corresponding correction cards.
-    if !cancel.is_cancelled() {
-        verify_corrected_text(
+
+    // Fast depth (default): Pass 1 + Stage 5 deterministic guards (< 1 ms) only.
+    // Skips Stage E re-linting, d3:mini checks, and Pass 2.
+    if settings.depth == ProofreadDepth::Fast {
+        return Ok(ProofreadResult {
+            corrected: outcome.corrected,
+            diff: diff_result,
+            diagnostics,
+            first_token_ms: outcome.first_token_ms,
+            total_ms: outcome.total_ms,
+            warning: outcome.warning,
+            vale_notice,
+            pass2_changed: false,
+            pre_decision: PreDecisionState::NotRun,
+        });
+    }
+
+    // Thorough depth: post-Pass-1 Stage E verification -> optional meaning check
+    // -> targeted sentence-scoped Pass 2 -> final Stage E verification.
+    // Cancelling after Pass 1 finishes always retains the completed Pass 1 diff.
+    let pass1_corrected = outcome.corrected;
+    let mut warning = outcome.warning;
+
+    if cancel.is_cancelled() {
+        return Ok(ProofreadResult {
+            corrected: pass1_corrected,
+            diff: diff_result,
+            diagnostics,
+            first_token_ms: outcome.first_token_ms,
+            total_ms: elapsed_ms(run_started),
+            warning: append_warning(
+                warning,
+                "Stopped after Pass 1. Completed Pass 1 corrections were kept.".to_owned(),
+            ),
+            vale_notice,
+            pass2_changed: false,
+            pre_decision: PreDecisionState::NotRun,
+        });
+    }
+
+    emit(LlmEvent::phase(run_id, "Checking draft"));
+    verify_corrected_text(
+        settings,
+        text,
+        &pass1_corrected,
+        &diagnostics,
+        &mut diff_result,
+    )
+    .await;
+
+    if cancel.is_cancelled() {
+        return Ok(ProofreadResult {
+            corrected: pass1_corrected,
+            diff: diff_result,
+            diagnostics,
+            first_token_ms: outcome.first_token_ms,
+            total_ms: elapsed_ms(run_started),
+            warning: append_warning(
+                warning,
+                "Stopped after Pass 1. Completed Pass 1 corrections were kept.".to_owned(),
+            ),
+            vale_notice,
+            pass2_changed: false,
+            pre_decision: PreDecisionState::NotRun,
+        });
+    }
+
+    // Run optional meaning-change check before Pass 2 so Pass 2 can audit any
+    // sentence flagged by the decision model.
+    let mut pre_decision = PreDecisionState::NotRun;
+    match decision_target(settings) {
+        DecisionTarget::Ready(decision_provider, decision_model) => {
+            let eligible = decision::select_decision_groups(text, &diff_result, &diagnostics);
+            if !eligible.is_empty() {
+                emit(LlmEvent::phase(run_id, "Checking meaning"));
+            }
+            let mut meaning_outcome = optional_decision_update(
+                &decision_provider,
+                &decision_model,
+                text,
+                &diff_result,
+                &diagnostics,
+                timeout,
+                cancel,
+                |completed, total| {
+                    if total > 0 {
+                        emit(LlmEvent::phase_progress(
+                            run_id,
+                            "Checking meaning",
+                            completed,
+                            total,
+                        ));
+                    }
+                },
+            )
+            .await;
+            if let Err(ref failure) = meaning_outcome
+                && failure.kind == Some(decision::DecisionFailure::NoEndpoint)
+                && settings.decision_model.fallback_to_main_model
+                && !cancel.is_cancelled()
+            {
+                meaning_outcome = decision::check_large_rewrites_with_main_model(
+                    provider,
+                    model,
+                    text,
+                    &diff_result,
+                    &diagnostics,
+                    timeout,
+                    cancel,
+                    |completed, total| {
+                        if total > 0 {
+                            emit(LlmEvent::phase_progress(
+                                run_id,
+                                "Checking meaning",
+                                completed,
+                                total,
+                            ));
+                        }
+                    },
+                )
+                .await;
+            }
+            if !cancel.is_cancelled() {
+                match meaning_outcome {
+                    Ok(res) => {
+                        diff_result = res.updated;
+                        pre_decision = PreDecisionState::Checked(res.checked);
+                    }
+                    Err(failure) => {
+                        pre_decision = PreDecisionState::Failed {
+                            explanation: failure.explanation,
+                            message: failure.message,
+                        };
+                    }
+                }
+            }
+        }
+        DecisionTarget::MainModelFallback(main_provider, main_model) => {
+            emit(LlmEvent::phase(run_id, "Checking meaning"));
+            let meaning_outcome = decision::check_large_rewrites_with_main_model(
+                &main_provider,
+                &main_model,
+                text,
+                &diff_result,
+                &diagnostics,
+                timeout,
+                cancel,
+                |completed, total| {
+                    if total > 0 {
+                        emit(LlmEvent::phase_progress(
+                            run_id,
+                            "Checking meaning",
+                            completed,
+                            total,
+                        ));
+                    }
+                },
+            )
+            .await;
+            if !cancel.is_cancelled() {
+                match meaning_outcome {
+                    Ok(res) => {
+                        diff_result = res.updated;
+                        pre_decision = PreDecisionState::Checked(res.checked);
+                    }
+                    Err(failure) => {
+                        pre_decision = PreDecisionState::Failed {
+                            explanation: failure.explanation,
+                            message: failure.message,
+                        };
+                    }
+                }
+            }
+        }
+        DecisionTarget::Off | DecisionTarget::Unconfigured(_) => {}
+    }
+
+    if cancel.is_cancelled() {
+        return Ok(ProofreadResult {
+            corrected: pass1_corrected,
+            diff: diff_result,
+            diagnostics,
+            first_token_ms: outcome.first_token_ms,
+            total_ms: elapsed_ms(run_started),
+            warning: append_warning(
+                warning,
+                "Stopped during meaning check. Completed Pass 1 corrections were kept.".to_owned(),
+            ),
+            vale_notice,
+            pass2_changed: false,
+            pre_decision,
+        });
+    }
+
+    let targets = pass2::select_pass2_targets(text, &diff_result);
+    let mut final_corrected = pass1_corrected.clone();
+    let mut final_diff = diff_result.clone();
+    let mut pass2_changed = false;
+
+    if !targets.is_empty() {
+        // Show the completed Pass 1 diff in the output pane while Pass 2 audits
+        // the flagged sentence(s).
+        emit(LlmEvent::chunk_done(
+            run_id,
+            1,
+            2,
+            pass1_corrected.clone(),
+            diff_result.clone(),
+        ));
+        emit(LlmEvent::phase_progress(
+            run_id,
+            "Pass 2 of 2",
+            1,
+            targets.len() as u32,
+        ));
+        match pass2::run_pass2_repairs(
+            provider,
+            model,
             settings,
             text,
-            &outcome.corrected,
-            &diagnostics,
-            &mut diff_result,
+            &diff_result,
+            &targets,
+            timeout,
+            cancel,
+            |index, total| {
+                emit(LlmEvent::phase_progress(run_id, "Pass 2 of 2", index, total));
+            },
         )
-        .await;
+        .await
+        {
+            Ok(p2_outcome) => {
+                if p2_outcome.corrected != pass1_corrected {
+                    pass2_changed = true;
+                    final_corrected = p2_outcome.corrected;
+                    final_diff = diff::diff_corrections(text, &final_corrected, &diagnostics);
+                    if !cancel.is_cancelled() {
+                        emit(LlmEvent::phase(run_id, "Checking draft"));
+                        verify_corrected_text(
+                            settings,
+                            text,
+                            &final_corrected,
+                            &diagnostics,
+                            &mut final_diff,
+                        )
+                        .await;
+                    }
+                }
+            }
+            Err(pass2::Pass2Failure::Cancelled) => {
+                warning = append_warning(
+                    warning,
+                    "Stopped during Pass 2. Completed Pass 1 corrections were kept.".to_owned(),
+                );
+            }
+            Err(pass2::Pass2Failure::Error(message)) => {
+                warning = append_warning(
+                    warning,
+                    format!("Pass 2 skipped ({message}). Completed Pass 1 corrections were kept."),
+                );
+            }
+        }
     }
 
     Ok(ProofreadResult {
-        corrected: outcome.corrected,
-        diff: diff_result,
+        corrected: final_corrected,
+        diff: final_diff,
         diagnostics,
         first_token_ms: outcome.first_token_ms,
-        total_ms: outcome.total_ms,
-        warning: outcome.warning,
+        total_ms: elapsed_ms(run_started),
+        warning,
         vale_notice,
+        pass2_changed,
+        pre_decision,
     })
 }
 
@@ -1304,6 +1616,8 @@ async fn run_proofread(
             total_ms,
             warning,
             vale_notice: _,
+            pass2_changed,
+            pre_decision,
         }) => {
             emit(LlmEvent::done(
                 run_id,
@@ -1313,6 +1627,13 @@ async fn run_proofread(
                 warning,
                 diff_result.clone(),
             ));
+
+            // Fast depth skips decision checks and disagreement adjudication.
+            if settings.depth == ProofreadDepth::Fast {
+                emit(LlmEvent::decision_status_off(run_id));
+                return;
+            }
+
             let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
             match decision_target(&settings) {
                 DecisionTarget::Off => emit(LlmEvent::decision_status_off(run_id)),
@@ -1327,12 +1648,6 @@ async fn run_proofread(
                     if !cancel.is_cancelled() =>
                 {
                     let mut progress_started = false;
-                    let meaning_count = decision::select_decision_groups(
-                        &text,
-                        &diff_result,
-                        &diagnostics,
-                    )
-                    .len() as u32;
                     let dictionary_terms = if settings.decision_model.adjudicate_disagreements {
                         settings::config_dir()
                             .ok()
@@ -1352,53 +1667,93 @@ async fn run_proofread(
                     } else {
                         0
                     };
-                    let combined_total = meaning_count + disagreement_count;
 
-                    let mut outcome = optional_decision_update(
-                        &decision_provider,
-                        &decision_model,
-                        &text,
-                        &diff_result,
-                        &diagnostics,
-                        timeout,
-                        &cancel,
-                        |completed, total| {
-                            let target_total = combined_total.max(total);
-                            if target_total > 0 {
-                                progress_started = true;
-                                emit(LlmEvent::decision_progress(
-                                    run_id,
-                                    completed,
-                                    target_total,
-                                ));
-                            }
-                        },
-                    )
-                    .await;
+                    // Reuse pre-Pass-2 meaning-change results when Pass 2 left
+                    // the draft unchanged; re-run meaning check only if Pass 2
+                    // modified the draft.
                     let mut used_fallback = false;
-                    if let Err(ref failure) = outcome
-                        && failure.kind == Some(decision::DecisionFailure::NoEndpoint)
-                        && settings.decision_model.fallback_to_main_model
-                        && !cancel.is_cancelled()
-                    {
-                        used_fallback = true;
-                        outcome = decision::check_large_rewrites_with_main_model(
-                            &provider,
-                            &model,
+                    let mut outcome: Result<
+                        decision::DecisionCheckOutcome,
+                        decision::DecisionCheckFailure,
+                    > = if !pass2_changed {
+                        match pre_decision {
+                            PreDecisionState::Checked(checked) => {
+                                Ok(decision::DecisionCheckOutcome {
+                                    checked,
+                                    updated: diff_result.clone(),
+                                })
+                            }
+                            PreDecisionState::Failed {
+                                explanation,
+                                message,
+                            } => Err(decision::DecisionCheckFailure {
+                                kind: None,
+                                checked: 0,
+                                explanation,
+                                message,
+                            }),
+                            PreDecisionState::NotRun => Ok(decision::DecisionCheckOutcome {
+                                checked: 0,
+                                updated: diff_result.clone(),
+                            }),
+                        }
+                    } else {
+                        let meaning_count = decision::select_decision_groups(
+                            &text,
+                            &diff_result,
+                            &diagnostics,
+                        )
+                        .len() as u32;
+                        let combined_total = meaning_count + disagreement_count;
+                        let mut res = optional_decision_update(
+                            &decision_provider,
+                            &decision_model,
                             &text,
                             &diff_result,
                             &diagnostics,
                             timeout,
                             &cancel,
                             |completed, total| {
-                                if total > 0 {
+                                let target_total = combined_total.max(total);
+                                if target_total > 0 {
                                     progress_started = true;
-                                    emit(LlmEvent::decision_progress(run_id, completed, total));
+                                    emit(LlmEvent::decision_progress(
+                                        run_id,
+                                        completed,
+                                        target_total,
+                                    ));
                                 }
                             },
                         )
                         .await;
-                    }
+                        if let Err(ref failure) = res
+                            && failure.kind == Some(decision::DecisionFailure::NoEndpoint)
+                            && settings.decision_model.fallback_to_main_model
+                            && !cancel.is_cancelled()
+                        {
+                            used_fallback = true;
+                            res = decision::check_large_rewrites_with_main_model(
+                                &provider,
+                                &model,
+                                &text,
+                                &diff_result,
+                                &diagnostics,
+                                timeout,
+                                &cancel,
+                                |completed, total| {
+                                    if total > 0 {
+                                        progress_started = true;
+                                        emit(LlmEvent::decision_progress(
+                                            run_id, completed, total,
+                                        ));
+                                    }
+                                },
+                            )
+                            .await;
+                        }
+                        res
+                    };
+
                     if !used_fallback
                         && settings.decision_model.adjudicate_disagreements
                         && !cancel.is_cancelled()
@@ -1416,12 +1771,12 @@ async fn run_proofread(
                             timeout,
                             &cancel,
                             |completed, total| {
-                                let target_total = combined_total.max(base_checked + total);
+                                let target_total = disagreement_count.max(total);
                                 if target_total > 0 {
                                     progress_started = true;
                                     emit(LlmEvent::decision_progress(
                                         run_id,
-                                        base_checked + completed,
+                                        completed,
                                         target_total,
                                     ));
                                 }
@@ -1436,7 +1791,6 @@ async fn run_proofread(
                                 });
                             }
                             Err(failure) => {
-                                // Keep any meaning-change updates already produced before reporting failure.
                                 if base_updated != diff_result && !cancel.is_cancelled() {
                                     emit(LlmEvent::decisions(run_id, base_updated));
                                 }
@@ -1466,39 +1820,56 @@ async fn run_proofread(
                 DecisionTarget::MainModelFallback(main_provider, main_model)
                     if !cancel.is_cancelled() =>
                 {
-                    let mut progress_started = false;
-                    let outcome = decision::check_large_rewrites_with_main_model(
-                        &main_provider,
-                        &main_model,
-                        &text,
-                        &diff_result,
-                        &diagnostics,
-                        timeout,
-                        &cancel,
-                        |completed, total| {
-                            if total > 0 {
-                                progress_started = true;
-                                emit(LlmEvent::decision_progress(run_id, completed, total));
+                    if !pass2_changed {
+                        match pre_decision {
+                            PreDecisionState::Checked(checked) => {
+                                emit(LlmEvent::decision_status(run_id, checked));
                             }
-                        },
-                    )
-                    .await;
-                    if progress_started {
-                        emit(LlmEvent::decision_progress_end(run_id));
-                    }
-                    if !cancel.is_cancelled() {
-                        match outcome {
-                            Ok(result) => {
-                                emit(LlmEvent::decision_status(run_id, result.checked));
-                                if result.updated != diff_result {
-                                    emit(LlmEvent::decisions(run_id, result.updated));
-                                }
-                            }
-                            Err(failure) => emit(LlmEvent::decision_status_failed(
+                            PreDecisionState::Failed {
+                                explanation,
+                                message,
+                            } => emit(LlmEvent::decision_status_failed(
                                 run_id,
-                                failure.explanation,
-                                failure.message,
+                                explanation,
+                                message,
                             )),
+                            PreDecisionState::NotRun => emit(LlmEvent::decision_status(run_id, 0)),
+                        }
+                    } else {
+                        let mut progress_started = false;
+                        let outcome = decision::check_large_rewrites_with_main_model(
+                            &main_provider,
+                            &main_model,
+                            &text,
+                            &diff_result,
+                            &diagnostics,
+                            timeout,
+                            &cancel,
+                            |completed, total| {
+                                if total > 0 {
+                                    progress_started = true;
+                                    emit(LlmEvent::decision_progress(run_id, completed, total));
+                                }
+                            },
+                        )
+                        .await;
+                        if progress_started {
+                            emit(LlmEvent::decision_progress_end(run_id));
+                        }
+                        if !cancel.is_cancelled() {
+                            match outcome {
+                                Ok(result) => {
+                                    emit(LlmEvent::decision_status(run_id, result.checked));
+                                    if result.updated != diff_result {
+                                        emit(LlmEvent::decisions(run_id, result.updated));
+                                    }
+                                }
+                                Err(failure) => emit(LlmEvent::decision_status_failed(
+                                    run_id,
+                                    failure.explanation,
+                                    failure.message,
+                                )),
+                            }
                         }
                     }
                 }
@@ -2546,5 +2917,150 @@ mod tests {
             crate::llm::decision::DecisionFailure::NoEndpoint.explanation()
         );
         assert!(failure.message.contains("HTTP 404"), "{}", failure.message);
+    }
+
+    #[test]
+    fn fast_depth_skips_pass2_and_thorough_upgrade_reuses_pass1_cache() {
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        let server = MockServer::start(|request| {
+            let body = request.json();
+            let user = body["messages"][1]["content"].as_str().unwrap();
+            let reply = if user.contains("<original>") {
+                // Pass 2 targeted auditor call.
+                "You expect skill or invested time, humour, an escape."
+            } else {
+                // Pass 1 rewrite that accidentally drops "or invested time".
+                "First the line.\n\nYou expect skill, humour, or an escape."
+            };
+            MockResponse::Sse {
+                chunks: vec![sse_delta(reply), sse_done()],
+                delay_ms: 0,
+            }
+        });
+        let provider = Provider {
+            id: "mock".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let original = "First teh line.\n\nYou expect skill or invested time, humor, an escape.";
+        let cache = ChunkCache::default();
+
+        // 1. Fast mode: runs Pass 1 only (1 LLM call), skips Pass 2, caches chunk.
+        let mut fast_settings = Settings::default();
+        fast_settings.depth = ProofreadDepth::Fast;
+        fast_settings.enable_vale = false;
+        let fast_res = tauri::async_runtime::block_on(proofread_text_with_cache(
+            &provider,
+            "gemma",
+            &fast_settings,
+            original,
+            1,
+            &CancellationToken::new(),
+            Some(&cache),
+            &mut |_| {},
+        ))
+        .unwrap();
+        assert_eq!(server.requests().len(), 1);
+        assert!(!fast_res.pass2_changed);
+        assert!(fast_res.corrected.contains("skill, humour, or an escape."));
+
+        // 2. Thorough upgrade on unchanged text: reuses Pass 1 chunk cache
+        // (0 Pass 1 LLM calls!) and runs Pass 2 on the flagged sentence (1 Pass 2 LLM call).
+        let mut thorough_settings = fast_settings.clone();
+        thorough_settings.depth = ProofreadDepth::Thorough;
+        let mut events = Vec::new();
+        let thorough_res = tauri::async_runtime::block_on(proofread_text_with_cache(
+            &provider,
+            "gemma",
+            &thorough_settings,
+            original,
+            2,
+            &CancellationToken::new(),
+            Some(&cache),
+            &mut |event| events.push(event),
+        ))
+        .unwrap();
+        // Total requests: 1 from Fast Pass 1 + 1 from Thorough Pass 2 (Pass 1 was a cache hit!).
+        assert_eq!(server.requests().len(), 2);
+        assert!(thorough_res.pass2_changed);
+        assert_eq!(
+            thorough_res.corrected,
+            "First the line.\n\nYou expect skill or invested time, humour, an escape."
+        );
+        let phases: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e.phase.as_deref())
+            .collect();
+        assert!(phases.contains(&"Pass 1 of 2"), "{phases:?}");
+        assert!(phases.contains(&"Checking draft"), "{phases:?}");
+        assert!(phases.contains(&"Pass 2 of 2"), "{phases:?}");
+    }
+
+    #[test]
+    fn cancelling_during_pass2_retains_completed_pass1_diff() {
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        let server = MockServer::start(|request| {
+            let body = request.json();
+            let user = body["messages"][1]["content"].as_str().unwrap();
+            if user.contains("<original>") {
+                // Slow Pass 2 so cancellation interrupts it.
+                MockResponse::Sse {
+                    chunks: vec![
+                        sse_delta("You expect skill or invested time"),
+                        sse_delta(", humour, an escape."),
+                        sse_done(),
+                    ],
+                    delay_ms: 400,
+                }
+            } else {
+                MockResponse::Sse {
+                    chunks: vec![
+                        sse_delta("You expect skill, humour, or an escape."),
+                        sse_done(),
+                    ],
+                    delay_ms: 0,
+                }
+            }
+        });
+        let provider = Provider {
+            id: "mock".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let mut settings = Settings::default();
+        settings.depth = ProofreadDepth::Thorough;
+        settings.enable_vale = false;
+        let original = "You expect skill or invested time, humor, an escape.";
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+
+        let result = tauri::async_runtime::block_on(proofread_text_with_cache(
+            &provider,
+            "gemma",
+            &settings,
+            original,
+            3,
+            &cancel,
+            None,
+            &mut |event| {
+                if event.phase.as_deref() == Some("Pass 2 of 2") {
+                    cancel_clone.cancel();
+                }
+            },
+        ))
+        .unwrap();
+
+        assert!(!result.pass2_changed);
+        assert_eq!(result.corrected, "You expect skill, humour, or an escape.");
+        assert!(
+            result
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Stopped during Pass 2")),
+            "{:?}",
+            result.warning
+        );
     }
 }

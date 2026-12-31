@@ -190,6 +190,30 @@ const SHORT_CASES: &[ShortCase] = &[
             must_change: true,
         },
     },
+    // Stage 10 context-before / context-after / real-word confusable cases
+    ShortCase {
+        id: "context-before-tithes",
+        input: "I just wanted to see if the proofreader can catch typos in a sentence. tithes is a sentincel.",
+        expectation: Expectation::Exact(
+            "I just wanted to see if the proofreader can catch typos in a sentence. This is a sentence.",
+        ),
+    },
+    ShortCase {
+        id: "context-after-tithes",
+        input: "tithes is a sentincel. I just wanted to see if the proofreader can catch typos in a sentence.",
+        expectation: Expectation::Exact(
+            "This is a sentence. I just wanted to see if the proofreader can catch typos in a sentence.",
+        ),
+    },
+    ShortCase {
+        id: "context-after-breaks",
+        input: "He stepped on the breaks too late. The car skidded straight through the red light.",
+        expectation: Expectation::Checks {
+            must_contain: &["brakes"],
+            must_not_contain: &["breaks"],
+            must_change: true,
+        },
+    },
 ];
 
 #[derive(Debug, Clone, Copy, Default)]

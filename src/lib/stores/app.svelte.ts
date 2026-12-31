@@ -55,10 +55,12 @@ import {
   type StyleAnalysisState,
 } from "../derived";
 import {
+  type Correction,
   type CorrectionState,
   type FeedbackAction,
   type LlmEvent,
   type LocalAnalysis,
+  type ProofreadDepth,
   type Provider,
   type ReadabilityAssessment,
   type RepetitionResult,
@@ -133,6 +135,7 @@ export class AppStore {
   repetitionState = $state<RepetitionAnalysisState>(emptyRepetitionState());
   repetitionCache = $state<Record<string, RepetitionResult>>({});
   explanation = $state<ExplanationState>(emptyExplanationState());
+  explainingGroupId = $state<string | null>(null);
   decisionStatus = $state<DecisionStatus>(emptyDecisionStatus());
   endpointHealth = $state<"unknown" | "checking" | "ok" | "error">("unknown");
   outputNotice = $state<string | null>(null);
@@ -454,6 +457,7 @@ export class AppStore {
     this.readabilityState = state.readabilityState;
     this.repetitionState = state.repetitionState;
     this.explanation = state.explanation;
+    this.explainingGroupId = null;
     this.lastProofreadText = state.lastProofreadText;
   }
 
@@ -703,6 +707,7 @@ export class AppStore {
     this.readabilityState = emptyReadabilityState();
     this.repetitionState = emptyRepetitionState();
     this.explanation = emptyExplanationState();
+    this.explainingGroupId = null;
   }
 
   private cancelPendingAnalysisPasses(): void {
@@ -730,8 +735,9 @@ export class AppStore {
         key: this.repetitionState.key,
       };
     }
-    if (this.explanation.status === "loading") {
+    if (this.explanation.status === "loading" || this.explainingGroupId !== null) {
       this.explanation = emptyExplanationState();
+      this.explainingGroupId = null;
     }
     if (hasPending) {
       void cancelAnalysis().catch(() => {});
@@ -977,6 +983,7 @@ export class AppStore {
     }
     const requestId = ++this.explanationRequestId;
     const runId = output.runId;
+    this.explainingGroupId = null;
     this.explanation = {
       status: "loading",
       summary: null,
@@ -1024,6 +1031,70 @@ export class AppStore {
       return;
     }
     void this.requestExplanation();
+  }
+
+  /**
+   * On-demand explanation for a single sentence card (used primarily in Fast
+   * mode so users can inspect one edit without waiting for a full-document
+   * explanation pass).
+   */
+  async explainCard(groupId: string, corrections: Correction[]): Promise<void> {
+    const output = this.output;
+    const settings = this.settings;
+    if (
+      output.status !== "done" ||
+      this.correctionsStale ||
+      !settings ||
+      corrections.length === 0
+    ) {
+      return;
+    }
+    const requestId = ++this.explanationRequestId;
+    const runId = output.runId;
+    this.explainingGroupId = groupId;
+    try {
+      const result = await runExplanation(
+        corrections,
+        settings,
+        output.sourceText,
+      );
+      if (
+        requestId !== this.explanationRequestId ||
+        this.output.status !== "done" ||
+        this.output.runId !== runId
+      ) {
+        return;
+      }
+      const nextReasons: Record<string, string> = { ...this.explanation.reasons };
+      for (const item of result.reasons) {
+        nextReasons[item.hunkId] = item.reason;
+      }
+      if (result.reasons.length === 0 && result.summary) {
+        nextReasons[corrections[0].id] = result.summary;
+      }
+      this.explanation = {
+        ...this.explanation,
+        reasons: nextReasons,
+        error: null,
+      };
+    } catch (error) {
+      if (requestId !== this.explanationRequestId) {
+        return;
+      }
+      this.explanation = {
+        ...this.explanation,
+        status: this.explanation.summary ? this.explanation.status : "error",
+        error: errorMessage(error),
+      };
+    } finally {
+      if (this.explainingGroupId === groupId) {
+        this.explainingGroupId = null;
+      }
+    }
+  }
+
+  setDepth(depth: ProofreadDepth): void {
+    this.updateSettings({ depth });
   }
 
   correctionState(id: string): CorrectionState {
@@ -1346,11 +1417,17 @@ export class AppStore {
       return;
     }
     const runId = this.output.runId;
+    const hasCompletedPass1 =
+      stoppingStream &&
+      (this.output.phase === "Checking draft" ||
+        this.output.phase === "Checking meaning" ||
+        this.output.phase === "Pass 2 of 2");
     const hasCompletedChunks =
       stoppingStream &&
-      this.output.chunkTotal !== null &&
-      this.output.chunkTotal > 1 &&
-      (this.output.corrections.length > 0 || (this.output.chunkIndex ?? 1) > 1);
+      (hasCompletedPass1 ||
+        (this.output.chunkTotal !== null &&
+          this.output.chunkTotal > 1 &&
+          (this.output.corrections.length > 0 || (this.output.chunkIndex ?? 1) > 1)));
     this.decisionStatus = emptyDecisionStatus();
     try {
       const stopped = await stopProofread();
@@ -1364,6 +1441,7 @@ export class AppStore {
         this.output = {
           ...this.output,
           status: "cancelled",
+          phase: null,
           retryNote: null,
           chunkIndex: null,
           chunkTotal: null,
@@ -1446,11 +1524,22 @@ export class AppStore {
           }
           break;
         }
-        if (event.chunkIndex !== null || event.chunkTotal !== null) {
+        if (
+          event.phase !== null ||
+          event.chunkIndex !== null ||
+          event.chunkTotal !== null
+        ) {
+          const phaseChanged =
+            event.phase !== null && event.phase !== output.phase;
           this.output = {
             ...output,
-            chunkIndex: event.chunkIndex ?? output.chunkIndex,
-            chunkTotal: event.chunkTotal ?? output.chunkTotal,
+            phase: event.phase ?? output.phase,
+            chunkIndex: phaseChanged
+              ? event.chunkIndex
+              : (event.chunkIndex ?? output.chunkIndex),
+            chunkTotal: phaseChanged
+              ? event.chunkTotal
+              : (event.chunkTotal ?? output.chunkTotal),
             retryNote: null,
           };
         }
@@ -1509,7 +1598,12 @@ export class AppStore {
           ? mergeDecisionStates(output.correctionStates, corrections)
           : initialCorrectionStates(corrections);
         const partialStop =
-          event.warning !== null && event.warning.includes("Stopped after chunk");
+          event.warning !== null &&
+          (event.warning.includes("Stopped after chunk") ||
+            event.warning.includes("Stopped during Pass 2") ||
+            event.warning.includes("Stopped after Pass 1") ||
+            event.warning.includes("Stopped during meaning check"));
+        const isThorough = this.settings?.depth === "thorough";
         this.output = {
           ...output,
           status: "done",
@@ -1520,6 +1614,7 @@ export class AppStore {
           removedWords: event.diff?.removedWords ?? 0,
           correctionStates,
           selectedCorrectionId: null,
+          phase: null,
           error: null,
           warning: event.warning,
           retryNote: null,
@@ -1533,11 +1628,13 @@ export class AppStore {
         this.outputView = "diff";
         this.resetAnalysisState();
         this.decisionStatus =
-          !partialStop && this.settings?.decisionModel.enabled
+          isThorough && !partialStop && this.settings?.decisionModel.enabled
             ? { state: "running", checked: 0, total: 0, explanation: null, detail: null }
             : emptyDecisionStatus();
         void this.refreshLocalAnalysis();
-        void this.requestExplanation();
+        if (isThorough) {
+          void this.requestExplanation();
+        }
         if (this.analysisTab === "style") {
           void this.ensureStyleAnalysis();
         } else if (this.analysisTab === "repetition") {
@@ -1594,6 +1691,7 @@ export class AppStore {
           ...output,
           status: "error",
           text: "",
+          phase: null,
           error: event.message ?? "The model request failed.",
           retryNote: null,
           chunkIndex: null,
@@ -1608,6 +1706,7 @@ export class AppStore {
         this.output = {
           ...output,
           status: "cancelled",
+          phase: null,
           retryNote: null,
           chunkIndex: null,
           chunkTotal: null,

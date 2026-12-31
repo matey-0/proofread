@@ -45,6 +45,7 @@ export interface OutputState {
   started: boolean;
   model: string | null;
   provider: string | null;
+  phase: string | null;
   chunkIndex: number | null;
   chunkTotal: number | null;
   decisionIndex: number | null;
@@ -72,6 +73,7 @@ export function emptyOutput(): OutputState {
     started: false,
     model: null,
     provider: null,
+    phase: null,
     chunkIndex: null,
     chunkTotal: null,
     decisionIndex: null,

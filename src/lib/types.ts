@@ -133,13 +133,20 @@ export type LintResult = { diagnostics: Array<Diagnostic>, valeNotice: string | 
 /**
  * Event sent to the UI on the `llm:event` channel during a proofread run.
  */
-export type LlmEvent = { runId: number, kind: LlmEventKind, text: string | null, message: string | null, provider: string | null, model: string | null, chunkIndex: number | null, chunkTotal: number | null, decisionIndex: number | null, decisionTotal: number | null, decisionCount: number | null, decisionError: string | null, firstTokenMs: number | null, totalMs: number | null, warning: string | null, diff: DiffResult | null, };
+export type LlmEvent = { runId: number, kind: LlmEventKind, text: string | null, message: string | null, phase: string | null, provider: string | null, model: string | null, chunkIndex: number | null, chunkTotal: number | null, decisionIndex: number | null, decisionTotal: number | null, decisionCount: number | null, decisionError: string | null, firstTokenMs: number | null, totalMs: number | null, warning: string | null, diff: DiffResult | null, };
 
 export type LlmEventKind = "started" | "progress" | "snapshot" | "chunkDone" | "retry" | "done" | "decisions" | "decisionStatus" | "error" | "cancelled";
 
 export type LocalAnalysis = { repetition: RepetitionResult, statistics: Statistics, voice: VoiceStats, consistency: Array<ConsistencyNote>, };
 
 export type Occurrence = { start: number, end: number, };
+
+/**
+ * Pipeline verification depth. Controls only how many verification and
+ * second-look passes run on the same fixed UK English light-touch behaviour
+ * and configured model.
+ */
+export type ProofreadDepth = "fast" | "thorough";
 
 export type Provider = { id: string, baseUrl: string, bearerToken: string | null, };
 
@@ -178,7 +185,7 @@ export type RepetitionVerdict = "intentional" | "distracting";
  */
 export type SentenceGroup = { id: string, origStart: number, origEnd: number, orig: string, correctionIds: Array<string>, };
 
-export type Settings = { providers: Array<Provider>, provider: string, model: string, decisionModel: DecisionModelConfig, languagetool: LanguageToolConfig, theme: Theme, valePath: string | null, requestTimeoutSec: number, context: string, enableHarper: boolean, enableVale: boolean, groundWithLinters: boolean, 
+export type Settings = { providers: Array<Provider>, provider: string, model: string, depth: ProofreadDepth, decisionModel: DecisionModelConfig, languagetool: LanguageToolConfig, theme: Theme, valePath: string | null, requestTimeoutSec: number, context: string, enableHarper: boolean, enableVale: boolean, groundWithLinters: boolean, 
 /**
  * Optional local accept/reject/undo feedback log (`~/.config/proofread/feedback.jsonl`).
  * Off by default; stores edited sentence pairs and metadata locally (never full documents).

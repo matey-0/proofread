@@ -97,11 +97,16 @@ Controlled by `settings.decisionModel { enabled, provider, model }`; `enabled` i
 
 **Stage D: explanation pass (optional, non-blocking)**
 
-When a proofreading model is configured, summarise the corrections and give each changed sentence group / hunk a short reason. From Stage 4, pass each item's before/after sentence context (not bare `orig -> replacement` strings) and support running explanations on demand per card or for substantive edits only. Failure never blocks the proofread.
+When a proofreading model is configured, summarise the corrections and give each changed sentence group / hunk a short reason. From Stage 4, pass each item's before/after sentence context (not bare `orig -> replacement` strings) and support running explanations on demand per card or for the full run. In `Fast` depth (the default), explanations are requested on demand (one-click **Explain** action) so review starts immediately; in `Thorough` depth, explanations run automatically after Pass 2 / verification finishes. Failure never blocks the proofread.
 
-**Stage E: verification**
+**Stage E: verification & `Fast | Thorough` pipeline depth (Stage 10)**
 
-Re-run Harper and Vale on the corrected text. Flag any new diagnostic that the original did not have (for example Oxford comma lost, US spelling introduced) as a warning chip on the corresponding correction. From Stage 5, a change that introduces a new *substantive* finding (Harper `Spelling`/`Grammar`/`Agreement`/`WordOrder` or Vale `error`/`warning`) starts rejected with a warning chip, whereas new `Style`/`Suggestion` findings (such as `long-sentence`, `WeaselWords` or unrequested `OxfordComma`) remain informational warning chips without auto-rejecting the edit.
+Two-state pipeline depth (`depth: "fast" | "thorough"`, defaulting to `"fast"`), keeping the exact same UK English light-touch behaviour and configured model (not an editorial mode or preset):
+
+- **Fast (default)**: Pass 1 chunked rewrite + Stage 5 deterministic guards (`< 1 ms`: protected spans, repeated-word / paragraph-break guards, substantive deletion warnings). Skips Stage E re-linting, skips `d3:mini` meaning-change/disagreement checks, skips Pass 2, and leaves Stage D explanations on demand.
+- **Thorough**: Reuses the in-memory Pass 1 `ChunkCache` when upgrading from Fast on unchanged text, then runs post-Pass-1 Stage E re-linting (Harper + Vale + self-hosted LanguageTool if enabled), optional `d3:mini` meaning-change checks, **Pass 2 targeted sentence-scoped repair** (auditing only sentences flagged by Stage 5 guards, substantive deletion warnings, or `d3:mini` meaning-change flags with read-only surrounding context), final Stage E verification, optional Stage 8 `d3:mini` disagreement adjudication, and automatic Stage D explanations. Pressing Stop during Pass 2 retains the completed Pass 1 diff.
+
+In Stage E verification, re-run Harper, Vale and (when enabled) LanguageTool on the corrected text. Flag any new diagnostic that the original did not have (for example Oxford comma lost, US spelling introduced) as a warning chip on the corresponding correction. From Stage 5, a change that introduces a new *substantive* finding (Harper/LanguageTool `Spelling`/`Grammar`/`Agreement`/`WordOrder` or Vale `error`/`warning`) starts rejected with a warning chip, whereas new `Style`/`Suggestion` findings (such as `long-sentence`, `WeaselWords` or unrequested `OxfordComma`) remain informational warning chips without auto-rejecting the edit.
 
 **Analysis (separate, runs after every successful proofread and on demand)**
 
@@ -111,7 +116,7 @@ See section 8. Local analysis is always computed in pure Rust. The Style tab, th
 
 Proofread always behaves as light-touch UK English proofreading with one configured proofreading provider and model. There is no mode, language, formality, reading-level, writing-style or correction-level choice, and there are no presets. Linters (Harper and optionally Vale), the optional decision check and linter verification always take part as described in section 4.
 
-Settings stores `providers`, the single proofreading `provider` and `model`, `decisionModel: { enabled, provider, model }`, `theme`, `valePath`, `requestTimeoutSec`, `context`, `enableHarper`, `enableVale` and `groundWithLinters`. Do not hardcode model names anywhere except the first-run defaults. First run MUST query `GET {base}/v1/models` and let the user pick from the list. Decision defaults: `enabled` false, `model` empty (no hardcoded decision model), provider default; missing fields fall back to defaults.
+Settings stores `providers`, the single proofreading `provider` and `model`, `depth` (`"fast"` | `"thorough"`, defaulting to `"fast"`), `decisionModel: { enabled, provider, model, fallbackToMainModel, adjudicateDisagreements }`, `languagetool: { enabled, baseUrl }`, `theme`, `valePath`, `requestTimeoutSec`, `context`, `enableHarper`, `enableVale`, `groundWithLinters` and `feedbackLogEnabled`. Do not hardcode model names anywhere except the first-run defaults. First run MUST query `GET {base}/v1/models` and let the user pick from the list. Decision defaults: `enabled` false, `model` empty (no hardcoded decision model), provider default; missing fields fall back to defaults.
 
 The Settings dialog exposes the providers list, the proofreading provider and model selectors, the decision toggle, a provider selector and an **editable Model combo box**: free text with suggestions from `GET {base}/v1/models`, never restricted to the list (some servers, such as FastFlowLM, serve the decision model only on `/v1/systemone/models` and omit it from `/v1/models`). When enabled with no model, say so beside the field. All decision fields and buttons are disabled when the checkbox is off.
 
@@ -272,7 +277,8 @@ Dark theme by default, follow system theme. Native window decorations are disabl
 
 **Left pane header**
 
-- Proofread button (and Stop while streaming or while the optional decision check runs).
+- Proofread button (and Stop while streaming, during Pass 2, or while the optional decision check runs).
+- Compact 2-state **Fast | Thorough** segmented control next to Proofread (matching **Diff | Clean** in the right header), controlling pipeline depth (`depth: "fast" | "thorough"`, defaulting to `fast`).
 - Icon buttons: Clear (✕, appears when text exists), Paste from clipboard, then a divider, then the Options button (sliders icon) which opens the proofreading options popover.
 - Omit TTS, dictation and keyboard icons in v1.
 

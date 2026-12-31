@@ -42,10 +42,45 @@ export function deriveActivity(
         title: null,
       };
     }
+    if (output.phase === "Checking draft") {
+      return {
+        active: true,
+        label: "Checking draft…",
+        spinner: true,
+        title: null,
+      };
+    }
+    if (output.phase === "Checking meaning") {
+      const label =
+        output.chunkTotal !== null && output.chunkTotal > 0
+          ? `Checking meaning ${Math.min((output.chunkIndex ?? 0) + 1, output.chunkTotal)} of ${output.chunkTotal}…`
+          : "Checking meaning…";
+      return {
+        active: true,
+        label,
+        spinner: true,
+        title: null,
+      };
+    }
+    if (output.phase === "Pass 2 of 2") {
+      const label =
+        output.chunkTotal !== null && output.chunkTotal > 0
+          ? `Pass 2 of 2 (sentence ${output.chunkIndex ?? 1} of ${output.chunkTotal})…`
+          : "Pass 2 of 2…";
+      return {
+        active: true,
+        label,
+        spinner: true,
+        title: null,
+      };
+    }
     if (output.text.length === 0) {
       return {
         active: true,
-        label: "Waiting for the model…",
+        label:
+          output.phase === "Pass 1 of 2"
+            ? "Pass 1 of 2 — waiting for the model…"
+            : "Waiting for the model…",
         spinner: true,
         title: null,
       };
@@ -53,14 +88,20 @@ export function deriveActivity(
     if (output.chunkTotal !== null && output.chunkTotal > 1) {
       return {
         active: true,
-        label: `Writing corrected text (chunk ${output.chunkIndex ?? 1} of ${output.chunkTotal})…`,
+        label:
+          output.phase === "Pass 1 of 2"
+            ? `Pass 1 of 2 (chunk ${output.chunkIndex ?? 1} of ${output.chunkTotal})…`
+            : `Writing corrected text (chunk ${output.chunkIndex ?? 1} of ${output.chunkTotal})…`,
         spinner: true,
         title: null,
       };
     }
     return {
       active: true,
-      label: "Writing corrected text…",
+      label:
+        output.phase === "Pass 1 of 2"
+          ? "Pass 1 of 2 — writing corrected text…"
+          : "Writing corrected text…",
       spinner: true,
       title: null,
     };

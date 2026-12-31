@@ -439,8 +439,17 @@
               ? "Re-run proofread to summarise the corrections."
               : app.isStreaming
                 ? "Summary runs once all chunks finish."
-                : "No summary yet."}
+                : "Explanations run on demand in Fast mode."}
           </span>
+          {#if !stale && !app.isStreaming && app.output.status === "done"}
+            <button
+              type="button"
+              class="link-button"
+              onclick={() => void app.requestExplanation()}
+            >
+              Explain all
+            </button>
+          {/if}
         {/if}
       </div>
     </div>
@@ -726,8 +735,8 @@
                 </p>
               </div>
 
-              {#if card.ids.length === 1 && card.reasons.length > 0}
-                <span class="reason">{card.reasons[0]}</span>
+              {#if !card.expanded && card.reasons.length > 0}
+                <span class="reason">{card.reasons.join(" ")}</span>
               {/if}
               {#if !card.expanded}
                 {#each card.data.protectedReasons as reason, index (index)}
@@ -807,7 +816,7 @@
             </div>
           </div>
 
-          {#if !card.expanded && (card.alternatives.length > 0 || card.dictionaryTerms.length > 0)}
+          {#if !card.expanded && (card.alternatives.length > 0 || card.dictionaryTerms.length > 0 || (!stale && app.output.status === "done" && card.reasons.length === 0 && app.explanation.status !== "loading"))}
             <div class="card-dict-bar">
               {#each card.alternatives as alt (alt.id)}
                 <button
@@ -829,6 +838,22 @@
                   Add “{term}” to dictionary
                 </button>
               {/each}
+              {#if !stale && app.output.status === "done" && card.reasons.length === 0 && app.explanation.status !== "loading"}
+                <button
+                  type="button"
+                  class="dict-button explain-button"
+                  disabled={app.explainingGroupId !== null}
+                  onclick={() =>
+                    void app.explainCard(
+                      card.data.group.id,
+                      card.data.corrections,
+                    )}
+                >
+                  {app.explainingGroupId === card.data.group.id
+                    ? "Explaining…"
+                    : "Explain"}
+                </button>
+              {/if}
             </div>
           {/if}
 
@@ -1617,9 +1642,14 @@
     font-size: 11px;
   }
 
-  .dict-button:hover {
+  .dict-button:hover:not(:disabled) {
     border-color: var(--accent);
     color: var(--text);
+  }
+
+  .dict-button:disabled {
+    opacity: 0.55;
+    cursor: default;
   }
 
   .alt-button {

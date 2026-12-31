@@ -106,6 +106,62 @@ test("settled decision outcomes stay visible without a spinner", () => {
   assert.equal(failed.title, "Server said: HTTP 404");
 });
 
+test("thorough phase labels show Pass 1, Checking draft, Checking meaning, and Pass 2", () => {
+  const pass1Waiting = deriveActivity(
+    { ...emptyOutput(), status: "streaming", started: true, phase: "Pass 1 of 2" },
+    decision,
+  );
+  assert.equal(pass1Waiting.label, "Pass 1 of 2 — waiting for the model…");
+
+  const pass1Chunk = deriveActivity(
+    {
+      ...emptyOutput(),
+      status: "streaming",
+      started: true,
+      text: "Hello",
+      phase: "Pass 1 of 2",
+      chunkIndex: 2,
+      chunkTotal: 4,
+    },
+    decision,
+  );
+  assert.equal(pass1Chunk.label, "Pass 1 of 2 (chunk 2 of 4)…");
+
+  const checkingDraft = deriveActivity(
+    { ...emptyOutput(), status: "streaming", started: true, text: "Hello", phase: "Checking draft" },
+    decision,
+  );
+  assert.equal(checkingDraft.label, "Checking draft…");
+
+  const checkingMeaning = deriveActivity(
+    {
+      ...emptyOutput(),
+      status: "streaming",
+      started: true,
+      text: "Hello",
+      phase: "Checking meaning",
+      chunkIndex: 1,
+      chunkTotal: 3,
+    },
+    decision,
+  );
+  assert.equal(checkingMeaning.label, "Checking meaning 2 of 3…");
+
+  const pass2 = deriveActivity(
+    {
+      ...emptyOutput(),
+      status: "streaming",
+      started: true,
+      text: "Hello",
+      phase: "Pass 2 of 2",
+      chunkIndex: 2,
+      chunkTotal: 3,
+    },
+    decision,
+  );
+  assert.equal(pass2.label, "Pass 2 of 2 (sentence 2 of 3)…");
+});
+
 test("idle, error and cancelled runs have no activity", () => {
   assert.deepEqual(deriveActivity(emptyOutput(), decision), idleActivity());
   assert.deepEqual(

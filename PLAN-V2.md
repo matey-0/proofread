@@ -70,7 +70,7 @@ Both stay strictly local/offline and opt-in; benchmark each on `samples/eval/` b
 
 ---
 
-## Stage 10: `Fast | Thorough` depth toggle & Pass 2 verification
+## Stage 10: `Fast | Thorough` depth toggle & Pass 2 verification (complete)
 
 Same fixed UK English light-touch copy-editing behaviour and same configured model — no Basic/Standard/Best modes, presets, or aggressiveness sliders. The toggle only controls **pipeline depth**: how many verification and second-look passes run.
 
