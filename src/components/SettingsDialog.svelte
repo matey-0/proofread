@@ -58,6 +58,7 @@
           adjudicateDisagreements: Boolean(
             initial.decisionModel.adjudicateDisagreements,
           ),
+          useVoiceHistory: Boolean(initial.decisionModel.useVoiceHistory),
         }
       : {
           enabled: false,
@@ -65,6 +66,7 @@
           model: "",
           fallbackToMainModel: false,
           adjudicateDisagreements: false,
+          useVoiceHistory: false,
         },
   );
   let languagetool = $state<LanguageToolConfig>(
@@ -517,6 +519,7 @@
         model: decision.model.trim(),
         fallbackToMainModel: Boolean(decision.fallbackToMainModel),
         adjudicateDisagreements: Boolean(decision.adjudicateDisagreements),
+        useVoiceHistory: Boolean(decision.useVoiceHistory),
       },
       languagetool: {
         enabled: languagetool.enabled,
@@ -929,6 +932,22 @@
             }}
           />
           <span>Adjudicate linter disagreements (surface one-click alternatives when Harper and the model disagree)</span>
+        </label>
+        <label class="toggle-row {!decision.enabled ? 'disabled' : ''}">
+          <input
+            type="checkbox"
+            checked={Boolean(decision.useVoiceHistory)}
+            disabled={!decision.enabled}
+            onchange={(event) => {
+              decision.useVoiceHistory = (
+                event.currentTarget as HTMLInputElement
+              ).checked;
+            }}
+          />
+          <span>
+            Use past feedback to personalise decision checks{#if feedbackStatus !== null}
+              {" "}({feedbackStatus.count} logged; works best after ~300 decisions){/if}
+          </span>
         </label>
         <label class="toggle-row {!decision.enabled ? 'disabled' : ''}">
           <input

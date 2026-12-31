@@ -87,7 +87,14 @@ fallbackToMainModel?: boolean,
  * error or competing replacement), ask the System One decision model to
  * choose among original, model and linter. Off by default.
  */
-adjudicateDisagreements?: boolean, };
+adjudicateDisagreements?: boolean, 
+/**
+ * Optional Stage 11 voice-history personalisation: retrieve top similar
+ * past accept/reject decisions from `~/.config/proofread/feedback.jsonl`
+ * and pass them as read-only examples into `d3:mini` System One state.
+ * Off by default.
+ */
+useVoiceHistory?: boolean, };
 
 /**
  * Result of the Settings Test button. `message` carries the server's own

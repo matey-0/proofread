@@ -190,6 +190,32 @@ test("Disagreement adjudication toggle is present, off by default, and disabled 
   assert.match(attributeText(disabled), /!decision\.enabled/);
 });
 
+test("Voice history personalisation toggle is present, off by default, and disabled when decision model is off", () => {
+  const ast = parse(source, { modern: true });
+  const elements: AstNode[] = [];
+  walk(ast, (node) => {
+    if (node.type === "RegularElement") {
+      elements.push(node);
+    }
+  });
+
+  const toggle = elements.find(
+    (el) =>
+      el.name === "input" &&
+      attributesOf(el).some(
+        (attr) =>
+          attr.type === "Attribute" &&
+          attributeText(attr).includes("useVoiceHistory"),
+      ),
+  );
+  assert.ok(toggle, "expected a useVoiceHistory checkbox in SettingsDialog");
+  const disabled = attributesOf(toggle).find(
+    (attr) => attr.type === "Attribute" && attr.name === "disabled",
+  );
+  assert.ok(disabled, "useVoiceHistory toggle must be disabled when decision model is off");
+  assert.match(attributeText(disabled), /!decision\.enabled/);
+});
+
 test("Self-hosted LanguageTool URL and Test button are disabled when LanguageTool is off", () => {
   const ast = parse(source, { modern: true });
   const elements: AstNode[] = [];

@@ -407,6 +407,17 @@ fn decision_target(settings: &Settings) -> DecisionTarget {
     DecisionTarget::Unconfigured("No decision model is selected.")
 }
 
+fn load_voice_history(settings: &Settings) -> Vec<feedback::FeedbackEntry> {
+    if !settings.decision_model.use_voice_history {
+        return Vec::new();
+    }
+    settings::config_dir()
+        .ok()
+        .and_then(|dir| feedback::load_entries(&dir).ok())
+        .map(|entries| feedback::resolve_final_decisions(&entries))
+        .unwrap_or_default()
+}
+
 /// Run the optional decision check, reporting how many changes were checked
 /// and any plain-language failure reason for the status bar.
 #[allow(clippy::too_many_arguments)]
@@ -416,6 +427,7 @@ async fn optional_decision_update<F>(
     original: &str,
     diff_result: &DiffResult,
     diagnostics: &[Diagnostic],
+    voice_history: &[feedback::FeedbackEntry],
     timeout: Duration,
     cancel: &CancellationToken,
     on_progress: F,
@@ -423,12 +435,13 @@ async fn optional_decision_update<F>(
 where
     F: FnMut(u32, u32) + Send,
 {
-    decision::check_optional_corrections_detailed(
+    decision::check_optional_corrections_with_history(
         provider,
         model,
         original,
         diff_result,
         diagnostics,
+        voice_history,
         timeout,
         cancel,
         on_progress,
@@ -1359,6 +1372,7 @@ where
 
     // Run optional meaning-change check before Pass 2 so Pass 2 can audit any
     // sentence flagged by the decision model.
+    let voice_history = load_voice_history(settings);
     let mut pre_decision = PreDecisionState::NotRun;
     match decision_target(settings) {
         DecisionTarget::Ready(decision_provider, decision_model) => {
@@ -1372,6 +1386,7 @@ where
                 text,
                 &diff_result,
                 &diagnostics,
+                &voice_history,
                 timeout,
                 cancel,
                 |completed, total| {
@@ -1648,6 +1663,7 @@ async fn run_proofread(
                     if !cancel.is_cancelled() =>
                 {
                     let mut progress_started = false;
+                    let voice_history = load_voice_history(&settings);
                     let dictionary_terms = if settings.decision_model.adjudicate_disagreements {
                         settings::config_dir()
                             .ok()
@@ -1711,6 +1727,7 @@ async fn run_proofread(
                             &text,
                             &diff_result,
                             &diagnostics,
+                            &voice_history,
                             timeout,
                             &cancel,
                             |completed, total| {
@@ -1761,13 +1778,14 @@ async fn run_proofread(
                     {
                         let base_checked = meaning_result.checked;
                         let base_updated = meaning_result.updated;
-                        match decision::adjudicate_disagreements_detailed(
+                        match decision::adjudicate_disagreements_with_history(
                             &decision_provider,
                             &decision_model,
                             &text,
                             &base_updated,
                             &diagnostics,
                             &dictionary_terms,
+                            &voice_history,
                             timeout,
                             &cancel,
                             |completed, total| {
@@ -2052,6 +2070,7 @@ mod tests {
             "d1",
             original,
             &diff_result,
+            &[],
             &[],
             Duration::from_secs(2),
             &CancellationToken::new(),
@@ -2887,6 +2906,7 @@ mod tests {
             original,
             &diff_result,
             &[],
+            &[],
             Duration::from_secs(2),
             &CancellationToken::new(),
             |_, _| {},
@@ -2906,6 +2926,7 @@ mod tests {
             "typed-model",
             original,
             &diff_result,
+            &[],
             &[],
             Duration::from_secs(2),
             &CancellationToken::new(),

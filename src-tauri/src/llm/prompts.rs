@@ -10,6 +10,7 @@ use crate::analysis::repetition::RepetitionReviewItem;
 use crate::analysis::stats::sentence_spans;
 use crate::analysis::voice::VoiceStats;
 use crate::diff::{Correction, group_corrections_by_sentence};
+use crate::feedback::VoiceHistoryExample;
 use crate::lint::{Category, Diagnostic, DiagnosticSource};
 use crate::offsets::utf16_to_byte;
 
@@ -579,6 +580,10 @@ pub fn build_probe_questions() -> Value {
 /// change what the author means.
 pub const DECISION_QUESTION: &str = "Does the revised sentence change what the author means?";
 
+/// Decision question for Stage 11 voice-history personalisation when read-only
+/// similar past choices are supplied in `authorHistory`.
+pub const DECISION_QUESTION_WITH_HISTORY: &str = "Does the revised sentence change what the author means, or make an edit this author would reject based on their past choices in authorHistory?";
+
 /// One sentence group's original and revised text for the optional
 /// meaning-change check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -600,6 +605,29 @@ pub fn build_decision_state(items: &[DecisionPromptItem]) -> String {
         .unwrap_or_else(|_| "{\"changes\":[]}".to_owned())
 }
 
+/// JSON state sent to `/v1/systemone` with optional Stage 11 read-only past
+/// author decisions (`authorHistory`). Falls back to `build_decision_state`
+/// verbatim when `history` is empty.
+pub fn build_decision_state_with_history(
+    items: &[DecisionPromptItem],
+    history: &[VoiceHistoryExample],
+) -> String {
+    if history.is_empty() {
+        return build_decision_state(items);
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DecisionStateWithHistory<'a> {
+        author_history: &'a [VoiceHistoryExample],
+        changes: &'a [DecisionPromptItem],
+    }
+    serde_json::to_string(&DecisionStateWithHistory {
+        author_history: history,
+        changes: items,
+    })
+    .unwrap_or_else(|_| "{\"changes\":[]}".to_owned())
+}
+
 /// Instructions for one `noul` decision question.
 pub fn decision_instructions(id: &str) -> String {
     format!(
@@ -607,15 +635,35 @@ pub fn decision_instructions(id: &str) -> String {
     )
 }
 
+/// Instructions for one `noul` decision question when Stage 11 voice history
+/// examples are present in the state.
+pub fn decision_instructions_with_history(id: &str, has_history: bool) -> String {
+    if !has_history {
+        return decision_instructions(id);
+    }
+    format!(
+        "{DECISION_QUESTION_WITH_HISTORY}\n\nJudge change “{id}” using its originalSentence and changedSentence in the state, treating authorHistory as read-only examples of this author's past choices (rejected = edits the author dislikes; accepted = edits the author approves)."
+    )
+}
+
 /// Build the `questions` map for the System One decision endpoint.
 pub fn build_decision_questions(items: &[DecisionPromptItem]) -> Value {
+    build_decision_questions_with_history(items, false)
+}
+
+/// Build the `questions` map for `/v1/systemone`, optionally referencing
+/// `authorHistory` when Stage 11 retrieved examples are present.
+pub fn build_decision_questions_with_history(
+    items: &[DecisionPromptItem],
+    has_history: bool,
+) -> Value {
     let mut questions = serde_json::Map::new();
     for item in items {
         questions.insert(
             item.id.clone(),
             json!({
                 "type": "noul",
-                "instructions": decision_instructions(&item.id),
+                "instructions": decision_instructions_with_history(&item.id, has_history),
             }),
         );
     }
@@ -627,6 +675,10 @@ pub const ADJUDICATION_TWO_WAY_INSTRUCTIONS: &str = "Choose the better UK Englis
 
 /// Instructions for Stage 8 three-way disagreement adjudication (original vs. model vs. linter).
 pub const ADJUDICATION_THREE_WAY_INSTRUCTIONS: &str = "Choose the best UK English version of the sentence without changing the author's intended meaning.";
+
+/// Suffix appended to Stage 8 adjudication instructions when Stage 11 read-only
+/// `authorHistory` examples are present in the state.
+pub const ADJUDICATION_HISTORY_SUFFIX: &str = " Respect the author's preferences shown in the read-only past choices in authorHistory (rejected = edits the author dislikes; accepted = edits the author approves).";
 
 /// One Stage 8 disagreement between the proofreading model and a rule-based
 /// linter, sent to System One `/v1/systemone` as a single `choice` question.
@@ -647,15 +699,57 @@ pub fn build_adjudication_state(item: &AdjudicationPromptItem) -> String {
     serde_json::to_string(item).unwrap_or_else(|_| "{}".to_owned())
 }
 
+/// JSON state sent to `/v1/systemone` for one disagreement adjudication item
+/// with optional Stage 11 read-only `authorHistory` examples.
+pub fn build_adjudication_state_with_history(
+    item: &AdjudicationPromptItem,
+    history: &[VoiceHistoryExample],
+) -> String {
+    if history.is_empty() {
+        return build_adjudication_state(item);
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AdjudicationStateWithHistory<'a> {
+        author_history: &'a [VoiceHistoryExample],
+        #[serde(flatten)]
+        item: &'a AdjudicationPromptItem,
+    }
+    serde_json::to_string(&AdjudicationStateWithHistory {
+        author_history: history,
+        item,
+    })
+    .unwrap_or_else(|_| "{}".to_owned())
+}
+
 /// Build the System One `choice` question map for one disagreement item.
 /// Uses 2 choices (`original`, `linter`) when the model left the span unchanged,
 /// and 3 choices (`original`, `model`, `linter`) when both proposed different edits.
 pub fn build_adjudication_questions(item: &AdjudicationPromptItem) -> Value {
+    build_adjudication_questions_with_history(item, false)
+}
+
+/// Build the System One `choice` question map for one disagreement item,
+/// optionally instructing the model to respect `authorHistory`.
+pub fn build_adjudication_questions_with_history(
+    item: &AdjudicationPromptItem,
+    has_history: bool,
+) -> Value {
     let mut questions = serde_json::Map::new();
+    let base_instructions = if item.model_sentence.is_some() {
+        ADJUDICATION_THREE_WAY_INSTRUCTIONS
+    } else {
+        ADJUDICATION_TWO_WAY_INSTRUCTIONS
+    };
+    let instructions = if has_history {
+        format!("{base_instructions}{ADJUDICATION_HISTORY_SUFFIX}")
+    } else {
+        base_instructions.to_owned()
+    };
     let question = if item.model_sentence.is_some() {
         json!({
             "type": "choice",
-            "instructions": ADJUDICATION_THREE_WAY_INSTRUCTIONS,
+            "instructions": instructions,
             "criteria": {
                 "original": "Keep the author's original sentence as written.",
                 "model": "Use the proofreader's edit (modelSentence).",
@@ -665,7 +759,7 @@ pub fn build_adjudication_questions(item: &AdjudicationPromptItem) -> Value {
     } else {
         json!({
             "type": "choice",
-            "instructions": ADJUDICATION_TWO_WAY_INSTRUCTIONS,
+            "instructions": instructions,
             "criteria": {
                 "original": "Keep the author's original sentence as written.",
                 "linter": "Use the rule-based checker's suggested fix (linterSentence)."
@@ -1671,5 +1765,65 @@ He wrote a draft.
 Later sentence.
 </after>";
         assert_eq!(msg, expected);
+    }
+
+    #[test]
+    fn voice_history_decision_and_adjudication_prompt_snapshots() {
+        let history = vec![VoiceHistoryExample {
+            author_choice: "rejected".to_owned(),
+            original_sentence: "That fucking meeting dragged on.".to_owned(),
+            revised_sentence: "That dreadful meeting dragged on.".to_owned(),
+            orig_span: "fucking".to_owned(),
+            replacement_span: "dreadful".to_owned(),
+            categories: vec![Category::Style],
+        }];
+        let items = vec![DecisionPromptItem {
+            id: "sent-1".to_owned(),
+            original_sentence: "This fucking build broke.".to_owned(),
+            changed_sentence: "This awful build broke.".to_owned(),
+        }];
+        assert_eq!(
+            build_decision_state_with_history(&items, &[]),
+            build_decision_state(&items)
+        );
+        let state = build_decision_state_with_history(&items, &history);
+        let expected_state = concat!(
+            "{\"authorHistory\":[{\"authorChoice\":\"rejected\",",
+            "\"originalSentence\":\"That fucking meeting dragged on.\",",
+            "\"revisedSentence\":\"That dreadful meeting dragged on.\",",
+            "\"origSpan\":\"fucking\",\"replacementSpan\":\"dreadful\",",
+            "\"categories\":[\"style\"]}],",
+            "\"changes\":[{\"id\":\"sent-1\",",
+            "\"originalSentence\":\"This fucking build broke.\",",
+            "\"changedSentence\":\"This awful build broke.\"}]}"
+        );
+        assert_eq!(state, expected_state);
+
+        let questions = build_decision_questions_with_history(&items, true);
+        assert_eq!(
+            questions["sent-1"]["instructions"],
+            "Does the revised sentence change what the author means, or make an edit this author would reject based on their past choices in authorHistory?\n\nJudge change “sent-1” using its originalSentence and changedSentence in the state, treating authorHistory as read-only examples of this author's past choices (rejected = edits the author dislikes; accepted = edits the author approves)."
+        );
+
+        let adj = AdjudicationPromptItem {
+            id: "disagree-1".to_owned(),
+            original_sentence: "This fucking build broke.".to_owned(),
+            model_sentence: None,
+            linter_sentence: "This awful build broke.".to_owned(),
+            linter_source: "LanguageTool".to_owned(),
+            linter_note: "Offensive word.".to_owned(),
+        };
+        assert_eq!(
+            build_adjudication_state_with_history(&adj, &[]),
+            build_adjudication_state(&adj)
+        );
+        let adj_state = build_adjudication_state_with_history(&adj, &history);
+        assert!(adj_state.contains("\"authorHistory\":[{\"authorChoice\":\"rejected\""));
+        assert!(adj_state.contains("\"linterSource\":\"LanguageTool\""));
+        let adj_q = build_adjudication_questions_with_history(&adj, true);
+        assert_eq!(
+            adj_q["disagree-1"]["instructions"],
+            format!("{ADJUDICATION_TWO_WAY_INSTRUCTIONS}{ADJUDICATION_HISTORY_SUFFIX}")
+        );
     }
 }

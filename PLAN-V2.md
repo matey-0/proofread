@@ -91,7 +91,7 @@ Same fixed UK English light-touch copy-editing behaviour and same configured mod
 
 ---
 
-## Stage 11: Voice history (feedback-driven personalisation)
+## Stage 11: Voice history (feedback-driven personalisation) (complete)
 
 Unlocked once `~/.config/proofread/feedback.jsonl` holds ~300 real accept/reject decisions.
 

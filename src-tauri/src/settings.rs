@@ -91,6 +91,12 @@ pub struct DecisionModelConfig {
     /// choose among original, model and linter. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adjudicate_disagreements: bool,
+    /// Optional Stage 11 voice-history personalisation: retrieve top similar
+    /// past accept/reject decisions from `~/.config/proofread/feedback.jsonl`
+    /// and pass them as read-only examples into `d3:mini` System One state.
+    /// Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_voice_history: bool,
 }
 
 impl Default for DecisionModelConfig {
@@ -101,6 +107,7 @@ impl Default for DecisionModelConfig {
             model: String::new(),
             fallback_to_main_model: false,
             adjudicate_disagreements: false,
+            use_voice_history: false,
         }
     }
 }
@@ -570,14 +577,16 @@ mod tests {
             model: "d1".to_owned(),
             fallback_to_main_model: false,
             adjudicate_disagreements: false,
+            use_voice_history: false,
         };
         save_settings(&dir, &settings).unwrap();
 
         assert_eq!(load_settings(&dir).unwrap(), settings);
 
-        // fallback_to_main_model, adjudicate_disagreements, and languagetool roundtrip when enabled.
+        // fallback_to_main_model, adjudicate_disagreements, use_voice_history, and languagetool roundtrip when enabled.
         settings.decision_model.fallback_to_main_model = true;
         settings.decision_model.adjudicate_disagreements = true;
+        settings.decision_model.use_voice_history = true;
         settings.languagetool = LanguageToolConfig {
             enabled: true,
             base_url: "http://127.0.0.1:8010".to_owned(),
@@ -595,6 +604,7 @@ mod tests {
         assert_eq!(settings.decision_model.model, "d1");
         assert!(!settings.decision_model.fallback_to_main_model);
         assert!(!settings.decision_model.adjudicate_disagreements);
+        assert!(!settings.decision_model.use_voice_history);
     }
 
     #[test]

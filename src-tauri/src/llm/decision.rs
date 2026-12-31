@@ -24,6 +24,9 @@ use ts_rs::TS;
 
 use crate::analysis::stats::sentence_spans;
 use crate::diff::{self, Correction, CorrectionAlternative, CorrectionSeverity, DiffResult, SentenceGroup};
+use crate::feedback::{
+    self, DEFAULT_VOICE_HISTORY_EXAMPLES, FeedbackEntry, VoiceHistoryExample, VoiceHistoryQuery,
+};
 use crate::lint::{Category, Diagnostic, DiagnosticSource, Severity as DiagnosticSeverity, dictionary};
 use crate::offsets::utf16_to_byte;
 use crate::settings::Provider;
@@ -588,11 +591,12 @@ async fn run_systemone_batch(
     provider: &Provider,
     model: &str,
     items: &[DecisionPromptItem],
+    history: &[VoiceHistoryExample],
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<HashMap<String, f64>, (DecisionFailure, String)> {
-    let state = prompts::build_decision_state(items);
-    let questions = prompts::build_decision_questions(items);
+    let state = prompts::build_decision_state_with_history(items, history);
+    let questions = prompts::build_decision_questions_with_history(items, !history.is_empty());
     let raw = client::decision(provider, model, &state, questions, timeout, cancel)
         .await
         .map_err(|error| (classify_decision_error(&error), decision_error_message(&error)))?;
@@ -603,6 +607,70 @@ async fn run_systemone_batch(
             server_error_message(&message),
         )
     })
+}
+
+/// Score one decision item directly against `/v1/systemone`, optionally
+/// injecting retrieved Stage 11 read-only `VoiceHistoryExample`s.
+pub async fn score_decision_item_with_history(
+    provider: &Provider,
+    model: &str,
+    item: &DecisionPromptItem,
+    history: &[VoiceHistoryExample],
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<f64, (DecisionFailure, String)> {
+    let mut parsed = run_systemone_batch(
+        provider,
+        model,
+        std::slice::from_ref(item),
+        history,
+        timeout,
+        cancel,
+    )
+    .await?;
+    parsed.remove(&item.id).ok_or_else(|| {
+        (
+            DecisionFailure::ServerError,
+            format!("the decision response is missing an answer for “{}”", item.id),
+        )
+    })
+}
+
+fn build_decision_history_query(
+    candidate: &SentenceDecisionCandidate,
+    corrections: &[Correction],
+) -> VoiceHistoryQuery {
+    let mut orig_parts = Vec::new();
+    let mut repl_parts = Vec::new();
+    let mut categories = Vec::new();
+    let mut protected = false;
+    let mut guard_rejected = false;
+    let mut optional = false;
+
+    for &idx in &candidate.eligible_correction_indices {
+        let Some(c) = corrections.get(idx) else {
+            continue;
+        };
+        orig_parts.push(c.orig.as_str());
+        repl_parts.push(c.replacement.as_str());
+        if !categories.contains(&c.category) {
+            categories.push(c.category);
+        }
+        protected |= c.protected;
+        guard_rejected |= c.guard_rejected;
+        optional |= c.optional;
+    }
+
+    VoiceHistoryQuery {
+        original_sentence: candidate.item.original_sentence.clone(),
+        revised_sentence: candidate.item.changed_sentence.clone(),
+        orig_span: orig_parts.join(" | "),
+        replacement_span: repl_parts.join(" | "),
+        categories,
+        protected,
+        guard_rejected,
+        optional,
+    }
 }
 
 /// Ask the configured System One decision model about every eligible changed
@@ -626,12 +694,45 @@ pub async fn check_optional_corrections_detailed<F>(
 where
     F: FnMut(u32, u32) + Send,
 {
+    check_optional_corrections_with_history(
+        provider,
+        model,
+        original,
+        diff_result,
+        diagnostics,
+        &[],
+        timeout,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+/// Same as [`check_optional_corrections_detailed`], additionally retrieving top
+/// similar past author decisions from `voice_history` (already resolved via
+/// `feedback::resolve_final_decisions`) when non-empty.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_optional_corrections_with_history<F>(
+    provider: &Provider,
+    model: &str,
+    original: &str,
+    diff_result: &DiffResult,
+    diagnostics: &[Diagnostic],
+    voice_history: &[FeedbackEntry],
+    timeout: Duration,
+    cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<DecisionCheckOutcome, DecisionCheckFailure>
+where
+    F: FnMut(u32, u32) + Send,
+{
     check_optional_corrections_with_batch_size(
         provider,
         model,
         original,
         diff_result,
         diagnostics,
+        voice_history,
         timeout,
         DECISION_BATCH_SIZE,
         cancel,
@@ -647,6 +748,7 @@ async fn check_optional_corrections_with_batch_size<F>(
     original: &str,
     diff_result: &DiffResult,
     diagnostics: &[Diagnostic],
+    voice_history: &[FeedbackEntry],
     timeout: Duration,
     batch_size: usize,
     cancel: &CancellationToken,
@@ -667,8 +769,12 @@ where
     on_progress(0, total);
     let mut answers = HashMap::with_capacity(candidates.len());
     let mut completed = 0u32;
-    let mut batching_supported = true;
-    let effective_batch = batch_size.max(1);
+    let mut batching_supported = voice_history.is_empty();
+    let effective_batch = if voice_history.is_empty() {
+        batch_size.max(1)
+    } else {
+        1
+    };
 
     for chunk in candidates.chunks(effective_batch) {
         if cancel.is_cancelled() {
@@ -683,7 +789,7 @@ where
         if batching_supported && chunk.len() > 1 {
             let batch_items: Vec<DecisionPromptItem> =
                 chunk.iter().map(|candidate| candidate.item.clone()).collect();
-            match run_systemone_batch(provider, model, &batch_items, timeout, cancel).await {
+            match run_systemone_batch(provider, model, &batch_items, &[], timeout, cancel).await {
                 Ok(parsed) => {
                     answers.extend(parsed);
                     completed += chunk.len() as u32;
@@ -724,10 +830,21 @@ where
                     message: String::new(),
                 });
             }
+            let retrieved = if voice_history.is_empty() {
+                Vec::new()
+            } else {
+                let query = build_decision_history_query(candidate, &diff_result.corrections);
+                feedback::retrieve_similar_examples(
+                    &query,
+                    voice_history,
+                    DEFAULT_VOICE_HISTORY_EXAMPLES,
+                )
+            };
             let parsed = run_systemone_batch(
                 provider,
                 model,
                 std::slice::from_ref(&candidate.item),
+                &retrieved,
                 timeout,
                 cancel,
             )
@@ -1354,11 +1471,12 @@ async fn run_adjudication_item(
     provider: &Provider,
     model: &str,
     item: &AdjudicationPromptItem,
+    history: &[VoiceHistoryExample],
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<json::ChoiceAnswer, (DecisionFailure, String)> {
-    let state = prompts::build_adjudication_state(item);
-    let questions = prompts::build_adjudication_questions(item);
+    let state = prompts::build_adjudication_state_with_history(item, history);
+    let questions = prompts::build_adjudication_questions_with_history(item, !history.is_empty());
     let allowed: &[&str] = if item.model_sentence.is_some() {
         &["original", "model", "linter"]
     } else {
@@ -1383,6 +1501,44 @@ async fn run_adjudication_item(
     })
 }
 
+fn build_adjudication_history_query(
+    candidate: &DisagreementCandidate,
+    corrections: &[Correction],
+) -> VoiceHistoryQuery {
+    match &candidate.kind {
+        DisagreementKind::MissedError {
+            orig,
+            linter_replacement,
+            category,
+            ..
+        } => VoiceHistoryQuery {
+            original_sentence: candidate.item.original_sentence.clone(),
+            revised_sentence: candidate.item.linter_sentence.clone(),
+            orig_span: orig.clone(),
+            replacement_span: linter_replacement.clone(),
+            categories: vec![*category],
+            ..VoiceHistoryQuery::default()
+        },
+        DisagreementKind::CompetingEdit {
+            correction_index,
+            linter_replacement,
+            ..
+        } => {
+            let corr = corrections.get(*correction_index);
+            VoiceHistoryQuery {
+                original_sentence: candidate.item.original_sentence.clone(),
+                revised_sentence: candidate.item.linter_sentence.clone(),
+                orig_span: corr.map(|c| c.orig.clone()).unwrap_or_default(),
+                replacement_span: linter_replacement.clone(),
+                categories: corr.map(|c| vec![c.category]).unwrap_or_default(),
+                protected: corr.is_some_and(|c| c.protected),
+                guard_rejected: corr.is_some_and(|c| c.guard_rejected),
+                optional: corr.is_some_and(|c| c.optional),
+            }
+        }
+    }
+}
+
 /// Ask the System One decision model (`choice` question type) to adjudicate
 /// Stage 8 disagreements between linters and the proofreading model.
 #[allow(clippy::too_many_arguments)]
@@ -1393,6 +1549,39 @@ pub async fn adjudicate_disagreements_detailed<F>(
     diff_result: &DiffResult,
     diagnostics: &[Diagnostic],
     dictionary_terms: &[String],
+    timeout: Duration,
+    cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<DecisionCheckOutcome, DecisionCheckFailure>
+where
+    F: FnMut(u32, u32) + Send,
+{
+    adjudicate_disagreements_with_history(
+        provider,
+        model,
+        original,
+        diff_result,
+        diagnostics,
+        dictionary_terms,
+        &[],
+        timeout,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+/// Same as [`adjudicate_disagreements_detailed`], additionally retrieving top
+/// similar past author decisions from `voice_history` when non-empty.
+#[allow(clippy::too_many_arguments)]
+pub async fn adjudicate_disagreements_with_history<F>(
+    provider: &Provider,
+    model: &str,
+    original: &str,
+    diff_result: &DiffResult,
+    diagnostics: &[Diagnostic],
+    dictionary_terms: &[String],
+    voice_history: &[FeedbackEntry],
     timeout: Duration,
     cancel: &CancellationToken,
     mut on_progress: F,
@@ -1422,25 +1611,42 @@ where
                 message: String::new(),
             });
         }
-        let answer = run_adjudication_item(provider, model, &candidate.item, timeout, cancel)
-            .await
-            .map_err(|(kind, message)| {
-                if cancel.is_cancelled() {
-                    DecisionCheckFailure {
-                        checked: completed,
-                        kind: None,
-                        explanation: "Cancelled.".to_owned(),
-                        message: String::new(),
-                    }
-                } else {
-                    DecisionCheckFailure {
-                        checked: completed,
-                        kind: Some(kind),
-                        explanation: kind.explanation().to_owned(),
-                        message,
-                    }
+        let retrieved = if voice_history.is_empty() {
+            Vec::new()
+        } else {
+            let query = build_adjudication_history_query(candidate, &diff_result.corrections);
+            feedback::retrieve_similar_examples(
+                &query,
+                voice_history,
+                DEFAULT_VOICE_HISTORY_EXAMPLES,
+            )
+        };
+        let answer = run_adjudication_item(
+            provider,
+            model,
+            &candidate.item,
+            &retrieved,
+            timeout,
+            cancel,
+        )
+        .await
+        .map_err(|(kind, message)| {
+            if cancel.is_cancelled() {
+                DecisionCheckFailure {
+                    checked: completed,
+                    kind: None,
+                    explanation: "Cancelled.".to_owned(),
+                    message: String::new(),
                 }
-            })?;
+            } else {
+                DecisionCheckFailure {
+                    checked: completed,
+                    kind: Some(kind),
+                    explanation: kind.explanation().to_owned(),
+                    message,
+                }
+            }
+        })?;
         answers.insert(candidate.id.clone(), answer);
         completed += 1;
         on_progress(completed, total);
@@ -1829,6 +2035,7 @@ mod tests {
             "d1",
             original,
             &diff_result,
+            &[],
             &[],
             Duration::from_secs(2),
             6,
@@ -2544,5 +2751,64 @@ mod tests {
 
         // Sentence groups were rebuilt cleanly for both cards.
         assert_eq!(outcome.updated.groups.len(), 2);
+    }
+
+    #[test]
+    fn voice_history_injects_similar_past_decisions_into_systemone_state() {
+        let history = vec![FeedbackEntry {
+            timestamp: "2026-12-31T00:00:00Z".to_owned(),
+            action: feedback::FeedbackAction::Reject,
+            original_sentence: "That fucking meeting dragged on forever.".to_owned(),
+            revised_sentence: "That dreadful meeting dragged on forever.".to_owned(),
+            orig_span: "fucking".to_owned(),
+            replacement_span: "dreadful".to_owned(),
+            categories: vec![Category::Style],
+            severity: CorrectionSeverity::Low,
+            optional: false,
+            protected: false,
+            protected_reason: None,
+            guard_rejected: false,
+            warnings: Vec::new(),
+            provider: "flm".to_owned(),
+            model: "gemma".to_owned(),
+            prompt_version: feedback::PROMPT_VERSION.to_owned(),
+        }];
+        let original = "This fucking build failed again.";
+        let corrected = "This awful build failed again.";
+        let diff_result = diff::diff_corrections(original, corrected, &[]);
+        let server = MockServer::start(|request| {
+            let body = request.json();
+            let state: serde_json::Value =
+                serde_json::from_str(body["state"].as_str().unwrap()).unwrap();
+            let past = state["authorHistory"].as_array().expect("authorHistory");
+            assert_eq!(past.len(), 1);
+            assert_eq!(past[0]["authorChoice"], "rejected");
+            assert_eq!(past[0]["origSpan"], "fucking");
+            let q = body["questions"]["sent-1"]["instructions"].as_str().unwrap();
+            assert!(q.contains("authorHistory"), "{q}");
+            MockResponse::json(
+                200,
+                r#"{"model":"d3-mini","answers":{"sent-1":{"type":"noul","noul":0.84}}}"#,
+            )
+        });
+        let provider = Provider {
+            id: "flm".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let outcome = tauri::async_runtime::block_on(check_optional_corrections_with_history(
+            &provider,
+            "d3:mini",
+            original,
+            &diff_result,
+            &[],
+            &history,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            |_, _| {},
+        ))
+        .unwrap();
+        assert_eq!(outcome.checked, 1);
+        assert!(outcome.updated.corrections[0].optional);
     }
 }
