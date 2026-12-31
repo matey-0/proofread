@@ -9,8 +9,11 @@ use std::sync::Mutex;
 use crate::analysis::stats::sentence_spans;
 
 pub const TARGET_CHUNK_WORDS: usize = 400;
-pub const DEFAULT_CONTEXT_WORDS: usize = 120;
-pub const DEFAULT_CONTEXT_SENTENCES: usize = 3;
+/// Leaner neighbour context cap (calibrated in Stage 12: cuts prefill words
+/// 24–51% on multi-chunk documents while keeping quality parity and improving
+/// boundary chunk cache hits).
+pub const DEFAULT_CONTEXT_WORDS: usize = 80;
+pub const DEFAULT_CONTEXT_SENTENCES: usize = 2;
 const DEFAULT_CACHE_CAPACITY: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +68,23 @@ impl ChunkedText {
         out.push_str(&self.leading);
         for (index, chunk) in self.chunks.iter().enumerate() {
             match completed.get(index) {
+                Some(text) => out.push_str(text),
+                None => out.push_str(&chunk.text),
+            }
+            out.push_str(&chunk.separator_after);
+        }
+        out
+    }
+
+    /// Rejoin any subset of completed chunks (`Some(text)`) while leaving
+    /// incomplete chunks (`None`) as their exact original text. Used for
+    /// progressive concurrent chunk delivery and retaining completed chunks
+    /// when Stop is pressed mid-run.
+    pub fn join_completed_sparse(&self, completed: &[Option<String>]) -> String {
+        let mut out = String::new();
+        out.push_str(&self.leading);
+        for (index, chunk) in self.chunks.iter().enumerate() {
+            match completed.get(index).and_then(Option::as_deref) {
                 Some(text) => out.push_str(text),
                 None => out.push_str(&chunk.text),
             }
@@ -564,12 +584,12 @@ mod tests {
         assert_eq!(chunked.chunks[0].before, None);
         let after = chunked.chunks[0].after.as_deref().unwrap();
         assert!(word_count(after) <= DEFAULT_CONTEXT_WORDS, "{after}");
-        assert!(after.contains("c1_0") && after.contains("c3_0"));
-        assert!(!after.contains("c4_0"));
+        assert!(after.contains("c1_0") && after.contains("c2_0"));
+        assert!(!after.contains("c3_0"));
         let before = chunked.chunks[1].before.as_deref().unwrap();
         assert!(word_count(before) <= DEFAULT_CONTEXT_WORDS, "{before}");
-        assert!(before.contains("b5_0") && before.contains("b3_0"));
-        assert!(!before.contains("b1_0"));
+        assert!(before.contains("b5_0") && before.contains("b4_0"));
+        assert!(!before.contains("b3_0"));
         assert_eq!(chunked.chunks[1].after, None);
         assert_eq!(reconstitute(&chunked), text);
     }
@@ -583,6 +603,10 @@ mod tests {
             "  ONE\n\n\n  two\r\n\t \r\nthree\n"
         );
         assert_eq!(chunked.join_completed_partial(&[]), text);
+        assert_eq!(
+            chunked.join_completed_sparse(&[None, Some("TWO".to_owned()), None]),
+            "  one\n\n\n  TWO\r\n\t \r\nthree\n"
+        );
     }
 
     #[test]

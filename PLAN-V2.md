@@ -101,7 +101,7 @@ Unlocked once `~/.config/proofread/feedback.jsonl` holds ~300 real accept/reject
 
 ---
 
-## Stage 12: Speed without giving up Gemma 4 26B quality
+## Stage 12: Speed without giving up Gemma 4 26B quality (complete)
 
 Targeted speedups that preserve full-chunk prose quality:
 

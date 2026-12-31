@@ -81,6 +81,9 @@
   let ltTestResult = $state<LanguageToolTestResult | null>(null);
   let ltTestRequestId = 0;
   let theme = $state<Theme>(initial?.theme ?? "system");
+  let chunkConcurrency = $state<number>(
+    Math.min(4, Math.max(1, initial?.chunkConcurrency ?? 1)),
+  );
   let feedbackLogEnabled = $state<boolean>(initial?.feedbackLogEnabled ?? false);
   let feedbackStatus = $state<FeedbackLogStatus | null>(null);
   let feedbackNotice = $state<string | null>(null);
@@ -528,6 +531,7 @@
       theme,
       valePath,
       requestTimeoutSec,
+      chunkConcurrency: Math.min(4, Math.max(1, Math.round(chunkConcurrency))),
       context: initial?.context ?? "Use Oxford commas",
       enableHarper: initial?.enableHarper ?? true,
       enableVale: initial?.enableVale ?? true,
@@ -726,6 +730,32 @@
           {:else if !proofreadRow.provider}
             <p class="field-note">Choose a provider for proofreading.</p>
           {/if}
+        </div>
+        <div class="concurrency-row">
+          <label class="concurrency-field">
+            <span>Chunk concurrency</span>
+            <select
+              id="chunk-concurrency"
+              value={String(chunkConcurrency)}
+              onchange={(event) => {
+                const parsed = Number.parseInt(
+                  (event.currentTarget as HTMLSelectElement).value,
+                  10,
+                );
+                chunkConcurrency = Number.isFinite(parsed)
+                  ? Math.min(4, Math.max(1, parsed))
+                  : 1;
+              }}
+            >
+              <option value="1">1 (default, single-slot / NPU)</option>
+              <option value="2">2 parallel chunks</option>
+              <option value="3">3 parallel chunks</option>
+              <option value="4">4 parallel chunks</option>
+            </select>
+          </label>
+          <p class="field-note">
+            Keep at 1 for single-slot servers like FastFlowLM; raise to 2–4 on multi-slot llama.cpp or vLLM servers.
+          </p>
         </div>
       </section>
 
@@ -1681,6 +1711,25 @@
   button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
+  }
+
+  .concurrency-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
+  }
+
+  .concurrency-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-width: 280px;
+  }
+
+  .concurrency-field span {
+    font-size: 12px;
+    color: var(--text-muted);
   }
 
   @media (max-width: 620px) {

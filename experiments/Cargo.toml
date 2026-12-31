@@ -8,6 +8,10 @@ description = "Stage 3 & Stage 10 copy-edit experiments (uses the app library wi
 name = "stage10_pass2"
 path = "src/stage10_pass2.rs"
 
+[[bin]]
+name = "stage12_speed"
+path = "src/stage12_speed.rs"
+
 [dependencies]
 proofread_lib = { package = "proofread", path = "../src-tauri" }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }

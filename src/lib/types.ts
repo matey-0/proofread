@@ -192,7 +192,11 @@ export type RepetitionVerdict = "intentional" | "distracting";
  */
 export type SentenceGroup = { id: string, origStart: number, origEnd: number, orig: string, correctionIds: Array<string>, };
 
-export type Settings = { providers: Array<Provider>, provider: string, model: string, depth: ProofreadDepth, decisionModel: DecisionModelConfig, languagetool: LanguageToolConfig, theme: Theme, valePath: string | null, requestTimeoutSec: number, context: string, enableHarper: boolean, enableVale: boolean, groundWithLinters: boolean, 
+export type Settings = { providers: Array<Provider>, provider: string, model: string, depth: ProofreadDepth, decisionModel: DecisionModelConfig, languagetool: LanguageToolConfig, theme: Theme, valePath: string | null, requestTimeoutSec: number, 
+/**
+ * Number of chunks to proofread in parallel (`1..=4`, default `1`).
+ */
+chunkConcurrency: number, context: string, enableHarper: boolean, enableVale: boolean, groundWithLinters: boolean, 
 /**
  * Optional local accept/reject/undo feedback log (`~/.config/proofread/feedback.jsonl`).
  * Off by default; stores edited sentence pairs and metadata locally (never full documents).

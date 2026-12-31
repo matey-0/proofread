@@ -115,6 +115,52 @@ impl MockServer {
         }
     }
 
+    /// Like [`MockServer::start`], but serves each incoming connection on its
+    /// own thread so tests can verify true concurrent client requests.
+    pub fn start_concurrent<F>(handler: F) -> Self
+    where
+        F: Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("mock server address");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let thread_stop = Arc::clone(&stop);
+        let thread_requests = Arc::clone(&requests);
+        let handler = Arc::new(handler);
+
+        let handle = thread::spawn(move || {
+            loop {
+                if thread_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let reqs = Arc::clone(&thread_requests);
+                        let h = Arc::clone(&handler);
+                        thread::spawn(move || {
+                            let _ = handle_connection(stream, &*h, &reqs);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            stop,
+            requests,
+            handle: Some(handle),
+        }
+    }
+
     pub fn url(&self) -> String {
         format!("http://{}", self.addr)
     }

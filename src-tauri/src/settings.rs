@@ -18,6 +18,15 @@ pub const DEFAULT_LANGUAGETOOL_URL: &str = "http://localhost:8010";
 pub const DEFAULT_CONTEXT: &str = "Use Oxford commas";
 /// Maximum number of characters the context box accepts.
 pub const MAX_CONTEXT_CHARS: usize = 500;
+/// Default parallel chunk requests (1 is best for single-slot NPU servers such
+/// as FastFlowLM; 2–4 speeds up multi-chunk runs on multi-slot llama.cpp/vLLM).
+pub const DEFAULT_CHUNK_CONCURRENCY: u8 = 1;
+pub const MIN_CHUNK_CONCURRENCY: u8 = 1;
+pub const MAX_CHUNK_CONCURRENCY: u8 = 4;
+
+pub fn clamp_chunk_concurrency(value: u8) -> u8 {
+    value.clamp(MIN_CHUNK_CONCURRENCY, MAX_CHUNK_CONCURRENCY)
+}
 
 const LEGACY_PRESETS_DIR: &str = "presets";
 const LEGACY_DEFAULT_PRESET: &str = "default-uk";
@@ -144,6 +153,8 @@ pub struct Settings {
     pub theme: Theme,
     pub vale_path: Option<String>,
     pub request_timeout_sec: u32,
+    /// Number of chunks to proofread in parallel (`1..=4`, default `1`).
+    pub chunk_concurrency: u8,
     pub context: String,
     pub enable_harper: bool,
     pub enable_vale: bool,
@@ -165,6 +176,7 @@ impl Default for Settings {
             theme: Theme::System,
             vale_path: None,
             request_timeout_sec: 120,
+            chunk_concurrency: DEFAULT_CHUNK_CONCURRENCY,
             context: DEFAULT_CONTEXT.to_owned(),
             enable_harper: true,
             enable_vale: true,
@@ -200,6 +212,7 @@ struct SettingsWire {
     theme: Option<Theme>,
     vale_path: Option<String>,
     request_timeout_sec: Option<u32>,
+    chunk_concurrency: Option<u8>,
     context: Option<String>,
     enable_harper: Option<bool>,
     enable_vale: Option<bool>,
@@ -236,6 +249,9 @@ impl<'de> Deserialize<'de> for Settings {
             request_timeout_sec: wire
                 .request_timeout_sec
                 .unwrap_or(defaults.request_timeout_sec),
+            chunk_concurrency: clamp_chunk_concurrency(
+                wire.chunk_concurrency.unwrap_or(defaults.chunk_concurrency),
+            ),
             context: wire.context.unwrap_or(defaults.context),
             enable_harper: wire.enable_harper.unwrap_or(defaults.enable_harper),
             enable_vale: wire.enable_vale.unwrap_or(defaults.enable_vale),
@@ -408,6 +424,7 @@ mod tests {
                 "theme": "system",
                 "valePath": null,
                 "requestTimeoutSec": 120,
+                "chunkConcurrency": 1,
                 "context": "Use Oxford commas",
                 "enableHarper": true,
                 "enableVale": true,
@@ -458,6 +475,7 @@ mod tests {
         assert_eq!(settings.decision_model, DecisionModelConfig::default());
         assert_eq!(settings.theme, Theme::Dark);
         assert_eq!(settings.request_timeout_sec, 45);
+        assert_eq!(settings.chunk_concurrency, 1);
         assert_eq!(settings.vale_path, None);
         assert_eq!(settings.context, DEFAULT_CONTEXT);
         assert!(settings.enable_harper);
@@ -569,6 +587,7 @@ mod tests {
         settings.provider = "custom".to_owned();
         settings.model = "qwen".to_owned();
         settings.depth = ProofreadDepth::Thorough;
+        settings.chunk_concurrency = 3;
         settings.context = "Use serial commas".to_owned();
         settings.enable_vale = false;
         settings.decision_model = DecisionModelConfig {
@@ -605,6 +624,16 @@ mod tests {
         assert!(!settings.decision_model.fallback_to_main_model);
         assert!(!settings.decision_model.adjudicate_disagreements);
         assert!(!settings.decision_model.use_voice_history);
+    }
+
+    #[test]
+    fn chunk_concurrency_is_clamped_between_one_and_four() {
+        let low: Settings = serde_json::from_str(r#"{"chunkConcurrency":0}"#).unwrap();
+        assert_eq!(low.chunk_concurrency, 1);
+        let high: Settings = serde_json::from_str(r#"{"chunkConcurrency":99}"#).unwrap();
+        assert_eq!(high.chunk_concurrency, 4);
+        let valid: Settings = serde_json::from_str(r#"{"chunkConcurrency":3}"#).unwrap();
+        assert_eq!(valid.chunk_concurrency, 3);
     }
 
     #[test]

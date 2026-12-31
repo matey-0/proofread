@@ -258,3 +258,38 @@ test("Self-hosted LanguageTool URL and Test button are disabled when LanguageToo
   assert.ok(btnDisabled, "LanguageTool Test button must be disabled when off");
   assert.match(attributeText(btnDisabled), /!languagetool\.enabled/);
 });
+
+test("Chunk concurrency selector offers 1 to 4 parallel chunks", () => {
+  const ast = parse(source, { modern: true });
+  const elements: AstNode[] = [];
+  walk(ast, (node) => {
+    if (node.type === "RegularElement") {
+      elements.push(node);
+    }
+  });
+
+  const select = elements.find(
+    (el) =>
+      el.name === "select" &&
+      attributesOf(el).some(
+        (attr) =>
+          attr.type === "Attribute" &&
+          attr.name === "id" &&
+          staticText(attr.value) === "chunk-concurrency",
+      ),
+  );
+  assert.ok(select, "expected a #chunk-concurrency select in SettingsDialog");
+  const optionValues: string[] = [];
+  walk(select, (node) => {
+    if (node.type === "RegularElement" && node.name === "option") {
+      const valueAttr = attributesOf(node).find(
+        (attr) => attr.type === "Attribute" && attr.name === "value",
+      );
+      if (valueAttr) {
+        const val = staticText(valueAttr.value);
+        if (val) optionValues.push(val);
+      }
+    }
+  });
+  assert.deepEqual(optionValues, ["1", "2", "3", "4"]);
+});

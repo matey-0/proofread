@@ -1,9 +1,11 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use ts_rs::TS;
 
 use crate::analysis::LocalAnalysis;
@@ -1012,6 +1014,24 @@ where
             "Add some text to proofread first.".to_owned(),
         ));
     }
+    let concurrency = settings::clamp_chunk_concurrency(settings.chunk_concurrency) as usize;
+    if concurrency > 1 && total > 1 {
+        return proofread_chunks_concurrent(
+            provider,
+            model,
+            text,
+            &chunked,
+            diagnostics,
+            settings,
+            timeout,
+            cancel,
+            run_id,
+            cache,
+            concurrency,
+            emit,
+        )
+        .await;
+    }
     let total_u32 = total as u32;
     let ranges = chunked.chunk_utf16_ranges();
     let mut corrected: Vec<String> = Vec::with_capacity(total);
@@ -1194,6 +1214,284 @@ where
         None
     } else {
         Some(warnings.join(" "))
+    };
+    Ok(ProofreadOutcome {
+        corrected,
+        first_token_ms,
+        total_ms,
+        warning,
+    })
+}
+
+struct ConcurrentChunkResult {
+    index: usize,
+    cache_key: ChunkCacheKey,
+    text: String,
+    clean: bool,
+    first_token_ms: u32,
+    warning: Option<String>,
+}
+
+/// Bounded parallel chunk proofreading (`concurrency` in `2..=4`) for
+/// multi-slot local servers (llama.cpp / vLLM). Preserves exact chunk order,
+/// original whitespace, `ChunkCache` reuse, and partial-cancel retention.
+#[allow(clippy::too_many_arguments)]
+async fn proofread_chunks_concurrent<E>(
+    provider: &Provider,
+    model: &str,
+    text: &str,
+    chunked: &chunk::ChunkedText,
+    diagnostics: &[Diagnostic],
+    settings: &Settings,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    run_id: u32,
+    cache: Option<&ChunkCache>,
+    concurrency: usize,
+    emit: &mut E,
+) -> Result<ProofreadOutcome, ProofreadFailure>
+where
+    E: FnMut(LlmEvent) + Send,
+{
+    let total = chunked.chunks.len();
+    let total_u32 = total as u32;
+    let ranges = chunked.chunk_utf16_ranges();
+    let run_started = Instant::now();
+
+    let mut slots: Vec<Option<String>> = vec![None; total];
+    let mut warnings: Vec<(usize, String)> = Vec::new();
+    let mut first_token_ms: Option<u32> = None;
+    let mut completed_count = 0u32;
+
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    let local_cancel = CancellationToken::new();
+    let bridge_parent = cancel.clone();
+    let bridge_child = local_cancel.clone();
+    let cancel_bridge = tokio::spawn(async move {
+        bridge_parent.cancelled().await;
+        bridge_child.cancel();
+    });
+
+    let mut join_set: JoinSet<Result<ConcurrentChunkResult, (usize, client::LlmError)>> =
+        JoinSet::new();
+
+    for (index, chunk) in chunked.chunks.iter().enumerate() {
+        if cancel.is_cancelled() {
+            local_cancel.cancel();
+            break;
+        }
+        let (range_start, range_end) = ranges.get(index).copied().unwrap_or((0, 0));
+        let chunk_diagnostics = localize_diagnostics(diagnostics, range_start, range_end);
+        let grounding_sig = prompts::grounding_signature(
+            settings.ground_with_linters,
+            &chunk.text,
+            &chunk_diagnostics,
+        );
+        let cache_key = ChunkCacheKey {
+            provider_id: provider.id.clone(),
+            base_url: provider.base_url.clone(),
+            model: model.to_owned(),
+            context: settings.context.trim().to_owned(),
+            ground_with_linters: settings.ground_with_linters,
+            text: chunk.text.clone(),
+            before: chunk.before.clone(),
+            after: chunk.after.clone(),
+            grounding_signature: grounding_sig,
+        };
+
+        if let Some(cached) = cache.and_then(|c| c.get(&cache_key)) {
+            if first_token_ms.is_none() {
+                first_token_ms = Some(elapsed_ms(run_started));
+            }
+            slots[index] = Some(cached);
+            completed_count += 1;
+            let partial_text = chunked.join_completed_sparse(&slots);
+            let partial_diff = diff::diff_corrections(text, &partial_text, diagnostics);
+            emit(LlmEvent::progress(run_id, completed_count, total_u32));
+            emit(LlmEvent::chunk_done(
+                run_id,
+                completed_count,
+                total_u32,
+                partial_text,
+                partial_diff,
+            ));
+            continue;
+        }
+
+        let has_neighbours = chunk.before.is_some() || chunk.after.is_some();
+        let user_message = prompts::build_chunk_user_message(
+            &chunk.text,
+            chunk.before.as_deref(),
+            chunk.after.as_deref(),
+        );
+        let system_prompt_1 = prompts::build_chunk_system_prompt(
+            &settings.context,
+            settings.ground_with_linters,
+            &chunk.text,
+            &chunk_diagnostics,
+            has_neighbours,
+        );
+        let system_prompt_2 = prompts::build_chunk_retry_system_prompt(
+            &settings.context,
+            settings.ground_with_linters,
+            &chunk.text,
+            &chunk_diagnostics,
+            has_neighbours,
+        );
+        let chunk_text = chunk.text.clone();
+        let provider_cloned = provider.clone();
+        let model_cloned = model.to_owned();
+        let sem = Arc::clone(&semaphore);
+        let task_cancel = local_cancel.clone();
+        let chunk_number = (index + 1) as u32;
+
+        join_set.spawn(async move {
+            let _permit = tokio::select! {
+                _ = task_cancel.cancelled() => return Err((index, client::LlmError::Cancelled)),
+                permit = sem.acquire_owned() => match permit {
+                    Ok(p) => p,
+                    Err(_) => return Err((index, client::LlmError::Cancelled)),
+                }
+            };
+            let mut attempts = 0;
+            loop {
+                if task_cancel.is_cancelled() {
+                    return Err((index, client::LlmError::Cancelled));
+                }
+                attempts += 1;
+                let sys = if attempts == 1 {
+                    &system_prompt_1
+                } else {
+                    &system_prompt_2
+                };
+                match client::stream_chat(
+                    &provider_cloned,
+                    &model_cloned,
+                    sys,
+                    &user_message,
+                    prompts::PROOFREAD_TEMPERATURE,
+                    timeout,
+                    &task_cancel,
+                    |_| {},
+                )
+                .await
+                {
+                    Err(error) => return Err((index, error)),
+                    Ok(outcome) => {
+                        if attempts == 1 && retry_reason(&chunk_text, &outcome.cleanup).is_some() {
+                            continue;
+                        }
+                        let warning = if attempts > 1 {
+                            retry_reason(&chunk_text, &outcome.cleanup)
+                                .map(|reason| chunk_warning(chunk_number, total_u32, &reason))
+                        } else {
+                            None
+                        };
+                        let clean = warning.is_none();
+                        return Ok(ConcurrentChunkResult {
+                            index,
+                            cache_key,
+                            text: outcome.cleanup.text,
+                            clean,
+                            first_token_ms: outcome.first_token_ms,
+                            warning,
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    if !join_set.is_empty() && !cancel.is_cancelled() {
+        emit(LlmEvent::progress(
+            run_id,
+            completed_count.saturating_add(1).min(total_u32),
+            total_u32,
+        ));
+    }
+
+    let mut first_error: Option<String> = None;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(result)) => {
+                if first_token_ms.is_none() {
+                    first_token_ms = Some(result.first_token_ms);
+                }
+                if result.clean
+                    && let Some(cache) = cache
+                {
+                    cache.insert(result.cache_key, result.text.clone());
+                }
+                if let Some(w) = result.warning {
+                    warnings.push((result.index, w));
+                }
+                slots[result.index] = Some(result.text);
+                completed_count += 1;
+                let partial_text = chunked.join_completed_sparse(&slots);
+                let partial_diff = diff::diff_corrections(text, &partial_text, diagnostics);
+                emit(LlmEvent::progress(run_id, completed_count, total_u32));
+                emit(LlmEvent::chunk_done(
+                    run_id,
+                    completed_count,
+                    total_u32,
+                    partial_text,
+                    partial_diff,
+                ));
+            }
+            Ok(Err((_index, client::LlmError::Cancelled))) => {}
+            Ok(Err((index, error))) => {
+                if first_error.is_none() {
+                    first_error = Some(chunk_error((index + 1) as u32, total_u32, &error));
+                }
+                local_cancel.cancel();
+            }
+            Err(join_err) => {
+                if first_error.is_none() && !join_err.is_cancelled() {
+                    first_error = Some(format!("Chunk worker failed: {join_err}"));
+                }
+                local_cancel.cancel();
+            }
+        }
+    }
+
+    cancel_bridge.abort();
+    warnings.sort_by_key(|(idx, _)| *idx);
+    let mut warning_list: Vec<String> = warnings.into_iter().map(|(_, w)| w).collect();
+
+    if cancel.is_cancelled() {
+        if completed_count == 0 {
+            return Err(ProofreadFailure::Cancelled);
+        }
+        let partial = chunked.join_completed_sparse(&slots);
+        let total_ms = elapsed_ms(run_started);
+        let first_token_ms = first_token_ms.unwrap_or(total_ms);
+        warning_list.push(format!(
+            "Stopped after chunk {completed_count} of {total_u32}. Completed chunks were kept."
+        ));
+        return Err(ProofreadFailure::CancelledPartial(ProofreadOutcome {
+            corrected: partial,
+            first_token_ms,
+            total_ms,
+            warning: Some(warning_list.join(" ")),
+        }));
+    }
+
+    if let Some(error) = first_error {
+        return Err(ProofreadFailure::Error(error));
+    }
+
+    let corrected_chunks: Vec<String> = slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, slot)| slot.unwrap_or_else(|| chunked.chunks[i].text.clone()))
+        .collect();
+    let corrected = chunked.join_corrected(&corrected_chunks);
+    let total_ms = elapsed_ms(run_started);
+    let first_token_ms = first_token_ms.unwrap_or(total_ms);
+    let warning = if warning_list.is_empty() {
+        None
+    } else {
+        Some(warning_list.join(" "))
     };
     Ok(ProofreadOutcome {
         corrected,
@@ -3083,5 +3381,95 @@ mod tests {
             "{:?}",
             result.warning
         );
+    }
+
+    #[test]
+    fn concurrent_chunks_preserve_order_whitespace_cache_and_run_in_parallel() {
+        use std::sync::atomic::AtomicUsize;
+        use crate::llm::mock_server::{MockResponse, MockServer, sse_delta, sse_done};
+
+        let p1 = format!("first {} teh", vec!["alpha"; 398].join(" "));
+        let p2 = format!("second {} teh", vec!["beta"; 398].join(" "));
+        let p3 = format!("third {} teh", vec!["gamma"; 398].join(" "));
+        let text = format!("\n  {p1}\r\n\r\n  {p2}\n\n\n{p3}\n");
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_in_flight_srv = Arc::clone(&max_in_flight);
+
+        let server = MockServer::start_concurrent(move |request| {
+            let active = in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight_srv.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(80));
+            in_flight_srv.fetch_sub(1, Ordering::SeqCst);
+            let body = request.json();
+            let user = body["messages"][1]["content"].as_str().unwrap();
+            let inner = extract_text_block(user);
+            let corrected = inner.replace("teh", "the");
+            MockResponse::Sse {
+                chunks: vec![sse_delta(&corrected), sse_done()],
+                delay_ms: 0,
+            }
+        });
+        let provider = Provider {
+            id: "multi".to_owned(),
+            base_url: server.url(),
+            bearer_token: None,
+        };
+        let mut settings = Settings::default();
+        settings.chunk_concurrency = 3;
+        let cache = ChunkCache::default();
+        let mut events = Vec::new();
+        let outcome = tauri::async_runtime::block_on(proofread_chunks(
+            &provider,
+            "model",
+            &text,
+            &[],
+            &settings,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+            10,
+            Some(&cache),
+            &mut |event| events.push(event),
+        ))
+        .unwrap();
+
+        assert_eq!(outcome.corrected, text.replace("teh", "the"));
+        assert!(outcome.corrected.starts_with("\n  "));
+        assert!(outcome.corrected.contains("\r\n\r\n  "));
+        assert!(outcome.corrected.contains("\n\n\n"));
+        assert!(outcome.corrected.ends_with('\n'));
+        assert_eq!(server.requests().len(), 3);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected concurrent chunk requests, max_in_flight={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == LlmEventKind::ChunkDone)
+                .count(),
+            3
+        );
+
+        // Second run with the same text hits the ChunkCache for all 3 chunks
+        // (0 new server requests).
+        let outcome2 = tauri::async_runtime::block_on(proofread_chunks(
+            &provider,
+            "model",
+            &text,
+            &[],
+            &settings,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+            11,
+            Some(&cache),
+            &mut |_| {},
+        ))
+        .unwrap();
+        assert_eq!(outcome2.corrected, outcome.corrected);
+        assert_eq!(server.requests().len(), 3);
     }
 }
