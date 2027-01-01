@@ -284,12 +284,11 @@ Dark theme by default, follow system theme. Native window decorations are disabl
 - Top row: the Settings button and a Close button at the far right.
 - Second row, visible only when there is a result: the corrections summary with a pencil icon: “4 corrections (+4/−4)” on the left, and the **Diff | Clean** toggle on the right.
 
-**Proofreading options popover** (anchored under the sliders button, scrollable)
+**Context popover** (anchored under the sliders button in the left header)
 
 1. Context textarea with a counter (max 500).
-2. Toggles for “Use Harper”, “Use Vale”, “Use linter results to guide the rewrite”.
 
-Changes apply to settings immediately and persist. Re-run proofread automatically only if the user has pressed Proofread at least once for the current text, and debounce it by 800 ms.
+Changes apply to settings immediately and persist. Re-run proofread automatically only if the user has pressed Proofread at least once for the current text, and debounce it by 800 ms. All linter toggles (Harper, Vale, rewrite grounding, LanguageTool, Vale styles), model/provider configuration, protected spans, personal dictionary, feedback log, appearance, shortcuts, and reset-to-defaults live in the tabbed **Settings** dialog (`Models`, `Linters`, `Writing`, `General`).
 
 **Left pane: input**
 

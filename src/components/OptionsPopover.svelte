@@ -4,9 +4,8 @@
   let popoverEl = $state<HTMLDivElement | undefined>();
 
   $effect(() => {
-    // Move focus into the popover when it opens.
-    const first = popoverEl?.querySelector<HTMLElement>("textarea, input, button");
-    first?.focus();
+    const field = popoverEl?.querySelector<HTMLElement>("textarea");
+    field?.focus();
   });
 
   function trapTab(event: KeyboardEvent): void {
@@ -43,7 +42,7 @@
   class="popover"
   role="dialog"
   aria-modal="true"
-  aria-label="Proofreading options"
+  aria-label="Proofreading context"
   tabindex="-1"
   bind:this={popoverEl}
   onkeydown={trapTab}
@@ -61,51 +60,6 @@
       {contextLength}/500
     </span>
   </section>
-
-  <section class="group">
-    <h3>Linters</h3>
-    <div class="toggles">
-      <label class="toggle-row">
-        <span>Use Harper</span>
-        <input
-          type="checkbox"
-          role="switch"
-          checked={app.settings?.enableHarper ?? false}
-          onchange={(event) =>
-            app.updateSettings({
-              enableHarper: (event.currentTarget as HTMLInputElement).checked,
-            })}
-        />
-        <span class="switch" aria-hidden="true"></span>
-      </label>
-      <label class="toggle-row">
-        <span>Use Vale</span>
-        <input
-          type="checkbox"
-          role="switch"
-          checked={app.settings?.enableVale ?? false}
-          onchange={(event) =>
-            app.updateSettings({
-              enableVale: (event.currentTarget as HTMLInputElement).checked,
-            })}
-        />
-        <span class="switch" aria-hidden="true"></span>
-      </label>
-      <label class="toggle-row">
-        <span>Use linter results to guide the rewrite</span>
-        <input
-          type="checkbox"
-          role="switch"
-          checked={app.settings?.groundWithLinters ?? false}
-          onchange={(event) =>
-            app.updateSettings({
-              groundWithLinters: (event.currentTarget as HTMLInputElement).checked,
-            })}
-        />
-        <span class="switch" aria-hidden="true"></span>
-      </label>
-    </div>
-  </section>
 </div>
 
 <style>
@@ -114,13 +68,8 @@
     top: calc(100% + 8px);
     left: 0;
     z-index: 15;
-    width: min(420px, calc(100vw - 32px));
-    max-height: min(600px, calc(100vh - 72px));
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-    padding: 14px;
+    width: min(400px, calc(100vw - 32px));
+    padding: 12px 14px;
     border: 1px solid var(--border);
     border-radius: 10px;
     background: var(--bg-output);
@@ -145,7 +94,7 @@
   textarea {
     width: 100%;
     box-sizing: border-box;
-    min-height: 68px;
+    min-height: 76px;
     resize: vertical;
     padding: 8px 9px;
     border: 1px solid var(--border);
@@ -154,7 +103,7 @@
     color: var(--text);
     font: inherit;
     font-size: 13px;
-    line-height: 1.4;
+    line-height: 1.45;
   }
 
   textarea:focus-visible {
@@ -173,68 +122,4 @@
   .counter.at-limit {
     color: var(--danger);
   }
-
-  .toggles {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .toggle-row {
-    position: relative;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    min-height: 32px;
-    font-size: 13px;
-    cursor: pointer;
-  }
-
-  .toggle-row input {
-    position: absolute;
-    right: 0;
-    width: 34px;
-    height: 20px;
-    margin: 0;
-    opacity: 0;
-    cursor: pointer;
-  }
-
-  .switch {
-    position: relative;
-    flex-shrink: 0;
-    width: 34px;
-    height: 20px;
-    border-radius: 10px;
-    background: var(--border);
-    transition: background 120ms ease;
-  }
-
-  .switch::after {
-    content: "";
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 16px;
-    height: 16px;
-    border-radius: 50%;
-    background: var(--text-muted);
-    transition: transform 120ms ease;
-  }
-
-  .toggle-row input:checked + .switch {
-    background: var(--accent);
-  }
-
-  .toggle-row input:checked + .switch::after {
-    transform: translateX(14px);
-    background: var(--bg);
-  }
-
-  .toggle-row input:focus-visible + .switch {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-
 </style>

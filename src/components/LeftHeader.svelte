@@ -159,8 +159,8 @@
           : "icon-button options-button"}
         aria-haspopup="dialog"
         aria-expanded={app.optionsPopoverOpen}
-        aria-label="Proofreading options"
-        title="Proofreading options"
+        aria-label="Context"
+        title="Context"
         onclick={() => app.toggleOptionsPopover()}
         disabled={!app.settings}
       >

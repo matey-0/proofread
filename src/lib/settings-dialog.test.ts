@@ -331,3 +331,27 @@ test("Vale styles section exposes a Run vale sync button wired to triggerValeSyn
   assert.ok(syncBtn, "expected a #vale-sync-button in SettingsDialog");
   assert.match(source, /runValeSync\(/, "Vale sync must invoke run_vale_sync");
 });
+
+test("SettingsDialog organises controls into four tabs with linter toggles and default reset actions", () => {
+  for (const tab of ['"models"', '"linters"', '"writing"', '"general"']) {
+    assert.ok(source.includes(tab), `expected ${tab} tab in SettingsDialog`);
+  }
+  for (const linterControl of [
+    "enableHarper",
+    "enableVale",
+    "groundWithLinters",
+  ]) {
+    assert.ok(
+      source.includes(linterControl),
+      `expected ${linterControl} toggle inside SettingsDialog`,
+    );
+  }
+  assert.ok(
+    source.includes('id="reset-options-button"'),
+    "expected Reset proofreading options button",
+  );
+  assert.ok(
+    source.includes('id="reset-all-button"'),
+    "expected Reset all settings button",
+  );
+});

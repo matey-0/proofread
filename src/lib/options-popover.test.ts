@@ -109,17 +109,12 @@ test("Context textarea stays one-way bound to settings with a 500-character limi
   );
 });
 
-test("Options popover keeps only context and linter toggles", () => {
-  const expected = [
-    "Context",
+test("Context popover keeps only the context textarea and no linter or preset controls", () => {
+  assert.ok(source.includes("Context"), "expected Context heading");
+  for (const removed of [
     "Use Harper",
     "Use Vale",
     "Use linter results to guide the rewrite",
-  ];
-  for (const label of expected) {
-    assert.ok(source.includes(label), `expected ${label}`);
-  }
-  for (const removed of [
     "Formality",
     "Correction Level",
     "Writing Style",
@@ -134,7 +129,7 @@ test("Options popover keeps only context and linter toggles", () => {
   ]) {
     assert.ok(
       !source.includes(removed),
-      `options popover should not contain ${removed}`,
+      `context popover should not contain ${removed}`,
     );
   }
 });

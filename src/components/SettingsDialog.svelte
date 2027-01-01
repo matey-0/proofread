@@ -30,6 +30,8 @@
     ValeSyncEvent,
   } from "$lib/types";
 
+  type SettingsTab = "models" | "linters" | "writing" | "general";
+
   interface DraftProvider extends Provider {
     key: number;
   }
@@ -41,6 +43,28 @@
     lookup: string;
   }
 
+  const TABS: { id: SettingsTab; label: string }[] = [
+    { id: "models", label: "Models" },
+    { id: "linters", label: "Linters" },
+    { id: "writing", label: "Writing" },
+    { id: "general", label: "General" },
+  ];
+
+  const DEFAULT_CONTEXT = "Use Oxford commas";
+  const DEFAULT_PROVIDER: Provider = {
+    id: "ollama",
+    baseUrl: "http://localhost:11434",
+    bearerToken: null,
+  };
+  const DEFAULT_PROTECTED_SPANS: ProtectedSpansConfig = {
+    quotes: true,
+    numbers: true,
+    urlsAndEmails: true,
+    code: true,
+    properNouns: true,
+  };
+
+  let activeTab = $state<SettingsTab>("models");
   let dialogEl = $state<HTMLDivElement | undefined>();
   let previouslyFocused: HTMLElement | null = null;
   let nextKey = 0;
@@ -75,6 +99,10 @@
           useVoiceHistory: false,
         },
   );
+  let enableHarper = $state<boolean>(initial?.enableHarper ?? true);
+  let enableVale = $state<boolean>(initial?.enableVale ?? true);
+  let groundWithLinters = $state<boolean>(initial?.groundWithLinters ?? false);
+  let context = $state<string>(initial?.context ?? DEFAULT_CONTEXT);
   let languagetool = $state<LanguageToolConfig>(
     initial?.languagetool
       ? {
@@ -95,13 +123,7 @@
           code: initial.protectedSpans.code,
           properNouns: initial.protectedSpans.properNouns,
         }
-      : {
-          quotes: true,
-          numbers: true,
-          urlsAndEmails: true,
-          code: true,
-          properNouns: true,
-        },
+      : { ...DEFAULT_PROTECTED_SPANS },
   );
   let valeStatus = $state<ValeStatus | null>(null);
   let valeSyncRunning = $state(false);
@@ -115,6 +137,7 @@
   let feedbackLogEnabled = $state<boolean>(initial?.feedbackLogEnabled ?? false);
   let feedbackStatus = $state<FeedbackLogStatus | null>(null);
   let feedbackNotice = $state<string | null>(null);
+  let resetNotice = $state<string | null>(null);
   let deletingFeedback = $state(false);
   let newDictionaryTerm = $state("");
   const themeOptions: { value: Theme; label: string }[] = [
@@ -122,8 +145,8 @@
     { value: "light", label: "Light" },
     { value: "dark", label: "Dark" },
   ];
-  const valePath = initial?.valePath ?? null;
-  const requestTimeoutSec = initial?.requestTimeoutSec ?? 120;
+  let valePath = $state<string | null>(initial?.valePath ?? null);
+  let requestTimeoutSec = $state<number>(initial?.requestTimeoutSec ?? 120);
 
   let modelStates = $state<Record<number, ModelState>>({});
   let saveError = $state<string | null>(null);
@@ -295,6 +318,64 @@
     newDictionaryTerm = "";
   }
 
+  function resetProofreadingDefaults(): void {
+    context = DEFAULT_CONTEXT;
+    enableHarper = true;
+    enableVale = true;
+    groundWithLinters = false;
+    protectedSpans = { ...DEFAULT_PROTECTED_SPANS };
+    chunkConcurrency = 1;
+    feedbackLogEnabled = false;
+    saveError = null;
+    resetNotice =
+      "Proofreading options reset to defaults (providers and models kept). Click Save to apply.";
+  }
+
+  function resetAllDefaults(): void {
+    invalidateTest();
+    const freshProvider: DraftProvider = { ...DEFAULT_PROVIDER, key: nextKey++ };
+    providers = [freshProvider];
+    modelStates = {};
+    target = { provider: DEFAULT_PROVIDER.id, model: "" };
+    decision = {
+      enabled: false,
+      provider: DEFAULT_PROVIDER.id,
+      model: "",
+      fallbackToMainModel: false,
+      adjudicateDisagreements: false,
+      useVoiceHistory: false,
+    };
+    languagetool = { enabled: false, baseUrl: "http://localhost:8010" };
+    ltTestResult = null;
+    context = DEFAULT_CONTEXT;
+    enableHarper = true;
+    enableVale = true;
+    groundWithLinters = false;
+    protectedSpans = { ...DEFAULT_PROTECTED_SPANS };
+    chunkConcurrency = 1;
+    theme = "system";
+    valePath = null;
+    requestTimeoutSec = 120;
+    feedbackLogEnabled = false;
+    saveError = null;
+    resetNotice = "All settings reset to factory defaults. Click Save to apply.";
+    void loadModels(freshProvider);
+  }
+
+  function onTabKeydown(event: KeyboardEvent, index: number): void {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+      return;
+    }
+    event.preventDefault();
+    const delta = event.key === "ArrowRight" ? 1 : -1;
+    const nextIndex = (index + delta + TABS.length) % TABS.length;
+    activeTab = TABS[nextIndex].id;
+    const nextBtn = dialogEl?.querySelector<HTMLButtonElement>(
+      `[data-settings-tab="${TABS[nextIndex].id}"]`,
+    );
+    nextBtn?.focus();
+  }
+
   onMount(() => {
     previouslyFocused = document.activeElement as HTMLElement | null;
     dialogEl?.focus();
@@ -369,7 +450,6 @@
           bearerToken: provider.bearerToken,
         },
         model,
-        // Decision models can take a couple of minutes to load on first use.
         Math.max(requestTimeoutSec, 120),
       );
       if (requestId !== testRequestId) {
@@ -549,20 +629,24 @@
       const id = provider.id.trim();
       if (!id) {
         saveError = "Give every provider a name.";
+        activeTab = "models";
         return;
       }
       if (seen.has(id)) {
         saveError = `Provider name “${id}” is used more than once.`;
+        activeTab = "models";
         return;
       }
       seen.add(id);
       const baseUrl = provider.baseUrl.trim();
       if (!baseUrl) {
         saveError = `Add a base URL for “${id}”.`;
+        activeTab = "models";
         return;
       }
       if (!/^https?:\/\//.test(baseUrl)) {
         saveError = `The base URL for “${id}” must start with http:// or https://.`;
+        activeTab = "models";
         return;
       }
     }
@@ -604,10 +688,10 @@
       valePath,
       requestTimeoutSec,
       chunkConcurrency: Math.min(4, Math.max(1, Math.round(chunkConcurrency))),
-      context: initial?.context ?? "Use Oxford commas",
-      enableHarper: initial?.enableHarper ?? true,
-      enableVale: initial?.enableVale ?? true,
-      groundWithLinters: initial?.groundWithLinters ?? false,
+      context: context.slice(0, 500),
+      enableHarper,
+      enableVale,
+      groundWithLinters,
       protectedSpans: {
         quotes: protectedSpans.quotes,
         numbers: protectedSpans.numbers,
@@ -682,695 +766,777 @@
       </button>
     </header>
 
-    <div class="dialog-body">
-      <section class="section">
-        <h3>Providers</h3>
-        {#each providers as provider (provider.key)}
-          <div class="provider">
-            <label>
-              <span>Name</span>
-              <input
-                type="text"
-                value={provider.id}
-                placeholder="ollama"
-                autocomplete="off"
-                oninput={(event) =>
-                  setProviderField(
-                    provider,
-                    "id",
-                    (event.currentTarget as HTMLInputElement).value,
-                  )}
-              />
-            </label>
-            <label class="wide">
-              <span>Base URL</span>
-              <input
-                type="text"
-                value={provider.baseUrl}
-                placeholder="http://host:port"
-                autocomplete="off"
-                spellcheck="false"
-                oninput={(event) =>
-                  setProviderField(
-                    provider,
-                    "baseUrl",
-                    (event.currentTarget as HTMLInputElement).value,
-                  )}
-                onblur={() => refreshForCurrentProvider(provider)}
-              />
-            </label>
-            <label class="wide">
-              <span>Bearer token (optional)</span>
-              <input
-                type="password"
-                value={provider.bearerToken ?? ""}
-                autocomplete="off"
-                oninput={(event) =>
-                  setProviderField(
-                    provider,
-                    "bearerToken",
-                    (event.currentTarget as HTMLInputElement).value,
-                  )}
-                onblur={() => refreshForCurrentProvider(provider)}
-              />
-            </label>
-            {#if usesPlainHttp(provider.baseUrl)}
-              <p class="field-note span-note">
-                Plain HTTP sends your text to that host unencrypted. Prefer https:// or a localhost address.
-              </p>
-            {/if}
-            <button
-              type="button"
-              class="ghost remove"
-              disabled={providers.length <= 1}
-              onclick={() => removeProvider(provider)}
-            >
-              Remove
-            </button>
-          </div>
-        {/each}
-        <button type="button" class="ghost" onclick={addProvider}>Add provider</button>
-      </section>
+    <div class="tab-bar" role="tablist" aria-label="Settings sections">
+      {#each TABS as tab, index (tab.id)}
+        <button
+          type="button"
+          role="tab"
+          class="tab {activeTab === tab.id ? 'active' : ''}"
+          data-settings-tab={tab.id}
+          aria-selected={activeTab === tab.id}
+          tabindex={activeTab === tab.id ? 0 : -1}
+          onclick={() => (activeTab = tab.id)}
+          onkeydown={(event) => onTabKeydown(event, index)}
+        >
+          {tab.label}
+        </button>
+      {/each}
+    </div>
 
-      <section class="section">
-        <h3>Proofreading model</h3>
-        <div class="model-row">
-          <label>
-            <span>Provider</span>
-            <select
-              value={target.provider}
-              onchange={(event) =>
-                chooseProofreadProvider(
-                  (event.currentTarget as HTMLSelectElement).value,
-                )}
-            >
-              {#each providers as option (option.key)}
-                <option value={option.id}>{option.id || "(unnamed)"}</option>
-              {/each}
-            </select>
-          </label>
-          <label class="model-field">
-            <span>Model</span>
-            <div class="model-picker">
-              <select
-                value={target.model}
-                title={target.model}
-                onchange={(event) =>
-                  (target.model = (event.currentTarget as HTMLSelectElement).value)}
-              >
-                <option value="">Select a model</option>
-                {#each proofreadModels as model (model)}
-                  <option value={model}>{model}</option>
-                {/each}
-              </select>
-              <button
-                type="button"
-                class="ghost refresh"
-                disabled={!proofreadRow.provider ||
-                  !proofreadRow.provider.baseUrl.trim() ||
-                  proofreadRow.state?.status === "loading"}
-                onclick={() =>
-                  proofreadRow.provider && loadModels(proofreadRow.provider, true)}
-              >
-                {proofreadRow.state?.status === "loading" ? "Loading…" : "Refresh"}
-              </button>
-            </div>
-          </label>
-          {#if proofreadRow.state?.status === "error"}
-            <div class="field-note error-note">
-              <span>Couldn't load models. Check the base URL and try refreshing.</span>
-              <details class="error-details">
-                <summary>Details</summary>
-                <span>{proofreadRow.state.error}</span>
-              </details>
-            </div>
-          {:else if proofreadRow.state?.status === "ready" && proofreadRow.state.models.length === 0}
-            <p class="field-note">The server returned no models.</p>
-          {:else if !proofreadRow.provider}
-            <p class="field-note">Choose a provider for proofreading.</p>
-          {/if}
-        </div>
-        <div class="concurrency-row">
-          <label class="concurrency-field">
-            <span>Chunk concurrency</span>
-            <select
-              id="chunk-concurrency"
-              value={String(chunkConcurrency)}
-              onchange={(event) => {
-                const parsed = Number.parseInt(
-                  (event.currentTarget as HTMLSelectElement).value,
-                  10,
-                );
-                chunkConcurrency = Number.isFinite(parsed)
-                  ? Math.min(4, Math.max(1, parsed))
-                  : 1;
-              }}
-            >
-              <option value="1">1 (default, single-slot / NPU)</option>
-              <option value="2">2 parallel chunks</option>
-              <option value="3">3 parallel chunks</option>
-              <option value="4">4 parallel chunks</option>
-            </select>
-          </label>
-          <p class="field-note">
-            Keep at 1 for single-slot servers like FastFlowLM; raise to 2–4 on multi-slot llama.cpp or vLLM servers.
-          </p>
-        </div>
-      </section>
-
-      <section class="section">
-        <h3>Decision model</h3>
-        <label class="toggle-row">
-          <input
-            type="checkbox"
-            checked={decision.enabled}
-            onchange={(event) => {
-              decision.enabled = (event.currentTarget as HTMLInputElement).checked;
-              suggestionsOpen = false;
-              invalidateTest();
-            }}
-          />
-          <span>Check whether revised sentences change your meaning</span>
-        </label>
-        <p class="section-note">
-          Runs after proofreading on each changed sentence group; edits flagged as changing your meaning start rejected. Skips capitalisation, punctuation, whitespace or typography, Harper spelling/grammar fixes, small typo fixes, and edits already caught by guards.
-        </p>
-        <div class="model-row decision-row">
-          <span class="model-label">Decision</span>
-          <label>
-            <span>Provider</span>
-            <select
-              value={decision.provider}
-              disabled={!decision.enabled}
-              onchange={(event) =>
-                chooseDecisionProvider(
-                  (event.currentTarget as HTMLSelectElement).value,
-                )}
-            >
-              {#each providers as option (option.key)}
-                <option value={option.id}>{option.id || "(unnamed)"}</option>
-              {/each}
-            </select>
-          </label>
-          <label class="model-field">
-            <span>Model</span>
-            <div class="model-picker">
-              <div class="combo">
+    <div class="dialog-body" role="tabpanel">
+      {#if activeTab === "models"}
+        <section class="section">
+          <h3>Providers</h3>
+          {#each providers as provider (provider.key)}
+            <div class="provider">
+              <label>
+                <span>Name</span>
                 <input
-                  id="decision-model"
-                  bind:this={modelInputEl}
                   type="text"
-                  role="combobox"
-                  aria-autocomplete="list"
-                  aria-expanded={suggestionsOpen && decision.enabled}
-                  aria-controls="decision-model-suggestions"
-                  value={decision.model}
-                  disabled={!decision.enabled}
-                  placeholder="Type or choose a model"
-                  title={decision.model}
+                  value={provider.id}
+                  placeholder="ollama"
+                  autocomplete="off"
+                  oninput={(event) =>
+                    setProviderField(
+                      provider,
+                      "id",
+                      (event.currentTarget as HTMLInputElement).value,
+                    )}
+                />
+              </label>
+              <label class="wide">
+                <span>Base URL</span>
+                <input
+                  type="text"
+                  value={provider.baseUrl}
+                  placeholder="http://host:port"
                   autocomplete="off"
                   spellcheck="false"
-                  oninput={(event) => {
-                    decision.model = (event.currentTarget as HTMLInputElement).value;
-                    invalidateTest();
-                    suggestionsOpen = true;
-                  }}
-                  onfocus={() => (suggestionsOpen = true)}
-                  onblur={(event) => {
-                    const next = event.relatedTarget as Node | null;
-                    if (!event.currentTarget.parentElement?.contains(next)) {
-                      suggestionsOpen = false;
-                    }
-                  }}
-                  onkeydown={(event) => {
-                    if (event.key === "Escape" && suggestionsOpen) {
-                      event.stopPropagation();
-                      suggestionsOpen = false;
-                    }
-                  }}
+                  oninput={(event) =>
+                    setProviderField(
+                      provider,
+                      "baseUrl",
+                      (event.currentTarget as HTMLInputElement).value,
+                    )}
+                  onblur={() => refreshForCurrentProvider(provider)}
                 />
-                <button
-                  type="button"
-                  class="combo-toggle"
-                  tabindex="-1"
-                  aria-label="Show model suggestions"
-                  disabled={!decision.enabled ||
-                    (decisionRow.state?.models.length ?? 0) === 0}
-                  onclick={() => {
-                    suggestionsOpen = !suggestionsOpen;
-                    modelInputEl?.focus();
-                  }}
-                >
-                  <svg
-                    viewBox="0 0 24 24"
-                    width="12"
-                    height="12"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M6 9l6 6 6-6" />
-                  </svg>
-                </button>
-                {#if suggestionsOpen && decision.enabled}
-                  <ul
-                    id="decision-model-suggestions"
-                    class="suggestions"
-                    role="listbox"
-                    aria-label="Model suggestions"
-                  >
-                    {#each decisionSuggestions as suggestion (suggestion)}
-                      <li>
-                        <button
-                          type="button"
-                          role="option"
-                          aria-selected={decision.model === suggestion}
-                          onclick={() => {
-                            decision.model = suggestion;
-                            invalidateTest();
-                            suggestionsOpen = false;
-                            modelInputEl?.focus();
-                          }}
-                        >
-                          {suggestion}
-                        </button>
-                      </li>
-                    {:else}
-                      <li class="empty">No suggestions — type the model name.</li>
-                    {/each}
-                  </ul>
-                {/if}
-              </div>
+              </label>
+              <label class="wide">
+                <span>Bearer token (optional)</span>
+                <input
+                  type="password"
+                  value={provider.bearerToken ?? ""}
+                  autocomplete="off"
+                  oninput={(event) =>
+                    setProviderField(
+                      provider,
+                      "bearerToken",
+                      (event.currentTarget as HTMLInputElement).value,
+                    )}
+                  onblur={() => refreshForCurrentProvider(provider)}
+                />
+              </label>
+              {#if usesPlainHttp(provider.baseUrl)}
+                <p class="field-note span-note">
+                  Plain HTTP sends your text to that host unencrypted. Prefer https:// or a localhost address.
+                </p>
+              {/if}
               <button
                 type="button"
-                class="ghost refresh"
-                disabled={!decision.enabled ||
-                  !decisionRow.provider ||
-                  !decisionRow.provider.baseUrl.trim() ||
-                  decisionRow.state?.status === "loading"}
-                onclick={() =>
-                  decisionRow.provider && loadModels(decisionRow.provider, true)}
+                class="ghost remove"
+                disabled={providers.length <= 1}
+                onclick={() => removeProvider(provider)}
               >
-                {decisionRow.state?.status === "loading" ? "Loading…" : "Refresh"}
-              </button>
-              <button
-                type="button"
-                class="ghost test"
-                disabled={!decision.enabled ||
-                  !decisionRow.provider ||
-                  !decisionRow.provider.baseUrl.trim() ||
-                  !decision.model.trim() ||
-                  testRunning}
-                onclick={() => void runDecisionTest()}
-              >
-                {testRunning ? "Testing…" : "Test"}
+                Remove
               </button>
             </div>
-          </label>
-          {#if decision.enabled}
-            {#if !decision.model.trim() && !decision.fallbackToMainModel}
-              <p class="field-note">
-                Enter a model name to run the check, or enable the proofreading-model fallback below.
-              </p>
-            {/if}
-            {#if testRunning}
-              <p class="field-note test-progress" role="status">
-                Testing {decision.model.trim()}…{testElapsedSec > 0
-                  ? ` ${testElapsedSec} s elapsed`
-                  : ""}
-                <span class="test-hint">The first load can take a couple of minutes.</span>
-              </p>
-            {:else if testDisplay}
-              <div class="field-note test-result {testDisplay.ok ? 'ok' : 'error'}" role="status">
-                <span>{testDisplay.headline}</span>
-                {#if testDisplay.detail}
-                  <span class="server-message">Server said: {testDisplay.detail}</span>
-                {/if}
+          {/each}
+          <div>
+            <button type="button" class="ghost" onclick={addProvider}>Add provider</button>
+          </div>
+        </section>
+
+        <section class="section">
+          <h3>Proofreading model</h3>
+          <div class="model-row">
+            <label>
+              <span>Provider</span>
+              <select
+                value={target.provider}
+                onchange={(event) =>
+                  chooseProofreadProvider(
+                    (event.currentTarget as HTMLSelectElement).value,
+                  )}
+              >
+                {#each providers as option (option.key)}
+                  <option value={option.id}>{option.id || "(unnamed)"}</option>
+                {/each}
+              </select>
+            </label>
+            <label class="model-field">
+              <span>Model</span>
+              <div class="model-picker">
+                <select
+                  value={target.model}
+                  title={target.model}
+                  onchange={(event) =>
+                    (target.model = (event.currentTarget as HTMLSelectElement).value)}
+                >
+                  <option value="">Select a model</option>
+                  {#each proofreadModels as model (model)}
+                    <option value={model}>{model}</option>
+                  {/each}
+                </select>
+                <button
+                  type="button"
+                  class="ghost refresh"
+                  disabled={!proofreadRow.provider ||
+                    !proofreadRow.provider.baseUrl.trim() ||
+                    proofreadRow.state?.status === "loading"}
+                  onclick={() =>
+                    proofreadRow.provider && loadModels(proofreadRow.provider, true)}
+                >
+                  {proofreadRow.state?.status === "loading" ? "Loading…" : "Refresh"}
+                </button>
               </div>
-            {/if}
-            {#if decisionRow.state?.status === "error"}
+            </label>
+            {#if proofreadRow.state?.status === "error"}
               <div class="field-note error-note">
                 <span>Couldn't load models. Check the base URL and try refreshing.</span>
                 <details class="error-details">
                   <summary>Details</summary>
-                  <span>{decisionRow.state.error}</span>
+                  <span>{proofreadRow.state.error}</span>
                 </details>
               </div>
-            {:else if decisionRow.state?.status === "ready" && decisionRow.state.models.length === 0}
-              <p class="field-note">The server returned no models. Type the decision model name to test it.</p>
-            {:else if !decisionRow.provider}
-              <p class="field-note">Choose a provider for the decision model.</p>
+            {:else if proofreadRow.state?.status === "ready" && proofreadRow.state.models.length === 0}
+              <p class="field-note">The server returned no models.</p>
+            {:else if !proofreadRow.provider}
+              <p class="field-note">Choose a provider for proofreading.</p>
             {/if}
-          {/if}
-        </div>
-        <p class="section-note">
-          Uses the selected provider's /v1/systemone decision endpoint.
-        </p>
-        <label class="toggle-row {!decision.enabled ? 'disabled' : ''}">
-          <input
-            type="checkbox"
-            checked={Boolean(decision.adjudicateDisagreements)}
-            disabled={!decision.enabled}
-            onchange={(event) => {
-              decision.adjudicateDisagreements = (
-                event.currentTarget as HTMLInputElement
-              ).checked;
-            }}
-          />
-          <span>Adjudicate linter disagreements (surface one-click alternatives when Harper and the model disagree)</span>
-        </label>
-        <label class="toggle-row {!decision.enabled ? 'disabled' : ''}">
-          <input
-            type="checkbox"
-            checked={Boolean(decision.useVoiceHistory)}
-            disabled={!decision.enabled}
-            onchange={(event) => {
-              decision.useVoiceHistory = (
-                event.currentTarget as HTMLInputElement
-              ).checked;
-            }}
-          />
-          <span>
-            Use past feedback to personalise decision checks{#if feedbackStatus !== null}
-              {" "}({feedbackStatus.count} logged; works best after ~300 decisions){/if}
-          </span>
-        </label>
-        <label class="toggle-row {!decision.enabled ? 'disabled' : ''}">
-          <input
-            type="checkbox"
-            checked={Boolean(decision.fallbackToMainModel)}
-            disabled={!decision.enabled}
-            onchange={(event) => {
-              decision.fallbackToMainModel = (
-                event.currentTarget as HTMLInputElement
-              ).checked;
-            }}
-          />
-          <span>Fall back to proofreading model for large rewrites when no System One server is set</span>
-        </label>
-      </section>
-
-      <section class="section">
-        <h3>LanguageTool (self-hosted)</h3>
-        <label class="toggle-row">
-          <input
-            type="checkbox"
-            checked={languagetool.enabled}
-            onchange={(event) => {
-              languagetool.enabled = (
-                event.currentTarget as HTMLInputElement
-              ).checked;
-              ltTestResult = null;
-            }}
-          />
-          <span>Use a local LanguageTool server</span>
-        </label>
-        <p class="section-note">
-          Checks en-GB locally for editor underlines, verification, and Stage 8 disagreement adjudication. Never injected into the rewrite prompt; public cloud URLs are blocked.
-        </p>
-        <div class="lt-row">
-          <label class="model-field">
-            <span>Server URL</span>
-            <div class="model-picker">
-              <input
-                id="languagetool-url"
-                type="text"
-                value={languagetool.baseUrl}
-                disabled={!languagetool.enabled}
-                placeholder="http://localhost:8010"
-                autocomplete="off"
-                spellcheck="false"
-                oninput={(event) => {
-                  languagetool.baseUrl = (
-                    event.currentTarget as HTMLInputElement
-                  ).value;
-                  ltTestResult = null;
+          </div>
+          <div class="concurrency-row">
+            <label class="concurrency-field">
+              <span>Chunk concurrency</span>
+              <select
+                id="chunk-concurrency"
+                value={String(chunkConcurrency)}
+                onchange={(event) => {
+                  const parsed = Number.parseInt(
+                    (event.currentTarget as HTMLSelectElement).value,
+                    10,
+                  );
+                  chunkConcurrency = Number.isFinite(parsed)
+                    ? Math.min(4, Math.max(1, parsed))
+                    : 1;
                 }}
-              />
-              <button
-                type="button"
-                class="ghost test"
-                disabled={!languagetool.enabled ||
-                  !languagetool.baseUrl.trim() ||
-                  ltTestRunning}
-                onclick={() => void runLanguageToolTest()}
               >
-                {ltTestRunning ? "Testing…" : "Test"}
-              </button>
-            </div>
+                <option value="1">1 (default, single-slot / NPU)</option>
+                <option value="2">2 parallel chunks</option>
+                <option value="3">3 parallel chunks</option>
+                <option value="4">4 parallel chunks</option>
+              </select>
+            </label>
+            <p class="field-note">
+              Keep at 1 for single-slot servers like FastFlowLM; raise to 2–4 on multi-slot llama.cpp or vLLM servers.
+            </p>
+          </div>
+        </section>
+
+        <section class="section">
+          <h3>Decision model</h3>
+          <label class="toggle-row">
+            <input
+              type="checkbox"
+              checked={decision.enabled}
+              onchange={(event) => {
+                decision.enabled = (event.currentTarget as HTMLInputElement).checked;
+                suggestionsOpen = false;
+                invalidateTest();
+              }}
+            />
+            <span>Check whether revised sentences change your meaning</span>
           </label>
-          {#if languagetool.enabled && ltTestResult}
-            <div
-              class="field-note test-result {ltTestResult.ok ? 'ok' : 'error'}"
+          <p class="section-note">
+            Uses the selected provider's /v1/systemone endpoint after Pass 1. Edits flagged as changing meaning start rejected.
+          </p>
+          <div class="model-row decision-row">
+            <span class="model-label">Decision</span>
+            <label>
+              <span>Provider</span>
+              <select
+                value={decision.provider}
+                disabled={!decision.enabled}
+                onchange={(event) =>
+                  chooseDecisionProvider(
+                    (event.currentTarget as HTMLSelectElement).value,
+                  )}
+              >
+                {#each providers as option (option.key)}
+                  <option value={option.id}>{option.id || "(unnamed)"}</option>
+                {/each}
+              </select>
+            </label>
+            <label class="model-field">
+              <span>Model</span>
+              <div class="model-picker">
+                <div class="combo">
+                  <input
+                    id="decision-model"
+                    bind:this={modelInputEl}
+                    type="text"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded={suggestionsOpen && decision.enabled}
+                    aria-controls="decision-model-suggestions"
+                    value={decision.model}
+                    disabled={!decision.enabled}
+                    placeholder="Type or choose a model"
+                    title={decision.model}
+                    autocomplete="off"
+                    spellcheck="false"
+                    oninput={(event) => {
+                      decision.model = (event.currentTarget as HTMLInputElement).value;
+                      invalidateTest();
+                      suggestionsOpen = true;
+                    }}
+                    onfocus={() => (suggestionsOpen = true)}
+                    onblur={(event) => {
+                      const next = event.relatedTarget as Node | null;
+                      if (!event.currentTarget.parentElement?.contains(next)) {
+                        suggestionsOpen = false;
+                      }
+                    }}
+                    onkeydown={(event) => {
+                      if (event.key === "Escape" && suggestionsOpen) {
+                        event.stopPropagation();
+                        suggestionsOpen = false;
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    class="combo-toggle"
+                    tabindex="-1"
+                    aria-label="Show model suggestions"
+                    disabled={!decision.enabled ||
+                      (decisionRow.state?.models.length ?? 0) === 0}
+                    onclick={() => {
+                      suggestionsOpen = !suggestionsOpen;
+                      modelInputEl?.focus();
+                    }}
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      width="12"
+                      height="12"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M6 9l6 6 6-6" />
+                    </svg>
+                  </button>
+                  {#if suggestionsOpen && decision.enabled}
+                    <ul
+                      id="decision-model-suggestions"
+                      class="suggestions"
+                      role="listbox"
+                      aria-label="Model suggestions"
+                    >
+                      {#each decisionSuggestions as suggestion (suggestion)}
+                        <li>
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={decision.model === suggestion}
+                            onclick={() => {
+                              decision.model = suggestion;
+                              invalidateTest();
+                              suggestionsOpen = false;
+                              modelInputEl?.focus();
+                            }}
+                          >
+                            {suggestion}
+                          </button>
+                        </li>
+                      {:else}
+                        <li class="empty">No suggestions — type the model name.</li>
+                      {/each}
+                    </ul>
+                  {/if}
+                </div>
+                <button
+                  type="button"
+                  class="ghost refresh"
+                  disabled={!decision.enabled ||
+                    !decisionRow.provider ||
+                    !decisionRow.provider.baseUrl.trim() ||
+                    decisionRow.state?.status === "loading"}
+                  onclick={() =>
+                    decisionRow.provider && loadModels(decisionRow.provider, true)}
+                >
+                  {decisionRow.state?.status === "loading" ? "Loading…" : "Refresh"}
+                </button>
+                <button
+                  type="button"
+                  class="ghost test"
+                  disabled={!decision.enabled ||
+                    !decisionRow.provider ||
+                    !decisionRow.provider.baseUrl.trim() ||
+                    !decision.model.trim() ||
+                    testRunning}
+                  onclick={() => void runDecisionTest()}
+                >
+                  {testRunning ? "Testing…" : "Test"}
+                </button>
+              </div>
+            </label>
+            {#if decision.enabled}
+              {#if !decision.model.trim() && !decision.fallbackToMainModel}
+                <p class="field-note">
+                  Enter a model name to run the check, or enable the proofreading-model fallback below.
+                </p>
+              {/if}
+              {#if testRunning}
+                <p class="field-note test-progress" role="status">
+                  Testing {decision.model.trim()}…{testElapsedSec > 0
+                    ? ` ${testElapsedSec} s elapsed`
+                    : ""}
+                  <span class="test-hint">The first load can take a couple of minutes.</span>
+                </p>
+              {:else if testDisplay}
+                <div class="field-note test-result {testDisplay.ok ? 'ok' : 'error'}" role="status">
+                  <span>{testDisplay.headline}</span>
+                  {#if testDisplay.detail}
+                    <span class="server-message">Server said: {testDisplay.detail}</span>
+                  {/if}
+                </div>
+              {/if}
+              {#if decisionRow.state?.status === "error"}
+                <div class="field-note error-note">
+                  <span>Couldn't load models. Check the base URL and try refreshing.</span>
+                  <details class="error-details">
+                    <summary>Details</summary>
+                    <span>{decisionRow.state.error}</span>
+                  </details>
+                </div>
+              {:else if decisionRow.state?.status === "ready" && decisionRow.state.models.length === 0}
+                <p class="field-note">The server returned no models. Type the decision model name to test it.</p>
+              {:else if !decisionRow.provider}
+                <p class="field-note">Choose a provider for the decision model.</p>
+              {/if}
+            {/if}
+          </div>
+          <label class="toggle-row {!decision.enabled ? 'disabled' : ''}">
+            <input
+              type="checkbox"
+              checked={Boolean(decision.adjudicateDisagreements)}
+              disabled={!decision.enabled}
+              onchange={(event) => {
+                decision.adjudicateDisagreements = (
+                  event.currentTarget as HTMLInputElement
+                ).checked;
+              }}
+            />
+            <span>Adjudicate linter disagreements (surface one-click alternatives when a linter and the model disagree)</span>
+          </label>
+          <label class="toggle-row {!decision.enabled ? 'disabled' : ''}">
+            <input
+              type="checkbox"
+              checked={Boolean(decision.useVoiceHistory)}
+              disabled={!decision.enabled}
+              onchange={(event) => {
+                decision.useVoiceHistory = (
+                  event.currentTarget as HTMLInputElement
+                ).checked;
+              }}
+            />
+            <span>
+              Use past feedback to personalise decision checks{#if feedbackStatus !== null}
+                {" "}({feedbackStatus.count} logged; works best after ~300 decisions){/if}
+            </span>
+          </label>
+          <label class="toggle-row {!decision.enabled ? 'disabled' : ''}">
+            <input
+              type="checkbox"
+              checked={Boolean(decision.fallbackToMainModel)}
+              disabled={!decision.enabled}
+              onchange={(event) => {
+                decision.fallbackToMainModel = (
+                  event.currentTarget as HTMLInputElement
+                ).checked;
+              }}
+            />
+            <span>Fall back to proofreading model for large rewrites when no System One server is set</span>
+          </label>
+        </section>
+      {:else if activeTab === "linters"}
+        <section class="section">
+          <h3>Local linters</h3>
+          <label class="toggle-row">
+            <input
+              type="checkbox"
+              checked={enableHarper}
+              onchange={(event) =>
+                (enableHarper = (event.currentTarget as HTMLInputElement).checked)}
+            />
+            <span>Use Harper (built-in UK English grammar and spelling)</span>
+          </label>
+          <label class="toggle-row">
+            <input
+              type="checkbox"
+              checked={enableVale}
+              onchange={(event) =>
+                (enableVale = (event.currentTarget as HTMLInputElement).checked)}
+            />
+            <span>Use Vale (optional style rules)</span>
+          </label>
+          <label class="toggle-row">
+            <input
+              type="checkbox"
+              checked={groundWithLinters}
+              onchange={(event) =>
+                (groundWithLinters = (
+                  event.currentTarget as HTMLInputElement
+                ).checked)}
+            />
+            <span>Use linter results to guide the rewrite</span>
+          </label>
+          <p class="section-note">
+            Keep rewrite grounding off for best accuracy — linters still underline the input, verify the draft after Pass 1, and feed disagreement adjudication.
+          </p>
+        </section>
+
+        <section class="section">
+          <h3>LanguageTool (self-hosted)</h3>
+          <label class="toggle-row">
+            <input
+              type="checkbox"
+              checked={languagetool.enabled}
+              onchange={(event) => {
+                languagetool.enabled = (
+                  event.currentTarget as HTMLInputElement
+                ).checked;
+                ltTestResult = null;
+              }}
+            />
+            <span>Use a local LanguageTool server</span>
+          </label>
+          <p class="section-note">
+            Checks en-GB locally for underlines, verification, and disagreement adjudication. Never injected into the rewrite prompt; public cloud URLs are blocked.
+          </p>
+          <div class="lt-row">
+            <label class="model-field">
+              <span>Server URL</span>
+              <div class="model-picker">
+                <input
+                  id="languagetool-url"
+                  type="text"
+                  value={languagetool.baseUrl}
+                  disabled={!languagetool.enabled}
+                  placeholder="http://localhost:8010"
+                  autocomplete="off"
+                  spellcheck="false"
+                  oninput={(event) => {
+                    languagetool.baseUrl = (
+                      event.currentTarget as HTMLInputElement
+                    ).value;
+                    ltTestResult = null;
+                  }}
+                />
+                <button
+                  type="button"
+                  class="ghost test"
+                  disabled={!languagetool.enabled ||
+                    !languagetool.baseUrl.trim() ||
+                    ltTestRunning}
+                  onclick={() => void runLanguageToolTest()}
+                >
+                  {ltTestRunning ? "Testing…" : "Test"}
+                </button>
+              </div>
+            </label>
+            {#if languagetool.enabled && ltTestResult}
+              <div
+                class="field-note test-result {ltTestResult.ok ? 'ok' : 'error'}"
+                role="status"
+              >
+                {#if ltTestResult.ok}
+                  <span>
+                    {ltTestResult.software ?? "LanguageTool"}{ltTestResult.ngramsActive === true
+                      ? " (n-grams active)"
+                      : ltTestResult.ngramsActive === false
+                        ? " (no n-grams)"
+                        : ""} answered in {formatDecisionDuration(
+                      ltTestResult.elapsedMs ?? 0,
+                    )}.
+                  </span>
+                {:else}
+                  <span>
+                    {ltTestResult.explanation ?? "Couldn't reach LanguageTool."}
+                  </span>
+                  {#if ltTestResult.message}
+                    <span class="server-message">{ltTestResult.message}</span>
+                  {/if}
+                {/if}
+              </div>
+            {/if}
+          </div>
+        </section>
+
+        <section class="section">
+          <h3>Vale styles</h3>
+          <p class="section-note">
+            Loaded from ~/.config/proofread/vale/styles/. Run <code>vale sync</code> after adding packages to default-uk.ini.
+          </p>
+          <div class="vale-row">
+            {#if valeStatus === null}
+              <span class="feedback-count">Checking Vale styles…</span>
+            {:else if valeStatus.activeStyles.length === 0}
+              <span class="feedback-count">No styles found in ~/.config/proofread/vale/styles/.</span>
+            {:else}
+              <div class="dict-chips" role="list" aria-label="Active Vale styles">
+                {#each valeStatus.activeStyles as styleName (styleName)}
+                  <span class="style-chip" role="listitem">{styleName}</span>
+                {/each}
+              </div>
+            {/if}
+            <button
+              type="button"
+              class="ghost"
+              id="vale-sync-button"
+              disabled={valeSyncRunning || !valeStatus?.binaryPath}
+              onclick={() => void triggerValeSync()}
+            >
+              {valeSyncRunning ? "Syncing…" : "Run vale sync"}
+            </button>
+          </div>
+          {#if valeStatus && !valeStatus.binaryPath}
+            <p class="field-note">
+              Vale isn't installed on this machine, so only Harper is checking your text.
+            </p>
+          {/if}
+          {#if valeSyncMessage}
+            <p
+              class="field-note {valeSyncOk === false ? 'error-note' : ''}"
               role="status"
             >
-              {#if ltTestResult.ok}
-                <span>
-                  {ltTestResult.software ?? "LanguageTool"}{ltTestResult.ngramsActive === true
-                    ? " (n-grams active)"
-                    : ltTestResult.ngramsActive === false
-                      ? " (no n-grams)"
-                      : ""} answered in {formatDecisionDuration(
-                    ltTestResult.elapsedMs ?? 0,
-                  )}.
-                </span>
-              {:else}
-                <span>
-                  {ltTestResult.explanation ?? "Couldn't reach LanguageTool."}
-                </span>
-                {#if ltTestResult.message}
-                  <span class="server-message">{ltTestResult.message}</span>
-                {/if}
-              {/if}
-            </div>
+              {valeSyncMessage}
+            </p>
           {/if}
-        </div>
-      </section>
+          {#if valeSyncLines.length > 0}
+            <pre class="sync-log" aria-live="polite">{valeSyncLines.join("\n")}</pre>
+          {/if}
+        </section>
+      {:else if activeTab === "writing"}
+        <section class="section">
+          <h3>Protected spans</h3>
+          <p class="section-note">
+            Edits touching enabled spans start rejected with a Protected tag. Turn off direct quotations when copy-editing fiction dialogue.
+          </p>
+          <div class="protected-grid">
+            <label class="toggle-row">
+              <input
+                type="checkbox"
+                checked={protectedSpans.quotes}
+                onchange={(event) =>
+                  (protectedSpans.quotes = (
+                    event.currentTarget as HTMLInputElement
+                  ).checked)}
+              />
+              <span>Direct quotations</span>
+            </label>
+            <label class="toggle-row">
+              <input
+                type="checkbox"
+                checked={protectedSpans.numbers}
+                onchange={(event) =>
+                  (protectedSpans.numbers = (
+                    event.currentTarget as HTMLInputElement
+                  ).checked)}
+              />
+              <span>Numbers, dates and units</span>
+            </label>
+            <label class="toggle-row">
+              <input
+                type="checkbox"
+                checked={protectedSpans.urlsAndEmails}
+                onchange={(event) =>
+                  (protectedSpans.urlsAndEmails = (
+                    event.currentTarget as HTMLInputElement
+                  ).checked)}
+              />
+              <span>URLs and email addresses</span>
+            </label>
+            <label class="toggle-row">
+              <input
+                type="checkbox"
+                checked={protectedSpans.code}
+                onchange={(event) =>
+                  (protectedSpans.code = (
+                    event.currentTarget as HTMLInputElement
+                  ).checked)}
+              />
+              <span>Code blocks and inline code</span>
+            </label>
+            <label class="toggle-row">
+              <input
+                type="checkbox"
+                checked={protectedSpans.properNouns}
+                onchange={(event) =>
+                  (protectedSpans.properNouns = (
+                    event.currentTarget as HTMLInputElement
+                  ).checked)}
+              />
+              <span>Proper nouns and diacritics</span>
+            </label>
+          </div>
+        </section>
 
-      <section class="section">
-        <h3>Protected spans</h3>
-        <p class="section-note">
-          Edits touching enabled spans start rejected with a Protected tag. Turn off direct quotations when copy-editing fiction dialogue.
-        </p>
-        <div class="protected-grid">
-          <label class="toggle-row">
+        <section class="section">
+          <h3>Personal dictionary</h3>
+          <p class="section-note">
+            Stored one term per line in ~/.config/proofread/dictionary.txt and merged into Harper and LanguageTool immediately.
+          </p>
+          <form class="dict-form" onsubmit={(event) => void submitDictionaryTerm(event)}>
             <input
-              type="checkbox"
-              checked={protectedSpans.quotes}
-              onchange={(event) =>
-                (protectedSpans.quotes = (
-                  event.currentTarget as HTMLInputElement
-                ).checked)}
+              type="text"
+              value={newDictionaryTerm}
+              placeholder="Add a word or proper noun…"
+              autocomplete="off"
+              oninput={(event) =>
+                (newDictionaryTerm = (event.currentTarget as HTMLInputElement).value)}
             />
-            <span>Direct quotations</span>
-          </label>
-          <label class="toggle-row">
-            <input
-              type="checkbox"
-              checked={protectedSpans.numbers}
-              onchange={(event) =>
-                (protectedSpans.numbers = (
-                  event.currentTarget as HTMLInputElement
-                ).checked)}
-            />
-            <span>Numbers, dates and units</span>
-          </label>
-          <label class="toggle-row">
-            <input
-              type="checkbox"
-              checked={protectedSpans.urlsAndEmails}
-              onchange={(event) =>
-                (protectedSpans.urlsAndEmails = (
-                  event.currentTarget as HTMLInputElement
-                ).checked)}
-            />
-            <span>URLs and email addresses</span>
-          </label>
-          <label class="toggle-row">
-            <input
-              type="checkbox"
-              checked={protectedSpans.code}
-              onchange={(event) =>
-                (protectedSpans.code = (
-                  event.currentTarget as HTMLInputElement
-                ).checked)}
-            />
-            <span>Code blocks and inline code</span>
-          </label>
-          <label class="toggle-row">
-            <input
-              type="checkbox"
-              checked={protectedSpans.properNouns}
-              onchange={(event) =>
-                (protectedSpans.properNouns = (
-                  event.currentTarget as HTMLInputElement
-                ).checked)}
-            />
-            <span>Proper nouns and diacritics</span>
-          </label>
-        </div>
-      </section>
-
-      <section class="section">
-        <h3>Vale styles</h3>
-        <p class="section-note">
-          Loaded from ~/.config/proofread/vale/styles/. Run <code>vale sync</code> after adding packages to default-uk.ini.
-        </p>
-        <div class="vale-row">
-          {#if valeStatus === null}
-            <span class="feedback-count">Checking Vale styles…</span>
-          {:else if valeStatus.activeStyles.length === 0}
-            <span class="feedback-count">No styles found in ~/.config/proofread/vale/styles/.</span>
+            <button
+              type="submit"
+              class="ghost"
+              disabled={!newDictionaryTerm.trim()}
+            >
+              Add
+            </button>
+          </form>
+          {#if app.dictionary.length === 0}
+            <p class="field-note">No personal dictionary words yet.</p>
           {:else}
-            <div class="dict-chips" role="list" aria-label="Active Vale styles">
-              {#each valeStatus.activeStyles as styleName (styleName)}
-                <span class="style-chip" role="listitem">{styleName}</span>
+            <div class="dict-chips" role="list" aria-label="Personal dictionary words">
+              {#each app.dictionary as term (term)}
+                <span class="dict-chip" role="listitem">
+                  <span>{term}</span>
+                  <button
+                    type="button"
+                    class="chip-remove"
+                    aria-label={`Remove ${term} from dictionary`}
+                    title={`Remove ${term}`}
+                    onclick={() => void app.removeFromDictionary(term)}
+                  >
+                    ×
+                  </button>
+                </span>
               {/each}
             </div>
           {/if}
-          <button
-            type="button"
-            class="ghost"
-            id="vale-sync-button"
-            disabled={valeSyncRunning || !valeStatus?.binaryPath}
-            onclick={() => void triggerValeSync()}
-          >
-            {valeSyncRunning ? "Syncing…" : "Run vale sync"}
-          </button>
-        </div>
-        {#if valeStatus && !valeStatus.binaryPath}
-          <p class="field-note">
-            Vale isn't installed on this machine, so only Harper is checking your text.
+        </section>
+
+        <section class="section">
+          <h3>Feedback log</h3>
+          <label class="toggle-row">
+            <input
+              type="checkbox"
+              checked={feedbackLogEnabled}
+              onchange={(event) => {
+                feedbackLogEnabled = (event.currentTarget as HTMLInputElement).checked;
+                feedbackNotice = null;
+              }}
+            />
+            <span>Log accept, reject and undo decisions locally</span>
+          </label>
+          <p class="section-note">
+            Off by default. Stores edited sentence pairs, categories, guard flags, your action and model metadata in ~/.config/proofread/feedback.jsonl (never full documents, never sent anywhere).
           </p>
-        {/if}
-        {#if valeSyncMessage}
-          <p
-            class="field-note {valeSyncOk === false ? 'error-note' : ''}"
-            role="status"
-          >
-            {valeSyncMessage}
-          </p>
-        {/if}
-        {#if valeSyncLines.length > 0}
-          <pre class="sync-log" aria-live="polite">{valeSyncLines.join("\n")}</pre>
-        {/if}
-      </section>
-
-      <section class="section">
-        <h3>Personal dictionary</h3>
-        <p class="section-note">
-          Stored one term per line in ~/.config/proofread/dictionary.txt and merged into Harper immediately.
-        </p>
-        <form class="dict-form" onsubmit={(event) => void submitDictionaryTerm(event)}>
-          <input
-            type="text"
-            value={newDictionaryTerm}
-            placeholder="Add a word or proper noun…"
-            autocomplete="off"
-            oninput={(event) =>
-              (newDictionaryTerm = (event.currentTarget as HTMLInputElement).value)}
-          />
-          <button
-            type="submit"
-            class="ghost"
-            disabled={!newDictionaryTerm.trim()}
-          >
-            Add
-          </button>
-        </form>
-        {#if app.dictionary.length === 0}
-          <p class="field-note">No personal dictionary words yet.</p>
-        {:else}
-          <div class="dict-chips" role="list" aria-label="Personal dictionary words">
-            {#each app.dictionary as term (term)}
-              <span class="dict-chip" role="listitem">
-                <span>{term}</span>
-                <button
-                  type="button"
-                  class="chip-remove"
-                  aria-label={`Remove ${term} from dictionary`}
-                  title={`Remove ${term}`}
-                  onclick={() => void app.removeFromDictionary(term)}
-                >
-                  ×
-                </button>
-              </span>
-            {/each}
-          </div>
-        {/if}
-      </section>
-
-      <section class="section">
-        <h3>Feedback log</h3>
-        <label class="toggle-row">
-          <input
-            type="checkbox"
-            checked={feedbackLogEnabled}
-            onchange={(event) => {
-              feedbackLogEnabled = (event.currentTarget as HTMLInputElement).checked;
-              feedbackNotice = null;
-            }}
-          />
-          <span>Log accept, reject and undo decisions locally</span>
-        </label>
-        <p class="section-note">
-          Off by default. Stores edited sentence pairs, categories, guard flags, your action and model metadata in ~/.config/proofread/feedback.jsonl. This stores excerpts of your text locally on disk (never full documents, and never sent anywhere).
-        </p>
-        <div class="feedback-row">
-          <span class="feedback-count">
-            {#if feedbackStatus === null}
-              Checking feedback log…
-            {:else if feedbackStatus.count === 0}
-              No entries stored.
-            {:else if feedbackStatus.count === 1}
-              1 entry stored.
-            {:else}
-              {feedbackStatus.count} entries stored.
-            {/if}
-          </span>
-          <button
-            type="button"
-            class="ghost danger-ghost"
-            disabled={deletingFeedback || !feedbackStatus || feedbackStatus.count === 0}
-            onclick={() => void clearFeedbackLog()}
-          >
-            {deletingFeedback ? "Deleting…" : "Delete feedback log"}
-          </button>
-        </div>
-        {#if feedbackNotice}
-          <p class="field-note" role="status">{feedbackNotice}</p>
-        {/if}
-      </section>
-
-      <section class="section">
-        <h3>Keyboard shortcuts</h3>
-        <div class="shortcuts">
-          <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Enter</kbd><span>Proofread</span></div>
-          <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd><span>Paste and proofread</span></div>
-          <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd><span>Copy corrected text</span></div>
-          <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>,</kbd><span>Open settings</span></div>
-          <div class="shortcut"><kbd>Esc</kbd><span>Close popovers and dialogs</span></div>
-        </div>
-      </section>
-
-      <section class="section">
-        <h3>Appearance</h3>
-        <div class="theme-options" role="group" aria-label="Theme">
-          {#each themeOptions as option (option.value)}
+          <div class="feedback-row">
+            <span class="feedback-count">
+              {#if feedbackStatus === null}
+                Checking feedback log…
+              {:else if feedbackStatus.count === 0}
+                No entries stored.
+              {:else if feedbackStatus.count === 1}
+                1 entry stored.
+              {:else}
+                {feedbackStatus.count} entries stored.
+              {/if}
+            </span>
             <button
               type="button"
-              class="theme-option {theme === option.value ? 'active' : ''}"
-              aria-pressed={theme === option.value}
-              onclick={() => (theme = option.value)}
+              class="ghost danger-ghost"
+              disabled={deletingFeedback || !feedbackStatus || feedbackStatus.count === 0}
+              onclick={() => void clearFeedbackLog()}
             >
-              {option.label}
+              {deletingFeedback ? "Deleting…" : "Delete feedback log"}
             </button>
-          {/each}
-        </div>
-      </section>
+          </div>
+          {#if feedbackNotice}
+            <p class="field-note" role="status">{feedbackNotice}</p>
+          {/if}
+        </section>
+      {:else}
+        <section class="section">
+          <h3>Appearance</h3>
+          <div class="theme-options" role="group" aria-label="Theme">
+            {#each themeOptions as option (option.value)}
+              <button
+                type="button"
+                class="theme-option {theme === option.value ? 'active' : ''}"
+                aria-pressed={theme === option.value}
+                onclick={() => (theme = option.value)}
+              >
+                {option.label}
+              </button>
+            {/each}
+          </div>
+        </section>
+
+        <section class="section">
+          <h3>Keyboard shortcuts</h3>
+          <div class="shortcuts">
+            <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Enter</kbd><span>Proofread</span></div>
+            <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd><span>Paste and proofread</span></div>
+            <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd><span>Copy corrected text</span></div>
+            <div class="shortcut"><kbd>Ctrl</kbd>+<kbd>,</kbd><span>Open settings</span></div>
+            <div class="shortcut"><kbd>Esc</kbd><span>Close popovers and dialogs</span></div>
+          </div>
+        </section>
+
+        <section class="section">
+          <h3>Defaults</h3>
+          <p class="section-note">
+            Changes take effect when you click Save; click Cancel to discard.
+          </p>
+          <div class="reset-actions">
+            <button
+              type="button"
+              class="ghost"
+              id="reset-options-button"
+              onclick={resetProofreadingDefaults}
+            >
+              Reset proofreading options
+            </button>
+            <button
+              type="button"
+              class="ghost danger-ghost"
+              id="reset-all-button"
+              onclick={resetAllDefaults}
+            >
+              Reset all settings
+            </button>
+          </div>
+          {#if resetNotice}
+            <p class="field-note" role="status">{resetNotice}</p>
+          {/if}
+        </section>
+      {/if}
 
       {#if saveError}
         <p class="save-error" role="alert">{saveError}</p>
@@ -1399,7 +1565,7 @@
 
   .dialog {
     width: min(680px, 100%);
-    max-height: 88vh;
+    height: min(620px, 86vh);
     display: flex;
     flex-direction: column;
     background: var(--bg-output);
@@ -1419,12 +1585,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 14px 18px;
+    padding: 12px 18px;
     flex-shrink: 0;
-  }
-
-  .dialog-header {
-    border-bottom: 1px solid var(--border);
   }
 
   .dialog-footer {
@@ -1438,7 +1600,43 @@
     font-weight: 600;
   }
 
+  .tab-bar {
+    display: flex;
+    align-items: stretch;
+    gap: 18px;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .tab {
+    position: relative;
+    height: 34px;
+    padding: 0;
+    border: none;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .tab:hover {
+    color: var(--text);
+  }
+
+  .tab.active {
+    color: var(--text);
+    border-bottom-color: var(--accent);
+  }
+
   .dialog-body {
+    flex: 1;
+    min-height: 0;
     padding: 16px 18px;
     overflow-y: auto;
     display: flex;
@@ -1525,26 +1723,24 @@
     color: var(--danger);
   }
 
-  .feedback-row {
+  .feedback-row,
+  .vale-row,
+  .reset-actions {
     display: flex;
     align-items: center;
-    justify-content: space-between;
     flex-wrap: wrap;
-    gap: 10px;
+    gap: 8px 10px;
+  }
+
+  .feedback-row,
+  .vale-row {
+    justify-content: space-between;
   }
 
   .protected-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
     gap: 8px 16px;
-  }
-
-  .vale-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 10px;
   }
 
   .style-chip {
@@ -1603,7 +1799,7 @@
 
   .provider {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1.5fr) auto;
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 2fr) minmax(0, 1.25fr) auto;
     gap: 0.75rem;
     align-items: end;
     padding: 10px;
