@@ -268,7 +268,7 @@ pub fn build_chunk_user_message(
 
 /// Build the system prompt for Stage 10 Pass 2 targeted sentence auditing.
 ///
-/// Used only on high-signal flagged sentence groups in Thorough mode (Stage 5
+/// Used only on high-signal flagged sentence groups during Pass 2 (Stage 5
 /// guard rejections, substantive multi-word deletion warnings, or decision-model
 /// meaning-change flags).
 pub fn build_pass2_auditor_system_prompt(context: &str, has_neighbours: bool) -> String {

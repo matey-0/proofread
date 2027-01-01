@@ -41,18 +41,6 @@ pub enum Theme {
     Dark,
 }
 
-/// Pipeline verification depth. Controls only how many verification and
-/// second-look passes run on the same fixed UK English light-touch behaviour
-/// and configured model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
-#[serde(rename_all = "lowercase")]
-#[ts(export, export_to = "types.ts", rename_all = "lowercase")]
-pub enum ProofreadDepth {
-    #[default]
-    Fast,
-    Thorough,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", default)]
 #[ts(export, export_to = "types.ts", rename_all = "camelCase")]
@@ -173,7 +161,6 @@ pub struct Settings {
     pub providers: Vec<Provider>,
     pub provider: String,
     pub model: String,
-    pub depth: ProofreadDepth,
     pub decision_model: DecisionModelConfig,
     pub languagetool: LanguageToolConfig,
     pub theme: Theme,
@@ -197,7 +184,6 @@ impl Default for Settings {
             providers: vec![Provider::default()],
             provider: DEFAULT_PROVIDER_ID.to_owned(),
             model: String::new(),
-            depth: ProofreadDepth::default(),
             decision_model: DecisionModelConfig::default(),
             languagetool: LanguageToolConfig::default(),
             theme: Theme::System,
@@ -234,7 +220,6 @@ struct SettingsWire {
     providers: Option<Vec<Provider>>,
     provider: Option<String>,
     model: Option<String>,
-    depth: Option<ProofreadDepth>,
     decision_model: Option<DecisionModelConfig>,
     languagetool: Option<LanguageToolConfig>,
     theme: Option<Theme>,
@@ -270,7 +255,6 @@ impl<'de> Deserialize<'de> for Settings {
             providers: wire.providers.unwrap_or(defaults.providers),
             provider,
             model,
-            depth: wire.depth.unwrap_or(defaults.depth),
             decision_model: wire.decision_model.unwrap_or(defaults.decision_model),
             languagetool: wire.languagetool.unwrap_or(defaults.languagetool),
             theme: wire.theme.unwrap_or(defaults.theme),
@@ -441,7 +425,6 @@ mod tests {
                 "providers": [{ "id": "ollama", "baseUrl": "http://localhost:11434" }],
                 "provider": "ollama",
                 "model": "",
-                "depth": "fast",
                 "decisionModel": {
                     "enabled": false,
                     "provider": "ollama",
@@ -508,7 +491,6 @@ mod tests {
         );
         assert_eq!(settings.provider, "local");
         assert_eq!(settings.model, "qwen");
-        assert_eq!(settings.depth, ProofreadDepth::Fast);
         assert_eq!(settings.decision_model, DecisionModelConfig::default());
         assert_eq!(settings.theme, Theme::Dark);
         assert_eq!(settings.request_timeout_sec, 45);
@@ -623,7 +605,6 @@ mod tests {
         settings.theme = Theme::Light;
         settings.provider = "custom".to_owned();
         settings.model = "qwen".to_owned();
-        settings.depth = ProofreadDepth::Thorough;
         settings.chunk_concurrency = 3;
         settings.context = "Use serial commas".to_owned();
         settings.enable_vale = false;
@@ -682,6 +663,13 @@ mod tests {
         assert!(settings.protected_spans.urls_and_emails);
         assert!(settings.protected_spans.code);
         assert!(settings.protected_spans.proper_nouns);
+    }
+
+    #[test]
+    fn legacy_depth_field_is_ignored_cleanly_on_load() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"depth":"fast","model":"gemma"}"#).unwrap();
+        assert_eq!(settings.model, "gemma");
     }
 
     #[test]

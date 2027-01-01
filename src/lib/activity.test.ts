@@ -16,7 +16,6 @@ const sampleSettings: Settings = {
   providers: [{ id: "flm", baseUrl: "http://localhost:52626", bearerToken: null }],
   provider: "flm",
   model: "gemma4-it:26b-a4b",
-  depth: "thorough",
   decisionModel: {
     enabled: true,
     provider: "flm",

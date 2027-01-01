@@ -149,13 +149,6 @@ export type LocalAnalysis = { repetition: RepetitionResult, statistics: Statisti
 export type Occurrence = { start: number, end: number, };
 
 /**
- * Pipeline verification depth. Controls only how many verification and
- * second-look passes run on the same fixed UK English light-touch behaviour
- * and configured model.
- */
-export type ProofreadDepth = "fast" | "thorough";
-
-/**
  * Per-category toggles for Stage 5 protected-span guards. All five start
  * enabled so direct quotations, numbers/dates/units, URLs/emails, code and
  * proper nouns/diacritics are never silently edited by default.
@@ -199,7 +192,7 @@ export type RepetitionVerdict = "intentional" | "distracting";
  */
 export type SentenceGroup = { id: string, origStart: number, origEnd: number, orig: string, correctionIds: Array<string>, };
 
-export type Settings = { providers: Array<Provider>, provider: string, model: string, depth: ProofreadDepth, decisionModel: DecisionModelConfig, languagetool: LanguageToolConfig, theme: Theme, valePath: string | null, requestTimeoutSec: number, 
+export type Settings = { providers: Array<Provider>, provider: string, model: string, decisionModel: DecisionModelConfig, languagetool: LanguageToolConfig, theme: Theme, valePath: string | null, requestTimeoutSec: number, 
 /**
  * Number of chunks to proofread in parallel (`1..=4`, default `1`).
  */

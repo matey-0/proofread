@@ -1,7 +1,7 @@
 //! Stage 10 Pass 2: high-signal sentence-scoped targeted verification pass.
 //!
-//! Runs only in `Thorough` depth after Pass 1 + Stage 5 guards + Stage E
-//! verification + optional `d3:mini` meaning-change checks. Only `SentenceGroup`s
+//! Runs after Pass 1 + Stage 5 guards + Stage E verification + optional
+//! `d3:mini` meaning-change checks. Only `SentenceGroup`s
 //! flagged by verified high-signal issues (Stage 5 guard rejection, substantive
 //! multi-word deletion warning, or decision-model meaning-change flag) are sent
 //! to the proofreading model with capped `<before>`/`<after>` read-only context.

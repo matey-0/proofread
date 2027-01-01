@@ -588,7 +588,6 @@
       })),
       provider: target.provider,
       model: target.model,
-      depth: initial?.depth ?? "fast",
       decisionModel: {
         enabled: decision.enabled,
         provider: decision.provider,

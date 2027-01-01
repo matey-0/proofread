@@ -495,7 +495,7 @@
               ? "Re-run proofread to summarise the corrections."
               : app.isStreaming
                 ? "Summary runs once all chunks finish."
-                : "Explanations run on demand in Fast mode."}
+                : "Summarise corrections on demand."}
           </span>
           {#if !stale && !app.isStreaming && app.output.status === "done"}
             <button

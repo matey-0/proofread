@@ -63,7 +63,6 @@ import {
   type FeedbackAction,
   type LlmEvent,
   type LocalAnalysis,
-  type ProofreadDepth,
   type Provider,
   type ReadabilityAssessment,
   type RepetitionResult,
@@ -1152,10 +1151,6 @@ export class AppStore {
     }
   }
 
-  setDepth(depth: ProofreadDepth): void {
-    this.updateSettings({ depth });
-  }
-
   correctionState(id: string): CorrectionState {
     return this.output.correctionStates[id] ?? "pending";
   }
@@ -1686,7 +1681,6 @@ export class AppStore {
             event.warning.includes("Stopped during Pass 2") ||
             event.warning.includes("Stopped after Pass 1") ||
             event.warning.includes("Stopped during meaning check"));
-        const isThorough = this.settings?.depth === "thorough";
         this.output = {
           ...output,
           status: "done",
@@ -1711,13 +1705,11 @@ export class AppStore {
         this.outputView = "diff";
         this.resetAnalysisState();
         this.decisionStatus =
-          isThorough && !partialStop && this.settings?.decisionModel.enabled
+          !partialStop && this.settings?.decisionModel.enabled
             ? { state: "running", checked: 0, total: 0, explanation: null, detail: null }
             : emptyDecisionStatus();
         void this.refreshLocalAnalysis();
-        if (isThorough) {
-          void this.requestExplanation();
-        }
+        void this.requestExplanation();
         if (this.analysisTab === "style") {
           void this.ensureStyleAnalysis();
         } else if (this.analysisTab === "repetition") {

@@ -23,7 +23,7 @@ use crate::llm::json::{self, ExplanationResult, ReadabilityAssessment, StyleAnal
 use crate::llm::pass2;
 use crate::llm::prompts;
 use crate::llm::stream::retry_reason;
-use crate::settings::{self, ProofreadDepth, Provider, Settings};
+use crate::settings::{self, Provider, Settings};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1020,25 +1020,10 @@ async fn lint_for_proofread(settings: &Settings, text: &str) -> (Vec<Diagnostic>
     let Ok(config_dir) = settings::config_dir() else {
         return (Vec::new(), None);
     };
-    // In Fast mode with prompt grounding off, skip the external LanguageTool
-    // HTTP call during Stage A so streaming starts immediately. Harper + Vale
-    // still run locally in milliseconds for Stage C hunk categorisation.
-    let effective;
-    let lint_settings = if settings.depth == ProofreadDepth::Fast
-        && !settings.ground_with_linters
-        && settings.languagetool.enabled
-    {
-        let mut copy = settings.clone();
-        copy.languagetool.enabled = false;
-        effective = copy;
-        &effective
-    } else {
-        settings
-    };
     let result = crate::lint::lint_text_async_with_timeout(
         &config_dir,
         text,
-        lint_settings,
+        settings,
         crate::lint::LANGUAGETOOL_PROOFREAD_TIMEOUT_SECS,
     )
     .await;
@@ -1698,9 +1683,7 @@ where
     }
 
     emit(LlmEvent::started(run_id, &provider.id, model));
-    if settings.depth == ProofreadDepth::Thorough {
-        emit(LlmEvent::phase(run_id, "Pass 1 of 2"));
-    }
+    emit(LlmEvent::phase(run_id, "Pass 1 of 2"));
 
     let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
     let outcome = proofread_chunks(
@@ -1724,25 +1707,9 @@ where
         settings.protected_spans,
     );
 
-    // Fast depth (default): Pass 1 + Stage 5 deterministic guards (< 1 ms) only.
-    // Skips Stage E re-linting, d3:mini checks, and Pass 2.
-    if settings.depth == ProofreadDepth::Fast {
-        return Ok(ProofreadResult {
-            corrected: outcome.corrected,
-            diff: diff_result,
-            diagnostics,
-            first_token_ms: outcome.first_token_ms,
-            total_ms: outcome.total_ms,
-            warning: outcome.warning,
-            vale_notice,
-            pass2_changed: false,
-            pre_decision: PreDecisionState::NotRun,
-        });
-    }
-
-    // Thorough depth: post-Pass-1 Stage E verification -> optional meaning check
-    // -> targeted sentence-scoped Pass 2 -> final Stage E verification.
-    // Cancelling after Pass 1 finishes always retains the completed Pass 1 diff.
+    // Post-Pass-1 Stage E verification -> optional meaning check -> targeted
+    // sentence-scoped Pass 2 -> final Stage E verification. Cancelling after
+    // Pass 1 finishes always retains the completed Pass 1 diff.
     let pass1_corrected = outcome.corrected;
     let mut warning = outcome.warning;
 
@@ -2072,12 +2039,6 @@ async fn run_proofread(
                 warning,
                 diff_result.clone(),
             ));
-
-            // Fast depth skips decision checks and disagreement adjudication.
-            if settings.depth == ProofreadDepth::Fast {
-                emit(LlmEvent::decision_status_off(run_id));
-                return;
-            }
 
             let timeout = Duration::from_secs(u64::from(settings.request_timeout_sec.max(1)));
             match decision_target(&settings) {
@@ -3429,46 +3390,25 @@ mod tests {
         let original = "First teh line.\n\nYou expect skill or invested time, humor, an escape.";
         let cache = ChunkCache::default();
 
-        // 1. Fast mode: runs Pass 1 only (1 LLM call), skips Pass 2, caches chunk.
-        let mut fast_settings = Settings::default();
-        fast_settings.depth = ProofreadDepth::Fast;
-        fast_settings.enable_vale = false;
-        let fast_res = tauri::async_runtime::block_on(proofread_text_with_cache(
+        // 1. First run: Pass 1 (1 LLM call, cached) + Pass 2 on the flagged sentence (1 LLM call).
+        let mut settings = Settings::default();
+        settings.enable_vale = false;
+        let mut events = Vec::new();
+        let first_res = tauri::async_runtime::block_on(proofread_text_with_cache(
             &provider,
             "gemma",
-            &fast_settings,
+            &settings,
             original,
             1,
-            &CancellationToken::new(),
-            Some(&cache),
-            &mut |_| {},
-        ))
-        .unwrap();
-        assert_eq!(server.requests().len(), 1);
-        assert!(!fast_res.pass2_changed);
-        assert!(fast_res.corrected.contains("skill, humour, or an escape."));
-
-        // 2. Thorough upgrade on unchanged text: reuses Pass 1 chunk cache
-        // (0 Pass 1 LLM calls!) and runs Pass 2 on the flagged sentence (1 Pass 2 LLM call).
-        let mut thorough_settings = fast_settings.clone();
-        thorough_settings.depth = ProofreadDepth::Thorough;
-        let mut events = Vec::new();
-        let thorough_res = tauri::async_runtime::block_on(proofread_text_with_cache(
-            &provider,
-            "gemma",
-            &thorough_settings,
-            original,
-            2,
             &CancellationToken::new(),
             Some(&cache),
             &mut |event| events.push(event),
         ))
         .unwrap();
-        // Total requests: 1 from Fast Pass 1 + 1 from Thorough Pass 2 (Pass 1 was a cache hit!).
         assert_eq!(server.requests().len(), 2);
-        assert!(thorough_res.pass2_changed);
+        assert!(first_res.pass2_changed);
         assert_eq!(
-            thorough_res.corrected,
+            first_res.corrected,
             "First the line.\n\nYou expect skill or invested time, humour, an escape."
         );
         let phases: Vec<&str> = events
@@ -3478,6 +3418,22 @@ mod tests {
         assert!(phases.contains(&"Pass 1 of 2"), "{phases:?}");
         assert!(phases.contains(&"Checking draft"), "{phases:?}");
         assert!(phases.contains(&"Pass 2 of 2"), "{phases:?}");
+
+        // 2. Second run on unchanged text reuses Pass 1 chunk cache (0 Pass 1 calls,
+        // only 1 Pass 2 call on the flagged sentence).
+        let second_res = tauri::async_runtime::block_on(proofread_text_with_cache(
+            &provider,
+            "gemma",
+            &settings,
+            original,
+            2,
+            &CancellationToken::new(),
+            Some(&cache),
+            &mut |_| {},
+        ))
+        .unwrap();
+        assert_eq!(server.requests().len(), 3);
+        assert_eq!(second_res.corrected, first_res.corrected);
     }
 
     #[test]
@@ -3513,7 +3469,6 @@ mod tests {
             bearer_token: None,
         };
         let mut settings = Settings::default();
-        settings.depth = ProofreadDepth::Thorough;
         settings.enable_vale = false;
         let original = "You expect skill or invested time, humor, an escape.";
         let cancel = CancellationToken::new();

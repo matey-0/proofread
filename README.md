@@ -80,7 +80,7 @@ It writes one folder per variant under `experiments/out/` with every run's outpu
 
 ## Personalising decision checks with voice history
 
-If you use a local `/v1/systemone` decision model (such as `d3:mini`) in **Thorough** mode, Proofread can learn your editing tolerances over time — for instance keeping intentional profanity, rhetorical fragments, contractions, or punctuation rhythm — without fine-tuning or extra models. Everything stays on disk and both toggles start **off by default**.
+If you use a local `/v1/systemone` decision model (such as `d3:mini`), Proofread can learn your editing tolerances over time — for instance keeping intentional profanity, rhetorical fragments, contractions, or punctuation rhythm — without fine-tuning or extra models. Everything stays on disk and both toggles start **off by default**.
 
 1. **Enable local feedback logging**: open **Settings (`Ctrl+,`) → Feedback log** and tick **Log accept, reject and undo decisions locally**. Each time you accept or reject a card, Proofread appends that edited sentence pair and metadata to `~/.config/proofread/feedback.jsonl` (never full documents, never sent anywhere, and deletable at any time from Settings).
 2. **Enable voice-history personalisation**: open **Settings (`Ctrl+,`) → Decision model**, make sure the decision check is turned on, and tick **Use past feedback to personalise decision checks**. When judging whether an edit changes your meaning or resolving a linter disagreement, Proofread retrieves the most similar past decisions locally and shows them to the decision model as read-only examples.

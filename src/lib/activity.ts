@@ -80,7 +80,7 @@ export function formatConfiguredStack(settings?: Settings | null): {
   const model = settings.model.trim();
   const summary = model || "No model selected";
   if (model) {
-    lines.push(`Proofread model: ${model} (${settings.depth})`);
+    lines.push(`Proofread model: ${model}`);
   } else {
     lines.push("Proofread model: not configured");
   }
@@ -92,9 +92,7 @@ export function formatConfiguredStack(settings?: Settings | null): {
   }
   const decisionName = activeDecisionName(settings);
   if (decisionName) {
-    lines.push(
-      `Decision model: ${decisionName}${settings.depth === "fast" ? " (runs in Thorough mode)" : ""}`,
-    );
+    lines.push(`Decision model: ${decisionName}`);
   }
   return {
     summary,
