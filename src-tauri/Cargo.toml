@@ -12,7 +12,8 @@ edition = "2024"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "proofread_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop-only Linux app: skip mobile staticlib/cdylib outputs (~1.5 GiB per dev build hash).
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -29,6 +30,11 @@ similar = "3"
 unicode-segmentation = "1.14"
 tauri-plugin-clipboard-manager = "2.5.0"
 tauri-plugin-dialog = "2.9.0"
+
+# Keep full debug info for proofread itself, but omit DWARF debug symbols for
+# third-party dependencies so dev/test binaries stay small and link faster.
+[profile.dev.package."*"]
+debug = false
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

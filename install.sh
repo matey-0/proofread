@@ -30,4 +30,4 @@ git archive --format=tar.gz \
   --prefix="proofread-${pkgver}/" \
   -o "$workdir/proofread-${pkgver}.tar.gz" HEAD
 
-(cd "$workdir" && makepkg -si --noconfirm)
+(cd "$workdir" && makepkg -sic --noconfirm)
