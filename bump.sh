@@ -17,9 +17,16 @@ esac
 # Always operate on the repo root, regardless of where the script is invoked from.
 cd "$(dirname "$0")"
 
-# Guard: require a clean working tree and ensure the tag doesn't already exist.
+AUR_DIR="aur-proofread"
+
+# Guard: require clean working trees and ensure the tag doesn't already exist.
 if [ -n "$(git status --porcelain)" ]; then
   echo "bump.sh: working tree is not clean; commit or stash changes first" >&2
+  exit 1
+fi
+
+if [ -d "$AUR_DIR/.git" ] && [ -n "$(git -C "$AUR_DIR" status --porcelain)" ]; then
+  echo "bump.sh: $AUR_DIR working tree is not clean; commit or stash changes first" >&2
   exit 1
 fi
 
@@ -65,3 +72,20 @@ git tag -a "$TAG" -m "$TAG"
 git push origin HEAD "$TAG"
 
 echo "bumped, tagged, and pushed: $OLD -> $VER ($TAG)"
+
+# Update and push the AUR package (after GitHub tag is live so updpkgsums can fetch it).
+if [ -d "$AUR_DIR/.git" ]; then
+  (
+    cd "$AUR_DIR"
+    sed -i "s/^pkgver=.*/pkgver=$VER/" PKGBUILD
+    sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+    updpkgsums
+    makepkg --printsrcinfo > .SRCINFO
+    git add PKGBUILD .SRCINFO
+    git commit -m "Update to $VER"
+    git push
+  )
+  echo "updated and pushed AUR package: $VER"
+else
+  echo "bump.sh: $AUR_DIR not found; skipped AUR push" >&2
+fi
