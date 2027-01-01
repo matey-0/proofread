@@ -15,8 +15,6 @@
       };
 
   let doneScroll: HTMLDivElement | undefined = $state();
-  let exportMenuOpen = $state(false);
-  let exportWrapEl: HTMLDivElement | undefined = $state();
   let highlightIndex = $state(0);
   let highlightCount = $state(0);
   let lastHighlightKey = "";
@@ -39,8 +37,6 @@
     app.output.status === "done" ||
       (app.output.status === "streaming" && app.output.corrections.length > 0),
   );
-  const isDone = $derived(app.output.status === "done");
-  const isSelection = $derived(app.output.selectionRange !== null);
   const highlightQueries = $derived(
     app.selectedRepetition?.variants ?? [],
   );
@@ -120,13 +116,6 @@
     hunk?.scrollIntoView({ block: "nearest" });
   });
 
-  $effect(() => {
-    // A new run or a cleared output should not keep the format menu open.
-    void app.output.runId;
-    void app.output.status;
-    exportMenuOpen = false;
-  });
-
   function selectHunk(id: string): void {
     app.selectCorrection(id);
   }
@@ -165,40 +154,7 @@
   function stop(event: MouseEvent): void {
     event.stopPropagation();
   }
-
-  function toggleExportMenu(): void {
-    exportMenuOpen = !exportMenuOpen;
-  }
-
-  function copyFromToolbar(): void {
-    exportMenuOpen = false;
-    void app.copyOutput();
-  }
-
-  function chooseExport(extension: "txt" | "md"): void {
-    exportMenuOpen = false;
-    void app.exportOutput(extension);
-  }
-
-  function onWindowPointerDown(event: PointerEvent): void {
-    if (!exportMenuOpen || !exportWrapEl) {
-      return;
-    }
-    const target = event.target as Node | null;
-    if (target && !exportWrapEl.contains(target)) {
-      exportMenuOpen = false;
-    }
-  }
-
-  function onWindowKeydown(event: KeyboardEvent): void {
-    if (exportMenuOpen && event.key === "Escape") {
-      event.preventDefault();
-      exportMenuOpen = false;
-    }
-  }
 </script>
-
-<svelte:window onpointerdown={onWindowPointerDown} onkeydown={onWindowKeydown} />
 
 {#snippet highlighted(text: string)}
   {#each splitHighlights(text, highlightQueries) as part, i (i)}{#if part.match}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}
@@ -400,66 +356,6 @@
         <p class="warning" role="status">{app.output.warning}</p>
       {/if}
     </div>
-
-    {#if isDone}
-      <div class="output-toolbar">
-        {#if app.outputNotice}
-          <span class="output-notice" role="status">{app.outputNotice}</span>
-        {/if}
-        {#if isSelection}
-          <button
-            type="button"
-            class="toolbar-button"
-            disabled={stale}
-            onclick={() => app.applySelectionToInput()}
-            title="Replace the selected passage in the input editor"
-          >
-            Apply to input
-          </button>
-        {/if}
-        <button
-          type="button"
-          class="toolbar-button"
-          onclick={() => copyFromToolbar()}
-          title="Copy corrected text (Ctrl+Shift+C)"
-        >
-          Copy
-        </button>
-        <div class="export-wrap" bind:this={exportWrapEl}>
-          <button
-            type="button"
-            class="toolbar-button"
-            aria-haspopup="menu"
-            aria-expanded={exportMenuOpen}
-            aria-label="Export corrected text"
-            title="Export corrected text"
-            onclick={() => toggleExportMenu()}
-          >
-            Export
-          </button>
-          {#if exportMenuOpen}
-            <div class="export-menu" role="menu" aria-label="Export format">
-              <button
-                type="button"
-                role="menuitem"
-                class="export-option"
-                onclick={() => chooseExport("txt")}
-              >
-                Text (.txt)
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="export-option"
-                onclick={() => chooseExport("md")}
-              >
-                Markdown (.md)
-              </button>
-            </div>
-          {/if}
-        </div>
-      </div>
-    {/if}
   </div>
 {:else if app.output.status === "idle"}
   <div class="empty-state">
@@ -559,81 +455,6 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-  }
-
-  .output-toolbar {
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 5px;
-    padding: 4px 12px;
-    border-top: 1px solid var(--border);
-    background: var(--bg-output);
-  }
-
-  .output-notice {
-    padding: 0 4px;
-    font-size: 11.5px;
-    color: var(--text-muted);
-  }
-
-  .toolbar-button {
-    height: 24px;
-    padding: 0 9px;
-    border: 1px solid var(--border);
-    border-radius: 5px;
-    background: var(--bg-output);
-    color: var(--text);
-    font: inherit;
-    font-size: 11.5px;
-    cursor: pointer;
-  }
-
-  .toolbar-button:hover:not(:disabled) {
-    border-color: var(--text-faint);
-  }
-
-  .toolbar-button:disabled {
-    opacity: 0.45;
-    cursor: default;
-  }
-
-  .export-wrap {
-    position: relative;
-  }
-
-  .export-menu {
-    position: absolute;
-    right: 0;
-    bottom: calc(100% + 6px);
-    z-index: 6;
-    display: flex;
-    flex-direction: column;
-    min-width: 150px;
-    padding: 3px;
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    background: var(--bg-raised);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
-  }
-
-  .export-option {
-    height: 28px;
-    padding: 0 8px;
-    border: none;
-    border-radius: 5px;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: 12px;
-    text-align: left;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .export-option:hover {
-    background: var(--selection);
   }
 
   .stale-banner {

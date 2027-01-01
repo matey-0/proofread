@@ -281,8 +281,8 @@ Dark theme by default, follow system theme. Native window decorations are disabl
 
 **Right pane header**
 
-- Top row: the Settings button and a Close button at the far right.
-- Second row, visible only when there is a result: the corrections summary with a pencil icon: “4 corrections (+4/−4)” on the left, and the **Diff | Clean** toggle on the right.
+- Top row: live pipeline status indicator on the left, Settings button and Close button at the far right.
+- Second row, visible only when there is a result: the corrections summary (“4 corrections (+4/−4)”) on the left, and **Copy**, **Export** (.txt / .md), optional **Apply to input** (selection runs only), and the **Diff | Clean** toggle on the right.
 
 **Context popover** (anchored under the sliders button in the left header)
 
@@ -302,7 +302,7 @@ Changes apply to settings immediately and persist. Re-run proofread automaticall
 - Shows the corrected text with the diff inline: removed text in red with strikethrough, added text in green. The Diff / Clean toggle lives in the right pane header's second row.
 - Streaming & progressive state: shows plain streaming text for the active chunk alongside chunk progress (`Chunk X of N…`); from Stage 4, completed chunks render progressively into the diff/cards while later chunks run, and Stop cancels remaining work while keeping already-completed chunks.
 - While the optional decision check runs after the diff appears, the output shows `Checking corrections X of N…` without blocking accept/reject or Copy; Stop cancels the check.
-- Bottom toolbar in its own row below the scrollable output (never overlapping the output text): **Copy** (copies the clean corrected text, with accepted/rejected state applied), **Export** (save as .txt or .md), and — for selection-only runs — a quiet **Apply to input** button to splice the reviewed passage back into the input editor as a single undoable transaction. No TTS.
+- **Copy**, **Export** (.txt / .md), and selection-mode **Apply to input** sit in the right pane header next to **Diff | Clean** so the output text runs cleanly down to the Analysis panel with no extra bottom bar. No TTS.
 - When a Consistency or Repetition note is active, a compact highlight bar above the output scrolls to the first match and offers `1 / N` Prev/Next stepping and Clear.
 - Clicking a hunk in the output selects the matching correction card, and vice versa. Each hunk shows an accept/reject popover.
 

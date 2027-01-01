@@ -10,6 +10,8 @@
   let elapsed = $state(0);
   let startedAt = 0;
   let activeKey = "";
+  let exportMenuOpen = $state(false);
+  let exportWrapEl: HTMLDivElement | undefined = $state();
 
   const activity = $derived(
     deriveActivity(app.output, app.decisionStatus, {
@@ -57,7 +59,46 @@
     app.output.status === "done" ||
       (app.output.status === "streaming" && app.output.corrections.length > 0),
   );
+  const isDone = $derived(app.output.status === "done");
   const isSelection = $derived(app.output.selectionRange !== null);
+  const stale = $derived(app.correctionsStale);
+
+  $effect(() => {
+    void app.output.runId;
+    void app.output.status;
+    exportMenuOpen = false;
+  });
+
+  function toggleExportMenu(): void {
+    exportMenuOpen = !exportMenuOpen;
+  }
+
+  function copyFromHeader(): void {
+    exportMenuOpen = false;
+    void app.copyOutput();
+  }
+
+  function chooseExport(extension: "txt" | "md"): void {
+    exportMenuOpen = false;
+    void app.exportOutput(extension);
+  }
+
+  function onWindowPointerDown(event: PointerEvent): void {
+    if (!exportMenuOpen || !exportWrapEl) {
+      return;
+    }
+    const target = event.target as Node | null;
+    if (target && !exportWrapEl.contains(target)) {
+      exportMenuOpen = false;
+    }
+  }
+
+  function onWindowKeydown(event: KeyboardEvent): void {
+    if (exportMenuOpen && event.key === "Escape") {
+      event.preventDefault();
+      exportMenuOpen = false;
+    }
+  }
 
   async function closeWindow(): Promise<void> {
     try {
@@ -68,6 +109,8 @@
     }
   }
 </script>
+
+<svelte:window onpointerdown={onWindowPointerDown} onkeydown={onWindowKeydown} />
 
 <header class="pane-header right-header" data-tauri-drag-region>
   <div class="header-row" data-tauri-drag-region>
@@ -185,23 +228,83 @@
         {#if isSelection}<span class="selection-tag">Selection</span>{/if}
         {summary}
       </span>
-      <div class="view-toggle" role="group" aria-label="Output view">
-        <button
-          type="button"
-          class="view {app.outputView === 'diff' ? 'active' : ''}"
-          aria-pressed={app.outputView === "diff"}
-          onclick={() => app.setOutputView("diff")}
-        >
-          Diff
-        </button>
-        <button
-          type="button"
-          class="view {app.outputView === 'clean' ? 'active' : ''}"
-          aria-pressed={app.outputView === "clean"}
-          onclick={() => app.setOutputView("clean")}
-        >
-          Clean
-        </button>
+      <div class="result-actions">
+        {#if isDone}
+          {#if app.outputNotice}
+            <span class="output-notice" role="status">{app.outputNotice}</span>
+          {/if}
+          {#if isSelection}
+            <button
+              type="button"
+              class="result-button"
+              disabled={stale}
+              onclick={() => app.applySelectionToInput()}
+              title="Replace the selected passage in the input editor"
+            >
+              Apply to input
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="result-button"
+            onclick={() => copyFromHeader()}
+            title="Copy corrected text (Ctrl+Shift+C)"
+          >
+            Copy
+          </button>
+          <div class="export-wrap" bind:this={exportWrapEl}>
+            <button
+              type="button"
+              class="result-button"
+              aria-haspopup="menu"
+              aria-expanded={exportMenuOpen}
+              aria-label="Export corrected text"
+              title="Export corrected text"
+              onclick={() => toggleExportMenu()}
+            >
+              Export
+            </button>
+            {#if exportMenuOpen}
+              <div class="export-menu" role="menu" aria-label="Export format">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="export-option"
+                  onclick={() => chooseExport("txt")}
+                >
+                  Text (.txt)
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="export-option"
+                  onclick={() => chooseExport("md")}
+                >
+                  Markdown (.md)
+                </button>
+              </div>
+            {/if}
+          </div>
+          <span class="result-divider" aria-hidden="true"></span>
+        {/if}
+        <div class="view-toggle" role="group" aria-label="Output view">
+          <button
+            type="button"
+            class="view {app.outputView === 'diff' ? 'active' : ''}"
+            aria-pressed={app.outputView === "diff"}
+            onclick={() => app.setOutputView("diff")}
+          >
+            Diff
+          </button>
+          <button
+            type="button"
+            class="view {app.outputView === 'clean' ? 'active' : ''}"
+            aria-pressed={app.outputView === "clean"}
+            onclick={() => app.setOutputView("clean")}
+          >
+            Clean
+          </button>
+        </div>
       </div>
     </div>
   {/if}
@@ -414,6 +517,88 @@
     flex-shrink: 0;
   }
 
+  .result-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .output-notice {
+    padding: 0 2px;
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .result-button {
+    height: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-output);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .result-button:hover:not(:disabled) {
+    border-color: var(--text-faint);
+    background: var(--bg-raised);
+  }
+
+  .result-button:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .result-divider {
+    width: 1px;
+    height: 16px;
+    margin: 0 2px;
+    background: var(--border);
+    flex-shrink: 0;
+  }
+
+  .export-wrap {
+    position: relative;
+  }
+
+  .export-menu {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    min-width: 150px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg-raised);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+  }
+
+  .export-option {
+    height: 28px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .export-option:hover {
+    background: var(--selection);
+  }
+
   .view-toggle {
     display: inline-flex;
     padding: 2px;
@@ -424,7 +609,7 @@
   }
 
   .view {
-    height: 24px;
+    height: 22px;
     padding: 0 10px;
     border: none;
     border-radius: 5px;
