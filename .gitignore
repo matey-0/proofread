@@ -17,13 +17,14 @@ node_modules/
 # Local tool dirs (agent/editor state, not shared).
 # Note: ignore children, not the dir itself — negating under an
 # excluded parent directory never re-includes anything.
-.opencode/*
-!.opencode/commands/
-!.opencode/skills/
-.opencode/skills/*
-!.opencode/skills/impeccable/
-.opencode/skills/impeccable/*
-!.opencode/skills/impeccable/SKILL.md
+.agents/*
+!.agents/rules/
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/human-guidelines/
+!.agents/skills/impeccable/
+.agents/skills/impeccable/*
+!.agents/skills/impeccable/SKILL.md
 .impeccable/*
 !.impeccable/config.json
 !.impeccable/design.json
