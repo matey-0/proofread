@@ -1,6 +1,6 @@
 {
   "name": "proofread",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Local-first desktop proofreader",
   "type": "module",
   "scripts": {
