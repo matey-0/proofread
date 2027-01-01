@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   activeLinterNames,
   deriveActivity,
+  deriveIdleStatus,
   formatConfiguredStack,
   idleActivity,
 } from "./activity.ts";
@@ -224,7 +225,7 @@ test("idle, error and cancelled runs have no activity", () => {
   );
 });
 
-test("activity names active engines across linting, Pass 1/2, disagreements, explanations and idle stack", () => {
+test("activity uses generic LLM and Decision labels without exposing model names", () => {
   assert.deepEqual(activeLinterNames(sampleSettings), ["Harper", "LanguageTool"]);
 
   const liveLint = deriveActivity(emptyOutput(), decision, {
@@ -233,6 +234,20 @@ test("activity names active engines across linting, Pass 1/2, disagreements, exp
   });
   assert.equal(liveLint.stage, "Linters");
   assert.equal(liveLint.detail, "Harper, LanguageTool");
+
+  const pass1Waiting = deriveActivity(
+    {
+      ...emptyOutput(),
+      status: "streaming",
+      started: true,
+      model: "gemma4-it:26b-a4b",
+      phase: "Pass 1 of 2",
+    },
+    decision,
+    { settings: sampleSettings },
+  );
+  assert.equal(pass1Waiting.stage, "Pass 1/2");
+  assert.equal(pass1Waiting.detail, "LLM · waiting");
 
   const pass1 = deriveActivity(
     {
@@ -249,7 +264,55 @@ test("activity names active engines across linting, Pass 1/2, disagreements, exp
     { settings: sampleSettings },
   );
   assert.equal(pass1.stage, "Pass 1/2");
-  assert.equal(pass1.detail, "gemma4-it:26b-a4b · chunk 2/4");
+  assert.equal(pass1.detail, "LLM · chunk 2/4");
+
+  const pass1Single = deriveActivity(
+    {
+      ...emptyOutput(),
+      status: "streaming",
+      started: true,
+      model: "gemma4-it:26b-a4b",
+      text: "Hello",
+      phase: "Pass 1 of 2",
+    },
+    decision,
+    { settings: sampleSettings },
+  );
+  assert.equal(pass1Single.stage, "Pass 1/2");
+  assert.equal(pass1Single.detail, "LLM");
+
+  const checkingMeaning = deriveActivity(
+    {
+      ...emptyOutput(),
+      status: "streaming",
+      started: true,
+      text: "Hello",
+      phase: "Checking meaning",
+      chunkIndex: 1,
+      chunkTotal: 3,
+    },
+    decision,
+    { settings: sampleSettings },
+  );
+  assert.equal(checkingMeaning.stage, "Decision");
+  assert.equal(checkingMeaning.detail, "meaning 2/3");
+
+  const pass2 = deriveActivity(
+    {
+      ...emptyOutput(),
+      status: "streaming",
+      started: true,
+      model: "gemma4-it:26b-a4b",
+      text: "Hello",
+      phase: "Pass 2 of 2",
+      chunkIndex: 2,
+      chunkTotal: 3,
+    },
+    decision,
+    { settings: sampleSettings },
+  );
+  assert.equal(pass2.stage, "Pass 2/2");
+  assert.equal(pass2.detail, "LLM · sentence 2/3");
 
   const pass2Lint = deriveActivity(
     {
@@ -265,6 +328,27 @@ test("activity names active engines across linting, Pass 1/2, disagreements, exp
   assert.equal(pass2Lint.stage, "Pass 2 lint");
   assert.equal(pass2Lint.detail, "Harper, LanguageTool");
 
+  const decisionChecking = deriveActivity(
+    {
+      ...emptyOutput(),
+      status: "done",
+      decisionIndex: 1,
+      decisionTotal: 4,
+    },
+    { ...decision, state: "running", checked: 1, total: 4 },
+    { settings: sampleSettings },
+  );
+  assert.equal(decisionChecking.stage, "Decision");
+  assert.equal(decisionChecking.detail, "2/4");
+
+  const decisionRunningNoCount = deriveActivity(
+    { ...emptyOutput(), status: "done" },
+    { ...decision, state: "running" },
+    { settings: sampleSettings },
+  );
+  assert.equal(decisionRunningNoCount.stage, "Decision");
+  assert.equal(decisionRunningNoCount.detail, null);
+
   const disagreements = deriveActivity(
     {
       ...emptyOutput(),
@@ -277,7 +361,7 @@ test("activity names active engines across linting, Pass 1/2, disagreements, exp
     { settings: sampleSettings },
   );
   assert.equal(disagreements.stage, "Disagreements");
-  assert.equal(disagreements.detail, "d3:mini · 1/2");
+  assert.equal(disagreements.detail, "Decision · 1/2");
 
   const explaining = deriveActivity(
     { ...emptyOutput(), status: "done", model: "gemma4-it:26b-a4b" },
@@ -285,10 +369,56 @@ test("activity names active engines across linting, Pass 1/2, disagreements, exp
     { settings: sampleSettings, explaining: true },
   );
   assert.equal(explaining.stage, "Explaining");
-  assert.equal(explaining.detail, "gemma4-it:26b-a4b");
+  assert.equal(explaining.detail, "LLM");
+
+  const done = deriveActivity(
+    { ...emptyOutput(), status: "done", model: "gemma4-it:26b-a4b", totalMs: 2400 },
+    decision,
+    { settings: sampleSettings },
+  );
+  assert.equal(done.stage, "Done");
+  assert.equal(done.detail, "2.4 s");
+  assert.equal(/gemma4|d3:mini/.test(done.title ?? ""), false);
 
   const stack = formatConfiguredStack(sampleSettings);
-  assert.equal(stack.summary, "gemma4-it:26b-a4b");
+  assert.equal(stack.configured, true);
+  assert.equal(stack.summary, "");
+  assert.match(stack.tooltip, /LLM: configured/);
   assert.match(stack.tooltip, /Harper, LanguageTool/);
-  assert.match(stack.tooltip, /d3:mini/);
+  assert.match(stack.tooltip, /Decision: on/);
+  assert.equal(/gemma4|d3:mini/.test(stack.tooltip), false);
+});
+
+test("idle status is dot-only when configured and only shows text when unconfigured or offline", () => {
+  assert.equal(deriveIdleStatus(null, "unknown"), null);
+
+  const ready = deriveIdleStatus(sampleSettings, "ok");
+  assert.ok(ready);
+  assert.equal(ready.dot, "unlit");
+  assert.equal(ready.label, null);
+  assert.equal(ready.action, "recheck");
+  assert.equal(ready.warning, false);
+  assert.equal(/gemma4|d3:mini/.test(ready.title), false);
+  assert.match(ready.title, /LLM: ready/);
+
+  const checking = deriveIdleStatus(sampleSettings, "checking");
+  assert.ok(checking);
+  assert.equal(checking.dot, "checking");
+  assert.equal(checking.label, null);
+  assert.equal(checking.action, "recheck");
+
+  const offline = deriveIdleStatus(sampleSettings, "error");
+  assert.ok(offline);
+  assert.equal(offline.dot, "error");
+  assert.equal(offline.label, "Offline");
+  assert.equal(offline.action, "recheck");
+  assert.equal(offline.warning, true);
+  assert.equal(/gemma4|d3:mini/.test(offline.title), false);
+
+  const unconfigured = deriveIdleStatus({ ...sampleSettings, model: "" }, "ok");
+  assert.ok(unconfigured);
+  assert.equal(unconfigured.dot, "unlit");
+  assert.equal(unconfigured.label, "No model");
+  assert.equal(unconfigured.action, "settings");
+  assert.equal(unconfigured.warning, false);
 });

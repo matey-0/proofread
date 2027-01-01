@@ -2,6 +2,8 @@ import { decisionStatusLabel, type DecisionStatus } from "./decision.ts";
 import type { OutputState } from "./derived.ts";
 import type { Settings } from "./types.ts";
 
+export type EndpointHealth = "unknown" | "checking" | "ok" | "error";
+
 export interface ActivityContext {
   settings?: Settings | null;
   isLinting?: boolean;
@@ -13,14 +15,38 @@ export interface ActivityState {
   active: boolean;
   /** Short stage badge shown in the top bar (e.g. "Pass 1/2", "Decision", "Linters"). */
   stage: string | null;
-  /** Secondary engine/progress detail (e.g. "gemma4-it:26b-a4b · chunk 2/4"). */
+  /** Secondary generic engine/progress detail (e.g. "LLM · chunk 2/4"). */
   detail: string | null;
   /** Plain-language combined description of the current stage or settled outcome. */
   label: string;
   /** True while the label describes work in flight and a spinner should turn. */
   spinner: boolean;
-  /** Tooltip with extra detail, such as the server's error message or active stack. */
+  /** Tooltip with extra detail, such as the server's error message or enabled checks. */
   title: string | null;
+}
+
+export interface ConfiguredStack {
+  /** True when a proofreading model is configured. */
+  configured: boolean;
+  /** Short warning label only when unconfigured; empty when configured. */
+  summary: string;
+  /** Tooltip summary of enabled capabilities without specific model names. */
+  tooltip: string;
+}
+
+export interface IdleStatus {
+  /** Visual state of the status indicator when idle. */
+  dot: "unlit" | "checking" | "error";
+  /** Text shown beside the indicator only when attention is needed; null at normal idle. */
+  label: string | null;
+  /** Accessible button label. */
+  ariaLabel: string;
+  /** Hover tooltip without specific model names. */
+  title: string;
+  /** Click behaviour: recheck endpoint health, or open Settings when unconfigured. */
+  action: "recheck" | "settings";
+  /** True when reporting an offline server error. */
+  warning: boolean;
 }
 
 export function idleActivity(): ActivityState {
@@ -52,51 +78,106 @@ export function activeLinterNames(settings?: Settings | null): string[] {
   return names;
 }
 
-/** Return the configured decision model label, or fallback description when active. */
-export function activeDecisionName(settings?: Settings | null): string | null {
+/** Return whether a decision check is enabled and configured (or using fallback). */
+export function isDecisionEnabled(settings?: Settings | null): boolean {
   if (!settings?.decisionModel.enabled) {
-    return null;
+    return false;
   }
-  const model = settings.decisionModel.model.trim();
-  if (model.length > 0) {
-    return model;
-  }
-  if (settings.decisionModel.fallbackToMainModel) {
-    const main = settings.model.trim();
-    return main ? `${main} fallback` : "fallback";
-  }
-  return null;
+  return (
+    settings.decisionModel.model.trim().length > 0 ||
+    Boolean(settings.decisionModel.fallbackToMainModel)
+  );
 }
 
-/** Concise summary of the configured model shown when idle (full stack in tooltip). */
-export function formatConfiguredStack(settings?: Settings | null): {
-  summary: string;
-  tooltip: string;
-} {
-  if (!settings) {
-    return { summary: "", tooltip: "" };
-  }
-  const lines: string[] = [];
-  const model = settings.model.trim();
-  const summary = model || "No model selected";
-  if (model) {
-    lines.push(`Proofread model: ${model}`);
-  } else {
-    lines.push("Proofread model: not configured");
-  }
+function stackLines(settings: Settings, llmStatus: string): string[] {
+  const lines = [`LLM: ${llmStatus}`];
   const linters = activeLinterNames(settings);
-  if (linters.length > 0) {
-    lines.push(`Linters: ${linters.join(", ")}`);
-  } else {
-    lines.push("Linters: off");
+  lines.push(
+    linters.length > 0 ? `Linters: ${linters.join(", ")}` : "Linters: off",
+  );
+  if (isDecisionEnabled(settings)) {
+    lines.push("Decision: on");
   }
-  const decisionName = activeDecisionName(settings);
-  if (decisionName) {
-    lines.push(`Decision model: ${decisionName}`);
+  return lines;
+}
+
+/** Concise capability summary without specific model names (full list in tooltip). */
+export function formatConfiguredStack(
+  settings?: Settings | null,
+): ConfiguredStack {
+  if (!settings) {
+    return { configured: false, summary: "", tooltip: "" };
   }
+  const configured = settings.model.trim().length > 0;
   return {
-    summary,
-    tooltip: lines.join("\n"),
+    configured,
+    summary: configured ? "" : "No model",
+    tooltip: stackLines(
+      settings,
+      configured ? "configured" : "not configured",
+    ).join("\n"),
+  };
+}
+
+/** Derive the minimal top-bar status shown when no pipeline stage is active. */
+export function deriveIdleStatus(
+  settings?: Settings | null,
+  endpointHealth: EndpointHealth = "unknown",
+): IdleStatus | null {
+  if (!settings) {
+    return null;
+  }
+  const configured = settings.model.trim().length > 0;
+  if (!configured) {
+    return {
+      dot: "unlit",
+      label: "No model",
+      ariaLabel: "No model configured. Open settings",
+      title: [
+        ...stackLines(settings, "not configured"),
+        "Click to open Settings",
+      ].join("\n"),
+      action: "settings",
+      warning: false,
+    };
+  }
+  if (endpointHealth === "error") {
+    return {
+      dot: "error",
+      label: "Offline",
+      ariaLabel: "LLM server offline. Click to recheck",
+      title: [
+        ...stackLines(settings, "offline"),
+        "Click to recheck server status",
+      ].join("\n"),
+      action: "recheck",
+      warning: true,
+    };
+  }
+  if (endpointHealth === "checking") {
+    return {
+      dot: "checking",
+      label: null,
+      ariaLabel: "Checking server status",
+      title: "Checking server status…",
+      action: "recheck",
+      warning: false,
+    };
+  }
+  const llmStatus = endpointHealth === "ok" ? "ready" : "configured";
+  return {
+    dot: "unlit",
+    label: null,
+    ariaLabel:
+      endpointHealth === "ok"
+        ? "LLM server ready. Click to recheck"
+        : "Check server status",
+    title: [
+      ...stackLines(settings, llmStatus),
+      "Click to recheck server status",
+    ].join("\n"),
+    action: "recheck",
+    warning: false,
   };
 }
 
@@ -130,8 +211,6 @@ export function deriveActivity(
   const settings = context.settings ?? null;
   const linters = activeLinterNames(settings);
   const linterList = linters.length > 0 ? linters.join(", ") : null;
-  const modelName = output.model?.trim() || settings?.model.trim() || null;
-  const decisionName = activeDecisionName(settings);
 
   if (output.status === "streaming") {
     if (output.retryNote) {
@@ -192,7 +271,7 @@ export function deriveActivity(
       return {
         active: true,
         stage: "Decision",
-        detail: joinParts([decisionName, progress ? `meaning ${progress}` : "meaning"]),
+        detail: progress ? `meaning ${progress}` : "meaning",
         label,
         spinner: true,
         title: null,
@@ -210,7 +289,7 @@ export function deriveActivity(
       return {
         active: true,
         stage: "Pass 2/2",
-        detail: joinParts([modelName, progress]),
+        detail: joinParts(["LLM", progress]),
         label,
         spinner: true,
         title: null,
@@ -222,7 +301,7 @@ export function deriveActivity(
       return {
         active: true,
         stage,
-        detail: joinParts([modelName, "waiting"]),
+        detail: "LLM · waiting",
         label: isPass1Of2
           ? "Pass 1 of 2 — waiting for the model…"
           : "Waiting for the model…",
@@ -234,10 +313,7 @@ export function deriveActivity(
       return {
         active: true,
         stage,
-        detail: joinParts([
-          modelName,
-          `chunk ${output.chunkIndex ?? 1}/${output.chunkTotal}`,
-        ]),
+        detail: `LLM · chunk ${output.chunkIndex ?? 1}/${output.chunkTotal}`,
         label: isPass1Of2
           ? `Pass 1 of 2 (chunk ${output.chunkIndex ?? 1} of ${output.chunkTotal})…`
           : `Writing corrected text (chunk ${output.chunkIndex ?? 1} of ${output.chunkTotal})…`,
@@ -248,7 +324,7 @@ export function deriveActivity(
     return {
       active: true,
       stage,
-      detail: modelName,
+      detail: "LLM",
       label: isPass1Of2
         ? "Pass 1 of 2 — writing corrected text…"
         : "Writing corrected text…",
@@ -264,10 +340,9 @@ export function deriveActivity(
       return {
         active: true,
         stage: isAdjudicating ? "Disagreements" : "Decision",
-        detail: joinParts([
-          decisionName,
-          `${current}/${output.decisionTotal}`,
-        ]),
+        detail: isAdjudicating
+          ? `Decision · ${current}/${output.decisionTotal}`
+          : `${current}/${output.decisionTotal}`,
         label: isAdjudicating
           ? `Adjudicating disagreements ${current} of ${output.decisionTotal}…`
           : `Checking corrections ${current} of ${output.decisionTotal}…`,
@@ -279,7 +354,7 @@ export function deriveActivity(
       return {
         active: true,
         stage: isAdjudicating ? "Disagreements" : "Decision",
-        detail: decisionName,
+        detail: isAdjudicating ? "Decision" : null,
         label: isAdjudicating
           ? "Adjudicating disagreements…"
           : "Checking corrections…",
@@ -291,7 +366,7 @@ export function deriveActivity(
       return {
         active: true,
         stage: "Explaining",
-        detail: modelName,
+        detail: "LLM",
         label: "Summarising corrections…",
         spinner: true,
         title: null,
@@ -336,7 +411,7 @@ export function deriveActivity(
       return {
         active: false,
         stage: "Done",
-        detail: joinParts([duration, modelName]),
+        detail: duration,
         label: `Done in ${duration}`,
         spinner: false,
         title: formatConfiguredStack(settings).tooltip || null,

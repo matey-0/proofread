@@ -2,7 +2,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
     deriveActivity,
-    formatConfiguredStack,
+    deriveIdleStatus,
   } from "$lib/activity";
   import { formatSummary } from "$lib/corrections";
   import { app } from "$lib/stores/app.svelte";
@@ -20,7 +20,7 @@
     }),
   );
 
-  const stack = $derived(formatConfiguredStack(app.settings));
+  const idle = $derived(deriveIdleStatus(app.settings, app.endpointHealth));
   const isWarning = $derived(app.decisionStatus.state === "failed");
 
   $effect(() => {
@@ -119,22 +119,23 @@
           <span class="stage-elapsed">{elapsed} s</span>
         {/if}
       </div>
-    {:else if stack.summary}
+    {:else if idle}
       <button
         type="button"
-        class="pipeline-status idle"
-        title={`${stack.tooltip}\nClick to recheck server status`}
-        onclick={() => void app.checkEndpointHealth()}
+        class="pipeline-status idle {idle.label ? '' : 'dot-only'} {idle.warning
+          ? 'warning'
+          : ''}"
+        aria-label={idle.ariaLabel}
+        title={idle.title}
+        onclick={() =>
+          idle.action === "settings"
+            ? app.openSettings()
+            : void app.checkEndpointHealth()}
       >
-        <span
-          class="status-dot {app.endpointHealth === 'error'
-            ? 'error'
-            : app.endpointHealth === 'checking'
-              ? 'checking'
-              : 'unlit'}"
-          aria-hidden="true"
-        ></span>
-        <span class="stage-detail">{stack.summary}</span>
+        <span class="status-dot {idle.dot}" aria-hidden="true"></span>
+        {#if idle.label}
+          <span class="stage-detail">{idle.label}</span>
+        {/if}
       </button>
     {/if}
 
@@ -263,9 +264,19 @@
   .pipeline-status.idle {
     background: transparent;
     border-color: transparent;
-    color: color-mix(in srgb, var(--text-faint) 68%, var(--bg-output));
-    padding: 0 6px;
+    color: var(--text-faint);
+    padding: 0 7px;
     cursor: pointer;
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease,
+      color 120ms ease;
+  }
+
+  .pipeline-status.idle.dot-only {
+    width: 28px;
+    padding: 0;
+    justify-content: center;
   }
 
   .pipeline-status.idle:hover {
@@ -274,8 +285,23 @@
     color: var(--text-muted);
   }
 
+  .pipeline-status.idle:hover .status-dot.unlit,
+  .pipeline-status.idle:focus-visible .status-dot.unlit {
+    background: var(--text-muted);
+  }
+
   .pipeline-status.warning {
     border-color: var(--danger);
+    color: var(--danger);
+  }
+
+  .pipeline-status.idle.warning {
+    border-color: transparent;
+    color: var(--danger);
+  }
+
+  .pipeline-status.idle.warning:hover {
+    border-color: var(--border);
     color: var(--danger);
   }
 
@@ -299,6 +325,7 @@
   .status-dot.unlit {
     background: color-mix(in srgb, var(--text-faint) 40%, var(--bg-output));
     box-shadow: none;
+    transition: background-color 120ms ease;
   }
 
   .status-dot.ok {
@@ -365,6 +392,11 @@
   @media (prefers-reduced-motion: reduce) {
     .spinner {
       animation: none;
+    }
+
+    .pipeline-status.idle,
+    .status-dot.unlit {
+      transition: none;
     }
   }
 
