@@ -17,6 +17,18 @@ esac
 # Always operate on the repo root, regardless of where the script is invoked from.
 cd "$(dirname "$0")"
 
+# Guard: require a clean working tree and ensure the tag doesn't already exist.
+if [ -n "$(git status --porcelain)" ]; then
+  echo "bump.sh: working tree is not clean; commit or stash changes first" >&2
+  exit 1
+fi
+
+TAG="v$VER"
+if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+  echo "bump.sh: tag $TAG already exists" >&2
+  exit 1
+fi
+
 # Current version, read from package.json.
 OLD=$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' package.json | head -n 1)
 
@@ -39,11 +51,17 @@ sed -i "s/^version = \"$OLD\"$/version = \"$VER\"/" src-tauri/Cargo.toml
 # src-tauri/tauri.conf.json
 sed -i "s/\"version\": \"$OLD\"/\"version\": \"$VER\"/" src-tauri/tauri.conf.json
 
-# PKGBUILD
+# PKGBUILD (also reset pkgrel to 1 on a new upstream version)
 sed -i "s/^pkgver=$OLD$/pkgver=$VER/" PKGBUILD
+sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
 
 # src-tauri/Cargo.lock: only the proofread package's version. Dependency
 # versions in the lockfile must not be touched.
 sed -i '/^name = "proofread"$/ { n; s/^version = .*/version = "'$VER'"/; }' src-tauri/Cargo.lock
 
-echo "bumped version: $OLD -> $VER"
+git add package.json src-tauri/Cargo.toml src-tauri/tauri.conf.json PKGBUILD src-tauri/Cargo.lock
+git commit -m "chore: release $TAG"
+git tag -a "$TAG" -m "$TAG"
+git push origin HEAD "$TAG"
+
+echo "bumped, tagged, and pushed: $OLD -> $VER ($TAG)"
