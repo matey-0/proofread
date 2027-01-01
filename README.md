@@ -1,6 +1,6 @@
 # Proofread
 
-<img width="2240" height="1408" alt="image" src="https://github.com/user-attachments/assets/f87e8a9a-11a8-4ebe-a9e7-e6d5044598c1" />  
+<img width="2230" height="1652" alt="image" src="https://github.com/user-attachments/assets/a6efca39-8492-44dd-9cff-575051d0d444" />  
 
 > Alpha state currently; don't expect a polished product!
 
