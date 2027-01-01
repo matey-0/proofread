@@ -1,5 +1,7 @@
 # Proofread
 
+<img width="2240" height="1408" alt="image" src="https://github.com/user-attachments/assets/f87e8a9a-11a8-4ebe-a9e7-e6d5044598c1" />  
+
 > Alpha state currently; don't expect a polished product!
 
 This is a local-first, Linux desktop native text proofreader. It does one job: light-touch proofreading of UK English with a local LLM, without changing the author's voice. Proofread uses deterministic linters (Harper & Vale), plus a local OpenAI-compatible LLM for corrections.
