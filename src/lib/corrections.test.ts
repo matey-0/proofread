@@ -328,3 +328,23 @@ test("updateCorrectionReplacement updates suggestion while keeping reject-all by
   const same = updateCorrectionReplacement(updated.corrections, "h1", "later into");
   assert.equal(same.changed, false);
 });
+
+test("CorrectionsTab keeps proposed replacement visible on rejected cards", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(
+    new URL("../components/CorrectionsTab.svelte", import.meta.url),
+    "utf8",
+  );
+  const afterRowMatch = source.match(
+    /<p class="sentence-row after-row">[\s\S]*?<\/p>/,
+  );
+  assert.ok(afterRowMatch, "expected after-row markup in CorrectionsTab.svelte");
+  assert.ok(
+    afterRowMatch[0].includes("seg.correction.replacement"),
+    "after-row must render the proposed replacement",
+  );
+  assert.ok(
+    !afterRowMatch[0].includes("seg.correction.orig"),
+    "after-row must not replace rejected suggestions with orig",
+  );
+});

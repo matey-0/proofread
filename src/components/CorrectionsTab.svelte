@@ -798,8 +798,10 @@
                 <p class="sentence-row after-row">
                   <span class="row-tag" aria-hidden="true">After</span>
                   <span class="sentence-body">
-                    {#each card.data.segments as seg, i (i)}{#if seg.kind === "equal"}{seg.text}{:else if seg.state === "rejected"}{seg.correction.orig}{:else if seg.correction.replacement.length > 0}<ins
-                          class="after">{seg.correction.replacement}</ins
+                    {#each card.data.segments as seg, i (i)}{#if seg.kind === "equal"}{seg.text}{:else if seg.correction.replacement.length > 0}<ins
+                          class="after {seg.state === 'rejected'
+                            ? 'rejected-after'
+                            : ''}">{seg.correction.replacement}</ins
                         >{/if}{/each}
                   </span>
                 </p>
@@ -1803,9 +1805,11 @@
     padding: 0 2px;
   }
 
+  .after.rejected-after,
   .card.rejected .after,
   .sub-edit.rejected .after {
     color: var(--text-muted);
+    background: var(--bg-raised);
     text-decoration: line-through;
   }
 
