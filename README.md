@@ -24,7 +24,7 @@ Optional at runtime:
 
 ## Installation
 
-On Arch Linux, you can simply run `./install.sh`
+On Arch Linux, you can simply run `./install.sh` or `paru -S proofread`
 
 For other distros, build the AppImage with:
 
