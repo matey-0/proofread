@@ -79,3 +79,7 @@ src/proofread-*/
 
 # Node native build leftovers (tauri deps)
 *.node
+
+# AUR updating
+aur-proofread/
+
