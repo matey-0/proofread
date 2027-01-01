@@ -104,11 +104,6 @@
               stroke-linecap="round"
             />
           </svg>
-        {:else}
-          <span
-            class="status-dot {isWarning ? 'error' : 'ok'}"
-            aria-hidden="true"
-          ></span>
         {/if}
         <span class="stage-name">{activity.stage}</span>
         {#if activity.detail}
@@ -119,12 +114,10 @@
           <span class="stage-elapsed">{elapsed} s</span>
         {/if}
       </div>
-    {:else if idle}
+    {:else if idle && idle.label}
       <button
         type="button"
-        class="pipeline-status idle {idle.label ? '' : 'dot-only'} {idle.warning
-          ? 'warning'
-          : ''}"
+        class="pipeline-status idle {idle.warning ? 'warning' : ''}"
         aria-label={idle.ariaLabel}
         title={idle.title}
         onclick={() =>
@@ -132,10 +125,7 @@
             ? app.openSettings()
             : void app.checkEndpointHealth()}
       >
-        <span class="status-dot {idle.dot}" aria-hidden="true"></span>
-        {#if idle.label}
-          <span class="stage-detail">{idle.label}</span>
-        {/if}
+        <span class="stage-detail">{idle.label}</span>
       </button>
     {/if}
 
@@ -273,21 +263,10 @@
       color 120ms ease;
   }
 
-  .pipeline-status.idle.dot-only {
-    width: 28px;
-    padding: 0;
-    justify-content: center;
-  }
-
   .pipeline-status.idle:hover {
     background: var(--bg-raised);
     border-color: var(--border);
     color: var(--text-muted);
-  }
-
-  .pipeline-status.idle:hover .status-dot.unlit,
-  .pipeline-status.idle:focus-visible .status-dot.unlit {
-    background: var(--text-muted);
   }
 
   .pipeline-status.warning {
@@ -309,47 +288,6 @@
     flex-shrink: 0;
     color: var(--accent);
     animation: turn 0.9s linear infinite;
-  }
-
-  .status-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 1px;
-    flex-shrink: 0;
-    background: var(--text-faint);
-    box-shadow:
-      0 1px 2px rgba(0, 0, 0, 0.35),
-      0 0 0 2px color-mix(in srgb, var(--text-faint) 22%, transparent);
-  }
-
-  .status-dot.unlit {
-    background: color-mix(in srgb, var(--text-faint) 40%, var(--bg-output));
-    box-shadow: none;
-    transition: background-color 120ms ease;
-  }
-
-  .status-dot.ok {
-    background: var(--diff-add);
-    box-shadow:
-      0 1px 2px rgba(0, 0, 0, 0.35),
-      0 0 5px color-mix(in srgb, var(--diff-add) 55%, transparent),
-      0 0 0 2px var(--diff-add-bg);
-  }
-
-  .status-dot.checking {
-    background: var(--lint-grammar);
-    box-shadow:
-      0 1px 2px rgba(0, 0, 0, 0.35),
-      0 0 5px color-mix(in srgb, var(--lint-grammar) 55%, transparent),
-      0 0 0 2px color-mix(in srgb, var(--lint-grammar) 22%, transparent);
-  }
-
-  .status-dot.error {
-    background: var(--danger);
-    box-shadow:
-      0 1px 2px rgba(0, 0, 0, 0.35),
-      0 0 5px color-mix(in srgb, var(--danger) 55%, transparent),
-      0 0 0 2px var(--diff-del-bg);
   }
 
   .stage-name {
@@ -394,8 +332,7 @@
       animation: none;
     }
 
-    .pipeline-status.idle,
-    .status-dot.unlit {
+    .pipeline-status.idle {
       transition: none;
     }
   }

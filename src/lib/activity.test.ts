@@ -135,12 +135,15 @@ test("a running decision status without progress events still shows activity", (
   assert.equal(state.spinner, true);
 });
 
-test("settled decision outcomes stay visible without a spinner", () => {
+test("settled outcomes show Done with overall duration and keep decision detail in tooltip", () => {
   const done = deriveActivity(
-    { ...emptyOutput(), status: "done" },
+    { ...emptyOutput(), status: "done", totalMs: 6640 },
     { ...decision, state: "done", checked: 3, total: 3 },
   );
-  assert.equal(done.label, "Decision: 3 changes checked");
+  assert.equal(done.stage, "Done");
+  assert.equal(done.detail, "6.6 s");
+  assert.equal(done.label, "Done in 6.6 s");
+  assert.equal(done.title, "Decision: 3 changes checked");
   assert.equal(done.active, false);
   assert.equal(done.spinner, false);
 

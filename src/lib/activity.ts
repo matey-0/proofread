@@ -385,17 +385,6 @@ export function deriveActivity(
       };
     }
     const duration = formatTotalDuration(output.totalMs);
-    if (decision.state === "done") {
-      const settled = decisionStatusLabel(decision);
-      return {
-        active: false,
-        stage: "Done",
-        detail: joinParts([duration, settled]),
-        label: settled,
-        spinner: false,
-        title: formatConfiguredStack(settings).tooltip || null,
-      };
-    }
     if (decision.state === "failed") {
       const settled = decisionStatusLabel(decision);
       return {
@@ -407,14 +396,20 @@ export function deriveActivity(
         title: decision.detail ? `Server said: ${decision.detail}` : null,
       };
     }
-    if (duration) {
+    const stackTooltip = formatConfiguredStack(settings).tooltip;
+    const decisionTooltip =
+      decision.state === "done" ? decisionStatusLabel(decision) : null;
+    const combinedTooltip = [decisionTooltip, stackTooltip]
+      .filter((part): part is string => Boolean(part && part.length > 0))
+      .join("\n");
+    if (duration || decision.state === "done") {
       return {
         active: false,
         stage: "Done",
         detail: duration,
-        label: `Done in ${duration}`,
+        label: duration ? `Done in ${duration}` : "Done",
         spinner: false,
-        title: formatConfiguredStack(settings).tooltip || null,
+        title: combinedTooltip || null,
       };
     }
   }

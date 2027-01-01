@@ -566,27 +566,27 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    gap: 6px;
-    padding: 10px 20px 12px 32px;
+    gap: 5px;
+    padding: 4px 12px;
     border-top: 1px solid var(--border);
     background: var(--bg-output);
   }
 
   .output-notice {
     padding: 0 4px;
-    font-size: 12px;
+    font-size: 11.5px;
     color: var(--text-muted);
   }
 
   .toolbar-button {
-    height: 28px;
-    padding: 0 10px;
+    height: 24px;
+    padding: 0 9px;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: 5px;
     background: var(--bg-output);
     color: var(--text);
     font: inherit;
-    font-size: 12px;
+    font-size: 11.5px;
     cursor: pointer;
   }
 

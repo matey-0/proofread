@@ -161,6 +161,19 @@ export class AppStore {
   private endpointHealthRequestId = 0;
   private outputNoticeTimer: ReturnType<typeof setTimeout> | undefined;
   private alternativeSources: Record<string, string> = {};
+  private runStartedAtMs: number | null = null;
+  private runStartedId: number | null = null;
+
+  private measureRunTotalMs(runId: number | null, fallbackMs: number | null): number | null {
+    if (
+      runId !== null &&
+      this.runStartedId === runId &&
+      this.runStartedAtMs !== null
+    ) {
+      return Math.max(fallbackMs ?? 0, Date.now() - this.runStartedAtMs);
+    }
+    return fallbackMs;
+  }
 
   async load(): Promise<void> {
     try {
@@ -1071,6 +1084,10 @@ export class AppStore {
         reasons,
         error: null,
       };
+      this.output = {
+        ...this.output,
+        totalMs: this.measureRunTotalMs(runId, this.output.totalMs),
+      };
     } catch (error) {
       if (requestId !== this.explanationRequestId) {
         return;
@@ -1463,6 +1480,8 @@ export class AppStore {
     this.resetAnalysisState();
     this.decisionStatus = emptyDecisionStatus();
     const runId = this.nextRunId++;
+    this.runStartedId = runId;
+    this.runStartedAtMs = Date.now();
     this.output = {
       ...emptyOutput(),
       status: "streaming",
@@ -1700,7 +1719,10 @@ export class AppStore {
           decisionIndex: null,
           decisionTotal: null,
           firstTokenMs: event.firstTokenMs ?? output.firstTokenMs,
-          totalMs: event.totalMs ?? output.totalMs,
+          totalMs: this.measureRunTotalMs(
+            output.runId,
+            event.totalMs ?? output.totalMs,
+          ),
         };
         this.outputView = "diff";
         this.resetAnalysisState();
@@ -1749,6 +1771,11 @@ export class AppStore {
             explanation: null,
             detail: null,
           };
+          this.output = {
+            ...this.output,
+            phase: null,
+            totalMs: this.measureRunTotalMs(output.runId, this.output.totalMs),
+          };
         } else if (event.message !== null) {
           this.decisionStatus = {
             state: "failed",
@@ -1756,6 +1783,11 @@ export class AppStore {
             total: 0,
             explanation: event.message,
             detail: event.decisionError,
+          };
+          this.output = {
+            ...this.output,
+            phase: null,
+            totalMs: this.measureRunTotalMs(output.runId, this.output.totalMs),
           };
         } else {
           this.decisionStatus = emptyDecisionStatus();
